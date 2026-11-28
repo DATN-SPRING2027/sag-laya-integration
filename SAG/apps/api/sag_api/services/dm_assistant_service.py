@@ -39,7 +39,7 @@ from sag_api.schemas.dm_assistant import (
 
 log = get_logger("dm_assistant")
 
-_LLM_MAX_TOKENS = 1024
+_LLM_MAX_TOKENS = 1536
 _LLM_TEMPERATURE = 0.1
 _MAX_DM_LLM_TIMEOUT_MS = 40_000
 
@@ -47,7 +47,9 @@ _OPEN_THINK = "<think>"
 _CLOSE_THINK = "</think>"
 _INLINE_M_DIGITS_RE = re.compile(r"\[M(\d+)\]")
 _INLINE_M_BRACKET_RE = re.compile(r"\[M[^\]]*\]")
+_INLINE_MULTI_M_BRACKET_RE = re.compile(r"\[((?:M[1-9]\d*)(?:\s*,\s*M[1-9]\d*)+)\]")
 _INLINE_LOWER_M_DIGITS_RE = re.compile(r"\[m\d+\]")
+_INLINE_PAREN_ENUM_RE = re.compile(r"(?:^|(?<=[:.;!?])\s+|\s+)\((\d{1,2})\)\s+")
 _ASCII_WORD_RE = re.compile(r"[a-z]+")
 _VIETNAMESE_DIACRITIC_RE = re.compile(
     r"[àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđ]",
@@ -206,15 +208,29 @@ _SYSTEM_PROMPT = (
     "- If messages state conflicting dates, figures, or decisions without a clear later resolution, "
     "explicitly present both conflicting statements with their exact [M#] citations, or return status "
     "\"INSUFFICIENT_EVIDENCE\" if you cannot safely resolve a single answer.\n\n"
-    "[Enterprise editorial tone]\n"
+    "[Enterprise editorial tone & visual layout]\n"
     "- Respond in the same language as the user's question (Vietnamese or English; never Chinese unless "
     "explicitly requested).\n"
     "- Write in a crisp, executive enterprise tone. NEVER use decorative emojis or pictorial icons "
     "(such as ✅, 🚀, 📌, 💡, 🔹, ⚡, 🎯) in headings, bullets, tables, or prose.\n"
-    "- Lead with a direct 1-2 sentence takeaway. Keep Markdown clean and compact: at most 2 bullet levels, "
-    "bold only concise labels or entity names, and place exact [M#] citations immediately before terminal "
-    "punctuation with no space after ']' (e.g., '...lúc 17:00 ngày 29/11 [M1].'). Never combine IDs inside "
-    "one bracket such as [M1, M2]; use separate brackets like [M1][M2].\n\n"
+    "- Format `answerText` with real Markdown line breaks (`\\n`) so it is immediately scannable — NEVER write "
+    "an unbroken single-paragraph wall of text or inline `(1) ... (2) ... (3) ...` run-on lists.\n"
+    "- For multi-point answers or summaries, ALWAYS use this clean layout:\n"
+    "  1) A concise 1-sentence lead summary line.\n"
+    "  2) A blank line (`\\n\\n`).\n"
+    "  3) 3 to 6 short Markdown bullet items (`- **Chủ đề:** Nội dung ngắn gọn [M#].`), one bullet per line (`\\n`), "
+    "at most 1-2 sentences per bullet, bolding only the short topic label.\n"
+    "- Place 1-2 targeted `[M#]` citations directly at the end of the specific sentence or bullet they support "
+    "(immediately before terminal punctuation, e.g., '...hạn 11:30 thứ Sáu [M15].'). NEVER dump a long cluster "
+    "of citations (such as 5+ `[M#]` badges) together at the very end of the answer. Never combine IDs inside "
+    "one bracket such as `[M1, M2]`; use separate brackets like `[M1][M2]`.\n"
+    "- Keep the entire `answerText` concise (prefer 400-1,100 characters; cite at most 8-12 decisive `[M#]` "
+    "messages, never exceeding 20 unique citations).\n"
+    "- Structural template ONLY (replace every placeholder strictly with facts and exact refIds from "
+    "<untrusted_dm_messages>; never copy placeholders):\n"
+    '  "answerText": "<1-sentence takeaway>:\\n\\n'
+    '- **<Short topic label>:** <1 concise sentence grounded in messages> [<exact refId>].\\n'
+    '- **<Short topic label>:** <1 concise sentence grounded in messages> [<exact refId>]."\n\n'
     "[Output contract]\n"
     "- Return ONLY a single valid JSON object (no leading or trailing prose) matching this exact structure:\n"
     '  {"status": "ANSWERED" | "INSUFFICIENT_EVIDENCE", '
@@ -334,6 +350,77 @@ def _parse_strict_json_object(raw_completion: str) -> dict[str, Any] | None:
         return None
 
     return parsed if isinstance(parsed, dict) else None
+
+
+def _normalize_valid_multi_ref_brackets(answer_text: str, valid_ref_ids: set[str]) -> str:
+    """Split valid comma-separated brackets like `[M1, M2]` into `[M1][M2]` only when EVERY ref is in valid_ref_ids."""
+
+    def _replace(match: re.Match[str]) -> str:
+        parts = [part.strip() for part in match.group(1).split(",")]
+        if all(part in valid_ref_ids for part in parts):
+            return "".join(f"[{part}]" for part in parts)
+        # Leave invalid/fabricated combinations intact so strict validation rejects them with 502.
+        return match.group(0)
+
+    return _INLINE_MULTI_M_BRACKET_RE.sub(_replace, answer_text)
+
+
+def _extract_ordered_inline_refs(answer_text: str) -> list[str]:
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for digits in _INLINE_M_DIGITS_RE.findall(answer_text):
+        ref_id = f"M{digits}"
+        if ref_id not in seen:
+            seen.add(ref_id)
+            ordered.append(ref_id)
+    return ordered
+
+
+def _format_inline_enumerated_wall_of_text(answer_text: str) -> str:
+    """Break accidental single-paragraph `(1) ... (2) ... (3) ...` walls into scannable Markdown bullets.
+
+    Only activates when `answer_text` has no line breaks and contains a sequential `(1) ... (2) ...`
+    enumeration of at least 3 items. Never alters facts, wording, or `[M#]` tokens.
+    """
+    if "\n" in answer_text or "(1)" not in answer_text or "(2)" not in answer_text:
+        return answer_text
+
+    matches = list(_INLINE_PAREN_ENUM_RE.finditer(answer_text))
+    if len(matches) < 3:
+        return answer_text
+
+    # Require sequential numbering starting at 1 -> 2 -> 3 ...
+    nums = [int(m.group(1)) for m in matches]
+    if nums != list(range(1, len(nums) + 1)):
+        return answer_text
+
+    lead = answer_text[: matches[0].start()].strip()
+    bullets: list[str] = []
+    for idx, match in enumerate(matches):
+        seg_start = match.end()
+        seg_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(answer_text)
+        item = answer_text[seg_start:seg_end].strip()
+        if item:
+            bullets.append(f"- {item}")
+
+    if len(bullets) < 3:
+        return answer_text
+
+    if lead:
+        return f"{lead}\n\n" + "\n".join(bullets)
+    return "\n".join(bullets)
+
+
+def _strip_unlisted_valid_inline_refs(answer_text: str, keep_ref_ids: set[str]) -> str:
+    """Remove only verified-valid excess inline `[M#]` tags beyond MAX_DM_CITED_REFS while preserving clean prose."""
+    stripped = _INLINE_M_DIGITS_RE.sub(
+        lambda m: m.group(0) if f"M{m.group(1)}" in keep_ref_ids else "",
+        answer_text,
+    )
+    # Clean redundant whitespace left before punctuation or double spaces without breaking newlines.
+    stripped = re.sub(r"[ \t]{2,}", " ", stripped)
+    stripped = re.sub(r" +([.,;:!?])", r"\1", stripped)
+    return stripped.strip()
 
 
 def _validate_inline_citations(answer_text: str, allowed_ref_ids: set[str]) -> None:
@@ -504,8 +591,6 @@ def _parse_and_validate_llm_output(
             seen_refs.add(ref_id)
             deduped_refs.append(ref_id)
 
-    final_cited_ref_ids = deduped_refs[:MAX_DM_CITED_REFS]
-
     raw_coverage = parsed.get("coverageNote")
     if raw_coverage is not None and not isinstance(raw_coverage, str):
         raise UpstreamError(
@@ -527,14 +612,66 @@ def _parse_and_validate_llm_output(
                 layer=ErrorLayer.LLM,
                 stage=ErrorStage.GENERATE,
             )
-        _validate_inline_citations(answer_text, set(final_cited_ref_ids))
-        if not final_cited_ref_ids:
+        # 1. Normalize ONLY valid multi-ref brackets (e.g., [M1, M2] -> [M1][M2]) where every ref exists.
+        answer_text = _normalize_valid_multi_ref_brackets(answer_text, valid_ref_ids)
+        # 2. Fail closed (502) if ANY inline bracket token is fabricated, malformed, or outside valid_ref_ids.
+        _validate_inline_citations(answer_text, valid_ref_ids)
+
+        inline_refs = _extract_ordered_inline_refs(answer_text)
+        if not deduped_refs:
+            # Contradictory output: model claimed ANSWERED with citedRefIds=[] while embedding inline [M#].
+            if inline_refs:
+                raise UpstreamError(
+                    "LLM cited inline message references not in final citedRefIds",
+                    code=ErrorCode.SCHEMA_VALIDATION_ERROR,
+                    layer=ErrorLayer.LLM,
+                    stage=ErrorStage.GENERATE,
+                )
             return (
                 "INSUFFICIENT_EVIDENCE",
                 _deterministic_insufficient_copy(is_english),
                 [],
                 deterministic_coverage_note,
             )
+
+        # 3. Reconcile verified-valid inline refs + declared citedRefIds while preserving declared order
+        #    and guaranteeing every retained inline [M#] (up to MAX_DM_CITED_REFS) is in final_cited_ref_ids.
+        kept_inline = inline_refs[:MAX_DM_CITED_REFS]
+        kept_inline_set = set(kept_inline)
+        remaining_non_inline_slots = MAX_DM_CITED_REFS - len(kept_inline)
+
+        reconciled_refs: list[str] = []
+        reconciled_seen: set[str] = set()
+        non_inline_used = 0
+        for ref_id in deduped_refs:
+            if ref_id in reconciled_seen:
+                continue
+            if ref_id in kept_inline_set:
+                reconciled_seen.add(ref_id)
+                reconciled_refs.append(ref_id)
+            elif non_inline_used < remaining_non_inline_slots:
+                reconciled_seen.add(ref_id)
+                reconciled_refs.append(ref_id)
+                non_inline_used += 1
+        for ref_id in kept_inline:
+            if ref_id not in reconciled_seen:
+                reconciled_seen.add(ref_id)
+                reconciled_refs.append(ref_id)
+
+        final_cited_ref_ids = reconciled_refs[:MAX_DM_CITED_REFS]
+        final_cited_set = set(final_cited_ref_ids)
+
+        # 4. If a broad summary genuinely put > MAX_DM_CITED_REFS distinct valid refs inline, strip ONLY
+        #    the verified-valid excess inline tags beyond the 20-ref cap so link parity remains 100%.
+        if len(inline_refs) > MAX_DM_CITED_REFS:
+            answer_text = _strip_unlisted_valid_inline_refs(answer_text, final_cited_set)
+
+        # 5. Break accidental single-paragraph `(1) ... (2) ... (3) ...` walls into clean Markdown bullets.
+        answer_text = _format_inline_enumerated_wall_of_text(answer_text)
+
+        # 6. Final unbreakable post-condition: EVERY inline [M#] in answerText is in final_cited_ref_ids.
+        _validate_inline_citations(answer_text, final_cited_set)
+
         coverage_note = (
             _clamp_text(raw_coverage, MAX_DM_COVERAGE_HINT_CHARS)
             if isinstance(raw_coverage, str) and raw_coverage.strip()

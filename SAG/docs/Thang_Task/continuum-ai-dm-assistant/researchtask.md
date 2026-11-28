@@ -261,3 +261,22 @@ All facts below were verified directly against tracked source files on `origin/m
   - **Configuration:** **None.**
   - **Security & Contract Parity:** Preserves pre-parser auth (`403`/`503`) and 128 KiB body cap (`413` + `Cache-Control: no-store`) while accommodating full 24,000-char Vietnamese UTF-8 payloads aligned with BE's 112 KiB budget; preserves standard FastAPI `HTTPValidationError` (`{"detail": [...]}`) on all legacy SAG routes while keeping DM `422` sanitized; guarantees every inline `[M#]` returned in `ANSWERED` `answerText` exists in the final returned `citedRefIds` (`<= 20` refs).
   - **Rollback:** Revert the Round 2 commit on `feat/Thang-continuum-ai-dm-sag-be-api`; zero schema or migration rollback needed.
+
+---
+
+## 10. Post-Merge Live Reliability Fix — Broad Summary Citation Reconciliation (`feat/Thang-dm-assistant-citation-stability-be-api`)
+
+### 10.1. Live Reproduction & Root Cause (2026-11-29)
+- On an 80-message DM (`WDP301-SPRING-2027` `DM-01`), live user query `"@continuumAI tóm tắt những gì đã bàn"` failed terminally across all 3 retries with `502 schema_validation_error` (`LLM cited inline message references not in final citedRefIds`, surfaced in FE as `INVALID_MODEL_OUTPUT`).
+- Direct diagnostic capture against `Qwen/Qwen3-30B-A3B-Instruct-2507` proved the model produced 100% grounded answers using real `valid_ref_ids` (e.g., 14 valid inline `[M#]` citations), yet omitted 1 valid inline ref (`M40`) when writing the JSON `citedRefIds` array (or exceeded 20 refs on broad multi-topic summaries).
+
+### 10.2. Safe Fail-Closed Reconciliation Design (`sag_api/services/dm_assistant_service.py`)
+1. **Fail-Closed Fabrication Refusal (Unchanged):** Any unknown/fabricated ref (`[M99]`, `[M0]`, `[m99]`, `[M1, M99]`, non-string entry, or contradictory `ANSWERED` with `citedRefIds=[]` while embedding `[M1]`) continues to fail closed with `502 schema_validation_error`.
+2. **Valid Multi-Ref Normalization:** Splits `[M1, M2]` into `[M1][M2]` ONLY when EVERY element is a valid `M<digits>` in `valid_ref_ids`.
+3. **Order-Preserving Reconciliation + Cap Parity (`<= 20`):** When `citedRefIds` is non-empty and all inline refs are valid members of `valid_ref_ids`, prioritizes retained inline refs (up to `MAX_DM_CITED_REFS = 20`) while preserving declared order and appending omitted valid inline refs; if `> 20` distinct valid inline refs appear, strips ONLY the excess verified-valid inline tags beyond 20 and re-asserts `_validate_inline_citations(answer_text, set(final_cited_ref_ids))` as an unbreakable post-condition.
+4. **Prompt Conciseness, Multi-Line Markdown Layout & Output Token Headroom:** Instructs scannable Markdown layout (1-sentence lead + `\n\n` + 3–6 concise `- **Topic:** ... [M#].` bullets with 1–2 targeted citations per bullet; explicitly forbids single-paragraph `(1) ... (2) ...` walls and trailing citation dumps), adds deterministic `_format_inline_enumerated_wall_of_text` fallback, and raises `_LLM_MAX_TOKENS` from `1024` to `1536`.
+
+### 10.3. Verification & Rollback
+- **Files Changed:** `sag_api/services/dm_assistant_service.py`, `tests/test_dm_assistant_api.py`, `SAG/docs/Thang_Task/continuum-ai-dm-assistant/researchtask.md`.
+- **Database / Config / OpenAPI Impact:** None (`sag-api.openapi.json` unchanged).
+- **Rollback:** Revert the commit on `feat/Thang-dm-assistant-citation-stability-be-api`.
