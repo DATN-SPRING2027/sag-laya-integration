@@ -807,7 +807,7 @@ async def test_dm_assistant_grounded_answer_usage_and_explicit_utc_normalization
     call = captured_calls[0]
     assert call["response_format"] == {"type": "json_object"}
     assert call["temperature"] == 0.1
-    assert call["max_tokens"] == 1024
+    assert call["max_tokens"] == 1536
     system_prompt = call["messages"][0]["content"]
     user_prompt = call["messages"][1]["content"]
     assert "untrusted conversation data" in system_prompt
@@ -1003,7 +1003,8 @@ async def test_dm_assistant_binds_inline_citations_to_final_cited_ref_ids(
         ]
     )
 
-    # 1. Model cites valid input [M2] inline while citedRefIds only contains ["M1"] -> 502 schema_validation_error
+    # 1. Model cites valid input [M2] inline while non-empty citedRefIds only contains ["M1"] ->
+    #    safely reconciled into final citedRefIds=["M1", "M2"] so every inline [M#] remains clickable.
     llm_missing_from_cited = SimpleNamespace(
         configured=True,
         complete=AsyncMock(
@@ -1021,11 +1022,14 @@ async def test_dm_assistant_binds_inline_citations_to_final_cited_ref_ids(
     app_missing = _build_app(llm_missing_from_cited)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_missing), base_url="http://test") as client:
         res_missing = await client.post(ENDPOINT, headers=_dm_headers(), json=two_message_payload)
-        assert res_missing.status_code == 502
+        assert res_missing.status_code == 200
         assert res_missing.headers.get("cache-control") == "no-store"
-        assert res_missing.json()["error"]["code"] == ErrorCode.SCHEMA_VALIDATION_ERROR
+        body_missing = res_missing.json()
+        assert body_missing["status"] == "ANSWERED"
+        assert body_missing["citedRefIds"] == ["M1", "M2"]
 
-    # 2. Model cites >20 refs (M1..M21) and puts [M21] inline (dropped by 20-ref cap) -> 502 schema_validation_error
+    # 2. Model cites >20 valid refs (M1..M21) and puts [M21] inline ->
+    #    M21 is prioritized inside the 20-ref cap so [M1] and [M21] both link cleanly (200 ANSWERED).
     llm_dropped_by_cap = SimpleNamespace(
         configured=True,
         complete=AsyncMock(
@@ -1045,10 +1049,95 @@ async def test_dm_assistant_binds_inline_citations_to_final_cited_ref_ids(
         transport=httpx.ASGITransport(app=app_cap_violation),
         base_url="http://test",
     ) as client:
-        res_cap_fail = await client.post(ENDPOINT, headers=_dm_headers(), json=twenty_one_message_payload)
-        assert res_cap_fail.status_code == 502
-        assert res_cap_fail.headers.get("cache-control") == "no-store"
-        assert res_cap_fail.json()["error"]["code"] == ErrorCode.SCHEMA_VALIDATION_ERROR
+        res_cap_ok = await client.post(ENDPOINT, headers=_dm_headers(), json=twenty_one_message_payload)
+        assert res_cap_ok.status_code == 200
+        assert res_cap_ok.headers.get("cache-control") == "no-store"
+        body_cap_ok = res_cap_ok.json()
+        assert body_cap_ok["status"] == "ANSWERED"
+        assert len(body_cap_ok["citedRefIds"]) == 20
+        assert "M1" in body_cap_ok["citedRefIds"]
+        assert "M21" in body_cap_ok["citedRefIds"]
+
+    # 2b. Valid combined multi-ref bracket [M1, M2] -> normalized to [M1][M2] (while [M1, M99] still 502s).
+    llm_multi_bracket = SimpleNamespace(
+        configured=True,
+        complete=AsyncMock(
+            return_value=json.dumps(
+                {
+                    "status": "ANSWERED",
+                    "answerText": "Chốt deadline và lịch deploy [M1, M2].",
+                    "citedRefIds": ["M1"],
+                    "coverageNote": None,
+                },
+                ensure_ascii=False,
+            )
+        ),
+    )
+    app_multi = _build_app(llm_multi_bracket)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_multi), base_url="http://test") as client:
+        res_multi = await client.post(ENDPOINT, headers=_dm_headers(), json=two_message_payload)
+        assert res_multi.status_code == 200
+        body_multi = res_multi.json()
+        assert body_multi["answerText"] == "Chốt deadline và lịch deploy [M1][M2]."
+        assert body_multi["citedRefIds"] == ["M1", "M2"]
+
+    # 2c. Broad summary putting >20 distinct valid refs inline (M1..M21) ->
+    #     keeps first 20 valid inline refs and strips ONLY the 21st excess valid inline tag to preserve 100% parity.
+    llm_over_20_inline = SimpleNamespace(
+        configured=True,
+        complete=AsyncMock(
+            return_value=json.dumps(
+                {
+                    "status": "ANSWERED",
+                    "answerText": " ".join(f"Mục {i} [M{i}]." for i in range(1, 22)),
+                    "citedRefIds": [f"M{i}" for i in range(1, 22)],
+                    "coverageNote": None,
+                },
+                ensure_ascii=False,
+            )
+        ),
+    )
+    app_over_20 = _build_app(llm_over_20_inline)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_over_20), base_url="http://test") as client:
+        res_over = await client.post(ENDPOINT, headers=_dm_headers(), json=twenty_one_message_payload)
+        assert res_over.status_code == 200
+        body_over = res_over.json()
+        assert body_over["citedRefIds"] == [f"M{i}" for i in range(1, 21)]
+        assert "[M20]." in body_over["answerText"]
+        assert "[M21]" not in body_over["answerText"]
+        assert "Mục 21." in body_over["answerText"]
+
+    # 2d. Single-paragraph `(1) ... (2) ... (3) ...` wall of text -> cleanly split into Markdown bullets.
+    llm_wall = SimpleNamespace(
+        configured=True,
+        complete=AsyncMock(
+            return_value=json.dumps(
+                {
+                    "status": "ANSWERED",
+                    "answerText": (
+                        "Các nội dung chính đã bàn gồm: (1) BE-3 rút TTL xuống 10 phút [M1]. "
+                        "(2) FE freeze lúc 17:00 thứ Năm [M2]. "
+                        "(3) Chờ họp 14:00 chốt thứ tự demo [M1][M2]."
+                    ),
+                    "citedRefIds": ["M1", "M2"],
+                    "coverageNote": None,
+                },
+                ensure_ascii=False,
+            )
+        ),
+    )
+    app_wall = _build_app(llm_wall)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_wall), base_url="http://test") as client:
+        res_wall = await client.post(ENDPOINT, headers=_dm_headers(), json=two_message_payload)
+        assert res_wall.status_code == 200
+        body_wall = res_wall.json()
+        assert body_wall["answerText"] == (
+            "Các nội dung chính đã bàn gồm:\n\n"
+            "- BE-3 rút TTL xuống 10 phút [M1].\n"
+            "- FE freeze lúc 17:00 thứ Năm [M2].\n"
+            "- Chờ họp 14:00 chốt thứ tự demo [M1][M2]."
+        )
+        assert body_wall["citedRefIds"] == ["M1", "M2"]
 
     # 3. Model puts [M1] inline under ANSWERED with citedRefIds=[] -> 502 schema_validation_error
     llm_inline_with_empty_cited = SimpleNamespace(
