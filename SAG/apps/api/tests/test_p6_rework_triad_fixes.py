@@ -486,6 +486,7 @@ async def test_p6_rework_05_http_ask_and_regenerate_forward_web_enabled_to_route
             agent_id=ag.id,
             thread_id=th.id,
             body=ask_body,
+            request=SimpleNamespace(headers={}, state=SimpleNamespace(request_id="req-web-ask")),
             owner_key="owner-1",
             current_user=SimpleNamespace(name="User"),
             principal=principal,
@@ -502,6 +503,9 @@ async def test_p6_rework_05_http_ask_and_regenerate_forward_web_enabled_to_route
         captured_routes.clear()
 
         class FakeRequest:
+            headers = {}
+            state = SimpleNamespace(request_id="req-web-regenerate")
+
             async def body(self) -> bytes:
                 return json.dumps({"web_enabled": True}).encode("utf-8")
 
