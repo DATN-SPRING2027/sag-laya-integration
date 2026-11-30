@@ -23,8 +23,8 @@ from sag_api.services.evidence_service import (
     build_tool_evidence_pack,
     has_traceable_locator,
 )
-from sag_api.services.temporal_metadata_format import format_evidence_metadata_suffix
 from sag_api.services.rag_evidence_trace import project_search_evidence
+from sag_api.services.temporal_metadata_format import format_evidence_metadata_suffix
 from sag_api.tools.base import Tool, ToolContext, ToolMeta, ToolResult
 
 log = get_logger("tools.web_search")

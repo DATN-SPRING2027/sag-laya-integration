@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 from logging.config import fileConfig
 
-from alembic import context
 from sqlalchemy import pool
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
+from alembic import context
 from sag_api.core.config import settings
 from sag_api.db import models as _models  # noqa: F401 - registers ORM tables on Base.metadata
 from sag_api.db.base import Base

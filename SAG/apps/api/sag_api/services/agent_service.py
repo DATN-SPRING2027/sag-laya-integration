@@ -48,8 +48,8 @@ from sag_api.services.agent_domain import (
 )
 from sag_api.services.decision_router import CHAT_HIGH_CONFIDENCE, IntentFlags, route_query_async
 from sag_api.services.evidence_service import no_answer_text
-from sag_api.services.temporal_metadata_format import format_evidence_metadata_suffix
 from sag_api.services.rag_evidence_trace import RagEvidenceCapture
+from sag_api.services.temporal_metadata_format import format_evidence_metadata_suffix
 from sag_api.tools import ToolContext as HostToolContext
 from sag_api.tools import ToolRegistry
 from sag_api.tools.builtin import WebSearchTool
