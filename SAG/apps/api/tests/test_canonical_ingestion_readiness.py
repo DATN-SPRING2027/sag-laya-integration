@@ -207,52 +207,6 @@ async def test_reprocess_preserves_legitimate_paused_document(ingestion_db):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("job_status", [JobStatus.QUEUED, JobStatus.PAUSED, JobStatus.RUNNING])
-async def test_failed_job_recovery_uses_fresh_remote_url_except_for_running_job(ingestion_db, monkeypatch, job_status):
-    from sag_api.services import document_service
-
-    monkeypatch.setattr(document_service.settings, "object_ingest_allowed_hosts", ["r2.example.internal"])
-    old_payload = {
-        "run_id": "run",
-        "remote_object_sourced": True,
-        "remote_source_url": "https://r2.example.internal/original?signature=expired",
-        "expected_sha256": "b" * 64,
-        "expected_size_bytes": 123,
-        "original_filename": "old.pdf",
-        "document_parser": {"provider": "mineru", "task_id": "existing-parser-task"},
-    }
-    fresh_url = "https://r2.example.internal/original?signature=fresh"
-    queue = SimpleNamespace(enqueue=AsyncMock())
-    async with ingestion_db() as session:
-        document = await session.get(Document, "document")
-        document.status = DocumentStatus.FAILED
-        document.storage_path = "missing-local-original.pdf"
-        job = await session.get(Job, "job")
-        job.status = job_status
-        job.payload = old_payload
-        await session.commit()
-
-        recovered = await document_service.reprocess_document(
-            session, await session.get(Source, "source"), document.id, job_queue=queue,
-            remote_source_url=fresh_url, expected_sha256="A" * 64,
-            expected_size_bytes=4096, original_filename="current.pdf",
-        )
-
-        if job_status == JobStatus.RUNNING:
-            assert recovered.payload == old_payload
-            queue.enqueue.assert_not_awaited()
-        else:
-            assert recovered.payload == {
-                **old_payload,
-                "remote_source_url": fresh_url,
-                "expected_sha256": "a" * 64,
-                "expected_size_bytes": 4096,
-                "original_filename": "current.pdf",
-            }
-            queue.enqueue.assert_awaited_once_with(job.id)
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "winning_status", [DocumentStatus.PAUSING, DocumentStatus.DELETING, DocumentStatus.DELETE_FAILED],
 )

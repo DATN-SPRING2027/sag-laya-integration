@@ -99,6 +99,9 @@ class ScriptedModel(ModelProvider):
         self.searches = searches
         self.requests = []
 
+    async def complete(self, messages: list[dict], **_kwargs) -> str:
+        return '{"answerability":"answered","supported":true,"reason":"matches cited evidence"}'
+
     async def stream_turn(self, request, _cancellation):
         self.requests.append(request)
         if request.turn <= self.searches:
@@ -357,7 +360,7 @@ async def test_internal_generation_verdict_explains_citation_gate_without_exposi
         "reason": completed.data["payload"]["no_answer_reason"],
         "draftCharacters": len(draft),
         "citationMarkerCount": marker_count,
-        "traceableCitationCount": int(has_evidence),
+        "traceableCitationCount": mapped_count,
         "mappedCitationCount": mapped_count,
     }
     assert _ANSWER not in str(projection)
