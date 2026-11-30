@@ -66,6 +66,7 @@ class Settings(BaseSettings):
     app_name: str = "sag"
     environment: Literal["dev", "prod"] = "dev"
     debug: bool = True
+    rag_trace_log_enabled: bool = False
     secret_key: str = "dev-insecure-secret-change-me-in-production-0123456789"
     access_token_expire_minutes: int = 60 * 24 * 7  # 7 天
     continuum_session_expire_minutes: int = Field(default=5, ge=1, le=15)

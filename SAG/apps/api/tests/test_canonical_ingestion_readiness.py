@@ -135,6 +135,149 @@ async def test_canonical_ingestion_never_calls_legacy_extractor_by_default(inges
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("job_status", [JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.PAUSED])
+async def test_reprocess_recovers_failed_document_with_active_process_job(ingestion_db, monkeypatch, job_status):
+    from sag_api.services.document_service import reprocess_document
+
+    monkeypatch.setattr(tasks.settings, "document_event_extraction_enabled", False)
+
+    async def index(session, *, document_version, **kwargs):
+        document_version.search_status = "SEARCH_READY"
+        document_version.search_ready_at = datetime.now(UTC)
+        return [SimpleNamespace(id="recovered-unit")]
+
+    monkeypatch.setattr(search_index_service, "run_search_indexing_stage", index)
+    queue = SimpleNamespace(enqueue=AsyncMock())
+    manager = SimpleNamespace(get_sag_embedding=AsyncMock(return_value=None))
+    async with ingestion_db() as session:
+        document = await session.get(Document, "document")
+        document.status = DocumentStatus.FAILED
+        document.progress = 85
+        document.error = "Previous attempt failed"
+        job = await session.get(Job, "job")
+        job.status = job_status
+        job.payload = {"run_id": "run", "document_parser": {"provider": "original"}}
+        version = await session.get(DocumentVersion, "version")
+        version.status = "FAILED"
+        version.search_status = "SEARCH_READY" if job_status == JobStatus.PAUSED else "INDEX_FAILED"
+        await session.commit()
+        source = await session.get(Source, "source")
+
+        recovered = await reprocess_document(session, source, document.id, job_queue=queue)
+
+        assert recovered.id == job.id
+        await session.refresh(document)
+        assert document.status == DocumentStatus.PENDING
+        assert document.error is None
+        assert recovered.payload["run_id"] == "run"
+        assert recovered.payload["document_parser"] == {"provider": "original"}
+        assert len((await session.scalars(select(Job))).all()) == 1
+        if job_status == JobStatus.RUNNING:
+            queue.enqueue.assert_not_awaited()
+            assert recovered.status == JobStatus.RUNNING
+        else:
+            queue.enqueue.assert_awaited_once_with(job.id)
+            assert recovered.status == JobStatus.QUEUED
+            recovered.status = JobStatus.RUNNING
+            await session.commit()
+
+        await tasks._process_document_unlocked(session, recovered, engine_manager=manager)
+        await session.refresh(document)
+        assert document.status == DocumentStatus.READY
+        assert document.progress == 100
+        assert (await session.get(DocumentVersion, "version")).status == "SEARCH_READY"
+
+
+@pytest.mark.asyncio
+async def test_reprocess_preserves_legitimate_paused_document(ingestion_db):
+    from sag_api.services.document_service import reprocess_document
+
+    queue = SimpleNamespace(enqueue=AsyncMock())
+    async with ingestion_db() as session:
+        document = await session.get(Document, "document")
+        document.status = DocumentStatus.PAUSED
+        job = await session.get(Job, "job")
+        job.status = JobStatus.PAUSED
+        await session.commit()
+        recovered = await reprocess_document(session, await session.get(Source, "source"), document.id, job_queue=queue)
+        assert recovered.id == job.id
+        assert document.status == DocumentStatus.PAUSED
+        assert recovered.status == JobStatus.PAUSED
+        queue.enqueue.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "winning_status", [DocumentStatus.PAUSING, DocumentStatus.DELETING, DocumentStatus.DELETE_FAILED],
+)
+async def test_failed_document_recovery_does_not_overwrite_concurrent_control(
+    ingestion_db, monkeypatch, winning_status,
+):
+    from sqlalchemy import update
+
+    from sag_api.core.errors import ConflictError
+    from sag_api.services import document_service
+
+    transition = document_service._commit_document_job_transition
+
+    async def concurrent_transition(session, document, job, **kwargs):
+        await session.execute(update(Document).where(Document.id == document.id).values(status=winning_status))
+        await session.commit()
+        return await transition(session, document, job, **kwargs)
+
+    monkeypatch.setattr(document_service, "_commit_document_job_transition", concurrent_transition)
+    queue = SimpleNamespace(enqueue=AsyncMock())
+    async with ingestion_db() as session:
+        document = await session.get(Document, "document")
+        document.status = DocumentStatus.FAILED
+        job = await session.get(Job, "job")
+        job.status = JobStatus.PAUSED
+        await session.commit()
+        with pytest.raises(ConflictError):
+            await document_service.reprocess_document(
+                session, await session.get(Source, "source"), document.id, job_queue=queue,
+            )
+        await session.refresh(document)
+        await session.refresh(job)
+        assert document.status == winning_status
+        assert job.status == JobStatus.PAUSED
+        queue.enqueue.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_failed_document_recovery_rolls_back_if_job_finishes_concurrently(ingestion_db, monkeypatch):
+    from sqlalchemy import update
+
+    from sag_api.core.errors import ConflictError
+    from sag_api.services import document_service
+
+    transition = document_service._commit_document_job_transition
+
+    async def concurrent_completion(session, document, job, **kwargs):
+        await session.execute(update(Job).where(Job.id == job.id).values(status=JobStatus.SUCCEEDED))
+        await session.commit()
+        return await transition(session, document, job, **kwargs)
+
+    monkeypatch.setattr(document_service, "_commit_document_job_transition", concurrent_completion)
+    queue = SimpleNamespace(enqueue=AsyncMock())
+    async with ingestion_db() as session:
+        document = await session.get(Document, "document")
+        document.status = DocumentStatus.FAILED
+        job = await session.get(Job, "job")
+        job.status = JobStatus.PAUSED
+        await session.commit()
+        with pytest.raises(ConflictError):
+            await document_service.reprocess_document(
+                session, await session.get(Source, "source"), document.id, job_queue=queue,
+            )
+        await session.refresh(document)
+        await session.refresh(job)
+        assert document.status == DocumentStatus.FAILED
+        assert job.status == JobStatus.SUCCEEDED
+        queue.enqueue.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_foundation_can_start_from_search_ready_before_legacy_document_completion(ingestion_db):
     async with ingestion_db() as session:
         doc = await session.get(Document, "document")
@@ -615,7 +758,7 @@ async def test_canonical_stage_progress_pause_resume_and_reprocess_status(ingest
         assert paused_status.document_status == "paused"
         assert paused_status.progress == 65
 
-        # Resume (Continue): must skip PARSE and DEDUP_TEMPORAL and proceed straight to INDEX_SEARCH (85%) -> COMPLETE (100%)
+        # Resume skips PARSE and DEDUP_TEMPORAL, proceeding to INDEX_SEARCH (85%) -> COMPLETE (100%).
         resumed_job = await resume_document(session, source, doc.id, job_queue=fake_queue)
         resumed_job.status = JobStatus.RUNNING
         await session.commit()
@@ -683,7 +826,7 @@ async def test_get_document_version_chunks_orders_units_and_enforces_partition_a
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Extracted chunks endpoint returns ordered SearchUnits, falls back to CanonicalBlocks before indexing, and enforces ACLs."""
+    """Chunks are ordered, fall back to canonical blocks before indexing, and enforce ACLs."""
     from sag_api.core.config import settings
     from sag_api.core.errors import ForbiddenError
     from sag_api.core.identity import VerifiedPrincipal
@@ -845,7 +988,7 @@ async def test_revoked_resync_with_same_idempotency_key_and_project_source_contr
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Re-syncing a REVOKED document with the same client_token allocates v2, and project control routes resolve project sources without 403."""
+    """Re-sync allocates v2 after revoke; project controls resolve the project source."""
     from sag_api.api.v1.documents import _resolve_project_document_with_source
     from sag_api.core.config import settings
     from sag_api.core.principal_assertion import VerifiedPrincipal as BffVerifiedPrincipal
@@ -929,7 +1072,7 @@ async def test_reprocess_ready_project_document_completes_without_legacy_engine_
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Full worker execution of REPROCESS on a READY project document skips legacy zleap-sag cleanup and reaches 100% SEARCH_READY."""
+    """Reprocessing a ready project document skips legacy cleanup and reaches SEARCH_READY."""
     from datetime import UTC, datetime
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
@@ -975,7 +1118,9 @@ async def test_reprocess_ready_project_document_completes_without_legacy_engine_
         get_sag_embedding=AsyncMock(return_value=None),
         get_search_unit_qdrant_client=AsyncMock(return_value=mock_qdrant_client),
         process_document=AsyncMock(side_effect=AssertionError("Legacy extractor should not run")),
-        delete_document_data=AsyncMock(side_effect=AssertionError("Legacy delete_document_data must not run for Phase 2-only project documents")),
+        delete_document_data=AsyncMock(
+            side_effect=AssertionError("Legacy delete_document_data must not run for Phase 2-only project documents"),
+        ),
     )
 
     async with ingestion_db() as session:

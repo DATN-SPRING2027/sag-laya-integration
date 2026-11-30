@@ -30,6 +30,16 @@ uvicorn sag_api.main:app --reload --host 0.0.0.0 --port 8000
 
 文档 UI：http://localhost:8000/docs
 
+## Evidence tracing
+
+Set `SAG_RAG_TRACE_LOG_ENABLED=true` to emit one `rag_evidence_trace` JSON
+record for each ask or regenerate stream. Look it up by `requestId` or
+`runId` in the SAG logs. `E-…` references are local to a trace.
+`modelContexts[].searches` points to one-based search records whose packed
+evidence reached that model turn. A null `finalCitations` indicates that
+the final citation checkpoint was unavailable. The trace authorizes neither
+document content nor project access.
+
 ## Shared model configuration authorization
 
 In `SAG_AUTH_MODE=password` or `SAG_AUTH_MODE=continuum`, shared model settings

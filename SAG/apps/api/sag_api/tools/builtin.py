@@ -23,6 +23,7 @@ from sag_api.services.evidence_service import (
     build_tool_evidence_pack,
     has_traceable_locator,
 )
+from sag_api.services.rag_evidence_trace import project_search_evidence
 from sag_api.services.temporal_metadata_format import format_evidence_metadata_suffix
 from sag_api.tools.base import Tool, ToolContext, ToolMeta, ToolResult
 
@@ -189,6 +190,11 @@ class SearchContextTool(Tool):
             return ToolResult(
                 content="(Không có đủ tài liệu có thể truy xuất để trả lời.)",
                 citations=[],
+                search_evidence=(
+                    project_search_evidence(outcome.sections, (), status=evidence_status)
+                    if ctx.capture_search_evidence
+                    else None
+                ),
                 data={
                     "sections": [],
                     "section_count": 0,
@@ -222,6 +228,11 @@ class SearchContextTool(Tool):
             return ToolResult(
                 content=packed.content,
                 citations=[],
+                search_evidence=(
+                    project_search_evidence(outcome.sections, (), status=packed.status)
+                    if ctx.capture_search_evidence
+                    else None
+                ),
                 data={
                     "sections": [],
                     "section_count": 0,
@@ -306,6 +317,11 @@ class SearchContextTool(Tool):
         return ToolResult(
             content=rendered_content,
             citations=citations,
+            search_evidence=(
+                project_search_evidence(outcome.sections, citations, status=packed.status)
+                if ctx.capture_search_evidence
+                else None
+            ),
             data={
                 "sections": sections,
                 "section_count": len(sections),
