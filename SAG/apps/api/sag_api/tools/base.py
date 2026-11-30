@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from sag_api.core.principal_assertion import VerifiedPrincipal
     from sag_api.db.models import Agent, Source
     from sag_api.sag import EngineManager
+    from sag_api.services.rag_evidence_trace import SearchEvidence
 
 
 @dataclass
@@ -58,6 +59,7 @@ class ToolContext:
     search_context_unavailable: bool = False
     citation_numbers_by_call_id: dict[str, set[int]] = field(default_factory=dict)
     route_decision: dict[str, Any] | None = None
+    capture_search_evidence: bool = False
 
 
 @dataclass
@@ -67,6 +69,7 @@ class ToolResult:
     content: str
     citations: list[dict] = field(default_factory=list)
     data: dict[str, Any] = field(default_factory=dict)
+    search_evidence: SearchEvidence | None = None
 
 
 class Tool(ABC):

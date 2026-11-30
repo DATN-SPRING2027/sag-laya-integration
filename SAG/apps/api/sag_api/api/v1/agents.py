@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import json
+import re
+from contextlib import aclosing
 from datetime import UTC, datetime
+from time import perf_counter
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import JSONResponse
@@ -59,6 +63,7 @@ from sag_api.schemas.common import Ok
 from sag_api.services import agent_domain as svc
 from sag_api.services import agent_service
 from sag_api.services import answer_actions_service as actions_svc
+from sag_api.services.rag_evidence_trace import RagEvidenceCapture
 from sag_api.tools import ToolRegistry
 
 router = APIRouter(prefix="/agents", tags=["agents"])
@@ -70,6 +75,75 @@ def _sse(event: str, payload: dict) -> dict:
 
 
 _NO_STORE_HEADERS = {"Cache-Control": "no-store"}
+_TRACE_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+_TERMINAL_TRACE_STATES = {
+    EventType.RUN_COMPLETED.value: "completed",
+    EventType.RUN_FAILED.value: "failed",
+    EventType.RUN_CANCELLED.value: "cancelled",
+}
+
+
+async def _with_rag_trace(request_id: str | None, operation: str, *, capture_context: bool = False, **kwargs):
+    capture = (
+        RagEvidenceCapture(capture_context=capture_context)
+        if settings.rag_trace_log_enabled or capture_context
+        else None
+    )
+    if capture is None:
+        async with aclosing(agent_service.generate_stream(SessionLocal, **kwargs)) as events:
+            async for event in events:
+                yield event
+        return
+
+    started_at = datetime.now(UTC)
+    started = perf_counter()
+    trace_id = uuid4().hex
+    state = "interrupted"
+    run_id = None
+    first_text_ms = None
+    answer_status = None
+    try:
+        async with aclosing(agent_service.generate_stream(SessionLocal, evidence_capture=capture, **kwargs)) as events:
+            async for event in events:
+                candidate = event.data.get("run_id")
+                if run_id is None and isinstance(candidate, str) and _TRACE_ID.fullmatch(candidate):
+                    run_id = candidate
+                state = _TERMINAL_TRACE_STATES.get(event.type, state)
+                payload = event.data.get("payload")
+                if isinstance(payload, dict):
+                    if event.type == EventType.MESSAGE_DELTA.value and first_text_ms is None:
+                        delta = payload.get("delta")
+                        if payload.get("role") == "assistant" and isinstance(delta, str) and delta.strip():
+                            first_text_ms = round((perf_counter() - started) * 1000, 2)
+                    elif event.type == EventType.RUN_COMPLETED.value:
+                        outcome = payload.get("answer_status")
+                        if outcome in ("answered", "no_answer"):
+                            answer_status = outcome
+                        if capture_context:
+                            payload["_diagnostics"] = capture.provider_context_projection()
+                yield event
+    except Exception:
+        state = "failed"
+        raise
+    finally:
+        log.info(
+            "rag_evidence_trace %s",
+            json.dumps(
+                {
+                    "traceId": trace_id,
+                    "requestId": request_id if request_id and _TRACE_ID.fullmatch(request_id) else None,
+                    "runId": run_id,
+                    "operation": operation,
+                    "startedAt": started_at.isoformat(),
+                    "runtimeState": state,
+                    "answerStatus": answer_status if state == "completed" else None,
+                    "durationMs": round((perf_counter() - started) * 1000, 2),
+                    "firstTextMs": first_text_ms,
+                    **capture.log_projection(),
+                },
+                separators=(",", ":"),
+            ),
+        )
 
 
 async def require_answer_mutation_principal(request: Request) -> VerifiedPrincipal:
@@ -111,20 +185,14 @@ async def _owned_run(
     await svc.get_thread(session, agent.id, thread_id, owner_key=owner_key)
     handle = runtime.get_run(run_id)
     metadata = handle.context.metadata if handle is not None else {}
-    if (
-        handle is None
-        or metadata.get("agent_id") != agent.id
-        or metadata.get("thread_id") != thread_id
-    ):
+    if handle is None or metadata.get("agent_id") != agent.id or metadata.get("thread_id") != thread_id:
         raise NotFoundError("运行不存在或已结束")
     return handle
 
 
 # ── CRUD ────────────────────────────────────────────────────────────
 @router.get("", response_model=list[AgentOut])
-async def list_(
-    owner_key: str = Depends(get_conversation_owner), session: AsyncSession = Depends(get_session)
-):
+async def list_(owner_key: str = Depends(get_conversation_owner), session: AsyncSession = Depends(get_session)):
     return [AgentOut.model_validate(a) for a in await svc.list_agents(session, owner_key=owner_key)]
 
 
@@ -447,6 +515,7 @@ async def ask(
     agent_id: str,
     thread_id: str,
     body: AskRequest,
+    request: Request,
     owner_key: str = Depends(get_conversation_owner),
     current_user: User = Depends(get_current_user),
     principal: VerifiedPrincipal = Depends(require_project_read_principal),
@@ -456,6 +525,8 @@ async def ask(
     tool_registry: ToolRegistry = Depends(get_tool_registry),
     agent_runtime: AgentRuntime = Depends(get_agent_runtime),
 ) -> EventSourceResponse:
+    if request.headers.get("x-continuum-rag-trace") == "1":
+        await require_bff_service_token(request)
     agent = await svc.get_agent(session, agent_id, owner_key=owner_key)
     thread = await svc.get_thread(session, agent.id, thread_id, owner_key=owner_key)
     if not llm.configured:
@@ -480,23 +551,30 @@ async def ask(
         actions_svc.release_thread_generation(thread.id)
         raise
 
+    request_id = getattr(request.state, "request_id", None)
+
     async def event_gen():
         last = None
         try:
-            async for event in agent_service.generate_stream(
-                SessionLocal,
-                plan=plan,
-                agent=agent,
-                thread_id=thread.id,
-                engine_manager=engine_manager,
-                llm=llm,
-                tool_registry=tool_registry,
-                runtime=agent_runtime,
-                knowledge_only=not web_enabled,
-                principal=principal,
-            ):
-                last = event
-                yield _sse(event.type, event.data)
+            async with aclosing(
+                _with_rag_trace(
+                    request_id,
+                    "ask",
+                    capture_context=request.headers.get("x-continuum-rag-trace") == "1",
+                    plan=plan,
+                    agent=agent,
+                    thread_id=thread.id,
+                    engine_manager=engine_manager,
+                    llm=llm,
+                    tool_registry=tool_registry,
+                    runtime=agent_runtime,
+                    knowledge_only=not web_enabled,
+                    principal=principal,
+                )
+            ) as events:
+                async for event in events:
+                    last = event
+                    yield _sse(event.type, event.data)
         except Exception as e:  # noqa: BLE001
             log.exception("ask 流异常终止：%s", e)
             run_id = last.data.get("run_id", "") if last is not None else ""
@@ -528,7 +606,6 @@ async def ask(
         event_gen(),
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
-
 
 
 # ── Answer Actions (Feedback, Share, Regenerate) ────────────────────
@@ -711,23 +788,29 @@ async def regenerate_message(
         actions_svc.release_thread_generation(thread.id)
         raise
 
+    request_id = getattr(request.state, "request_id", None)
     async def event_gen():
         last = None
         try:
-            async for event in agent_service.generate_stream(
-                SessionLocal,
-                plan=plan,
-                agent=agent,
-                thread_id=thread.id,
-                engine_manager=engine_manager,
-                llm=llm,
-                tool_registry=tool_registry,
-                runtime=agent_runtime,
-                knowledge_only=not web_enabled,
-                principal=principal,
-            ):
-                last = event
-                yield _sse(event.type, event.data)
+            async with aclosing(
+                _with_rag_trace(
+                    request_id,
+                    "regenerate",
+                    capture_context=request.headers.get("x-continuum-rag-trace") == "1",
+                    plan=plan,
+                    agent=agent,
+                    thread_id=thread.id,
+                    engine_manager=engine_manager,
+                    llm=llm,
+                    tool_registry=tool_registry,
+                    runtime=agent_runtime,
+                    knowledge_only=not web_enabled,
+                    principal=principal,
+                )
+            ) as events:
+                async for event in events:
+                    last = event
+                    yield _sse(event.type, event.data)
         except Exception as e:  # noqa: BLE001
             log.exception("regenerate 流异常终止：%s", e)
             run_id = last.data.get("run_id", "") if last is not None else ""

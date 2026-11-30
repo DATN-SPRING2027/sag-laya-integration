@@ -49,6 +49,7 @@ from sag_api.services.agent_domain import (
 from sag_api.services.decision_router import CHAT_HIGH_CONFIDENCE, IntentFlags, route_query_async
 from sag_api.services.evidence_service import no_answer_text
 from sag_api.services.temporal_metadata_format import format_evidence_metadata_suffix
+from sag_api.services.rag_evidence_trace import RagEvidenceCapture
 from sag_api.tools import ToolContext as HostToolContext
 from sag_api.tools import ToolRegistry
 from sag_api.tools.builtin import WebSearchTool
@@ -550,6 +551,41 @@ def _rewrite_prose_citation_brackets(
 
 def _strip_internal_citation_fields(citation: Mapping[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in citation.items() if not str(k).startswith("_")}
+
+
+def _traceable_answer_citations(
+    citations: list[dict[str, Any]],
+) -> dict[int, dict[str, Any]]:
+    return {
+        number: citation
+        for citation in citations
+        if isinstance((number := citation.get("n")), int)
+        and not isinstance(number, bool)
+        and citation.get("chunk_id")
+        and citation.get("source_id")
+        and citation.get("document_id")
+        and citation.get("document_version_id")
+        and isinstance(citation.get("page_from"), int)
+        and isinstance(citation.get("page_to"), int)
+        and citation.get("page_from") >= 1
+        and citation.get("page_to") >= citation.get("page_from")
+        and citation.get("anchor")
+    }
+
+
+def _numeric_citation_marker_count(answer: str) -> int:
+    count = 0
+
+    def observe_reference(match: re.Match[str]) -> str:
+        nonlocal count
+        count += sum(
+            token.strip().isdigit()
+            for token in re.split(r"[,;、]", match.group(1))
+        )
+        return match.group(0)
+
+    _rewrite_prose_citation_brackets(answer, observe_reference)
+    return count
 
 
 def _finalize_answer_citations(
@@ -1315,6 +1351,7 @@ def _adapt_tool(
     citations: list[dict],
     verifier_content_by_n: dict[int, str] | None = None,
     verifier_meta_by_n: dict[int, dict[str, Any]] | None = None,
+    evidence_capture: RagEvidenceCapture | None = None,
 ) -> AgentTool:
     async def execute(
         arguments: Mapping[str, Any],
@@ -1338,6 +1375,18 @@ def _adapt_tool(
             host_context.search_context_unavailable = False
             reason = result.data.get("no_answer_reason")
             host_context.search_context_no_answer_reason = str(reason) if reason else None
+            if evidence_capture is not None:
+                evidence_capture.record_search_attempt(
+                    str(arguments.get("query", "")),
+                    int(result.data.get("section_count", 0)),
+                    "no_sources" if not host_context.sources else str(reason) if reason else None,
+                )
+            if evidence_capture is not None and result.search_evidence is not None:
+                evidence_capture.record_search(
+                    str(getattr(context, "tool_call_id", "") or ""),
+                    result.content,
+                    result.search_evidence,
+                )
         if host_tool.meta.name in {"search_context", "get_entity"} and result.citations:
             call_id = str(getattr(context, "tool_call_id", "") or "").strip()
             call_citations = {
@@ -1568,6 +1617,7 @@ async def generate_stream(
     principal: VerifiedPrincipal | None = None,
     temperature: float | None = None,
     max_tokens: int | None = None,
+    evidence_capture: RagEvidenceCapture | None = None,
 ) -> AsyncIterator[AgentStreamEvent]:
     """Run one request and expose the SDK event contract to the host transport."""
 
@@ -1698,6 +1748,8 @@ async def generate_stream(
         local_evidence_required
         or (question_scope in {"project", "unknown"} and bool(sources))
     )
+    if evidence_capture is not None:
+        evidence_capture.record_source_scope(len(sources))
     host_context = HostToolContext(
         engine_manager=engine_manager,
         sources=sources,
@@ -1705,6 +1757,7 @@ async def generate_stream(
         persona=agent.persona or {},
         agent=agent,
         route_decision=dict(plan_route_decision),
+        capture_search_evidence=evidence_capture is not None,
     )
 
     try:
@@ -1737,6 +1790,7 @@ async def generate_stream(
                     citations,
                     verifier_content_by_n,
                     verifier_meta_by_n,
+                    evidence_capture=evidence_capture,
                 )
                 for tool in host_tools
             )
@@ -1907,6 +1961,8 @@ async def generate_stream(
                     )
                     if had_citations and not citations:
                         host_context.search_context_no_answer_reason = "context_budget"
+                if evidence_capture is not None:
+                    evidence_capture.record_provider_context(fitted)
                 return fitted
 
             definition = RuntimeAgent(
@@ -2133,6 +2189,10 @@ async def generate_stream(
                         or session_grounded_scope
                         or host_context.search_context_called
                     )
+                    mapped_citation_count = sum(
+                        citation.get("claim_level") == "claim"
+                        for citation in internal_citations
+                    )
                     if (
                         requires_grounded_answer
                         and not has_internal_claim
@@ -2212,7 +2272,22 @@ async def generate_stream(
                                     and "".join(emitted_delta_parts) != canonical_answer
                                 ),
                             }
+                    if evidence_capture is not None:
+                        evidence_capture.record_generation_verdict(
+                            answer_status=answer_status,
+                            grounding_required=requires_grounded_answer,
+                            gate="no_claim_citations" if answer_status == "no_answer" else "accepted",
+                            reason=no_answer_reason,
+                            draft_characters=len(raw_output_text),
+                            citation_marker_count=_numeric_citation_marker_count(sanitized_session_output),
+                            traceable_citation_count=len(
+                                _traceable_answer_citations(internal_citations)
+                            ),
+                            mapped_citation_count=mapped_citation_count,
+                        )
                     canonical_citations = [*internal_citations, *external_citations]
+                    if evidence_capture is not None:
+                        evidence_capture.record_final_citations(internal_citations)
                     session_step = _build_session_audit_step(
                         plan_audit_trace,
                         used_session_citations=(

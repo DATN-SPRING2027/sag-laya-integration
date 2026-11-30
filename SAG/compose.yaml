@@ -46,6 +46,7 @@ services:
     environment:
       SAG_ENVIRONMENT: ${SAG_ENVIRONMENT:-dev}
       SAG_DEBUG: "false"
+      SAG_RAG_TRACE_LOG_ENABLED: ${SAG_RAG_TRACE_LOG_ENABLED:-false}
       # 仅供本地快速启动；切换 prod 时应用会拒绝这个已知弱密钥。
       SAG_SECRET_KEY: ${SAG_SECRET_KEY:-dev-insecure-secret-change-me-in-production-0123456789}
       SAG_BFF_SERVICE_TOKEN: ${SAG_BFF_SERVICE_TOKEN:-}

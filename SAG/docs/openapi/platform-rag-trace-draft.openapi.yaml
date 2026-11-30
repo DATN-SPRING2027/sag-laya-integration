@@ -1,0 +1,352 @@
+openapi: 3.1.0
+info:
+  title: Continuum Platform RAG Trace
+  version: 0.1.0
+  description: |
+    Proposed read contract for the first SAG trace viewer slice.
+    Continuum authorizes the Platform request and returns an allow-listed projection.
+    All paths are proposals pending repository contract review.
+x-contract-status: proposed
+security:
+  - cookieAuth: []
+  - bearerAuth: []
+paths:
+  /api/v1/platform/ai/diagnostics/traces:
+    get:
+      operationId: findPlatformRagTraces
+      summary: Find RAG traces by the exact Continuum request ID
+      description: |
+        Requires platform.diagnostics.trace.read. A request ID can match multiple
+        runs. Latest runs sort first by startedAt and then by traceId. The cursor
+        is opaque and scoped to the same request ID. A successful empty page
+        covers requests with no readable trace.
+      parameters:
+        - in: query
+          name: requestId
+          required: true
+          schema:
+            $ref: '#/components/schemas/OpaqueId'
+        - in: query
+          name: cursor
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 512
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        '200':
+          description: Bounded page of trace summaries.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TracePage'
+        '400':
+          $ref: '#/components/responses/InvalidInput'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/platform/ai/diagnostics/traces/{traceId}:
+    get:
+      operationId: getPlatformRagTrace
+      summary: Read the safe projection of one RAG trace
+      description: |
+        Requires platform.diagnostics.trace.read. Stage labels, statuses and
+        reason codes are server-defined. Evidence references are opaque within
+        the trace. Source bodies and project citations require the existing
+        project-authorized content path.
+      parameters:
+        - in: path
+          name: traceId
+          required: true
+          schema:
+            $ref: '#/components/schemas/OpaqueId'
+      responses:
+        '200':
+          description: Bounded trace detail with recorded evidence checkpoints.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TraceDetail'
+              examples:
+                answered:
+                  $ref: '#/components/examples/Answered'
+                contextTrimmed:
+                  $ref: '#/components/examples/ContextTrimmed'
+        '400':
+          $ref: '#/components/responses/InvalidInput'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/TraceNotFound'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+components:
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: continuum_access
+    bearerAuth:
+      type: http
+      scheme: bearer
+  headers:
+    NoStore:
+      description: Operator diagnostics use a non-cacheable response.
+      schema:
+        type: string
+        const: no-store
+  responses:
+    InvalidInput:
+      description: Invalid identifier, cursor, or page limit.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unauthenticated:
+      description: Platform authentication is required.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Forbidden:
+      description: The session lacks the required Platform diagnostics permission.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    TraceNotFound:
+      description: The trace is missing, has expired, or is unavailable to this session.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unavailable:
+      description: The trace read service is temporarily unavailable.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+  schemas:
+    OpaqueId:
+      type: string
+      minLength: 1
+      maxLength: 128
+      pattern: '^[A-Za-z0-9._:-]+$'
+    NullableId:
+      anyOf:
+        - $ref: '#/components/schemas/OpaqueId'
+        - type: 'null'
+    Error:
+      type: object
+      required: [code, message, requestId]
+      properties:
+        code: {type: string}
+        message: {type: string}
+        requestId:
+          $ref: '#/components/schemas/OpaqueId'
+        details: {}
+    TracePage:
+      type: object
+      additionalProperties: false
+      required: [schemaVersion, items, nextCursor]
+      properties:
+        schemaVersion: {const: 1}
+        items:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/TraceSummary'
+        nextCursor: {type: [string, 'null'], maxLength: 512}
+    TraceSummary:
+      type: object
+      additionalProperties: false
+      required: [traceId, requestId, runId, startedAt, runtimeState, answerStatus, captureState, durationMs, firstTextMs]
+      allOf:
+        - if:
+            properties:
+              runtimeState: {not: {const: completed}}
+          then:
+            properties:
+              answerStatus: {const: null}
+      properties:
+        traceId:
+          $ref: '#/components/schemas/OpaqueId'
+        requestId:
+          $ref: '#/components/schemas/OpaqueId'
+        runId:
+          $ref: '#/components/schemas/NullableId'
+        startedAt: {type: string, format: date-time}
+        runtimeState:
+          enum: [running, completed, failed, cancelled, interrupted]
+        answerStatus:
+          enum: [answered, no_answer, null]
+        captureState:
+          enum: [recorded, partial, truncated]
+          description: Capture coverage for this trace, independently of its answer status.
+        durationMs: {type: [number, 'null'], minimum: 0}
+        firstTextMs:
+          type: [number, 'null']
+          minimum: 0
+          description: Elapsed time until the first nonempty answer text sent on the chat stream.
+    TraceDetail:
+      type: object
+      additionalProperties: false
+      required: [schemaVersion, trace, spans, checkpoints]
+      properties:
+        schemaVersion: {const: 1}
+        trace:
+          $ref: '#/components/schemas/TraceSummary'
+        spans:
+          type: array
+          maxItems: 128
+          items:
+            $ref: '#/components/schemas/Span'
+        checkpoints:
+          type: array
+          maxItems: 64
+          items:
+            $ref: '#/components/schemas/Checkpoint'
+    Span:
+      type: object
+      additionalProperties: false
+      required: [spanId, parentSpanId, sequence, kind, startOffsetMs, durationMs, status]
+      properties:
+        spanId:
+          $ref: '#/components/schemas/OpaqueId'
+        parentSpanId:
+          $ref: '#/components/schemas/NullableId'
+        sequence: {type: integer, minimum: 0}
+        kind:
+          enum: [request, authorization, routing, retrieval, ranking, tool, evidence_pack, model_input, generation, citation]
+        startOffsetMs: {type: [number, 'null'], minimum: 0}
+        durationMs: {type: [number, 'null'], minimum: 0}
+        status:
+          enum: [running, completed, failed, cancelled, interrupted]
+        reason:
+          $ref: '#/components/schemas/Reason'
+    Checkpoint:
+      type: object
+      additionalProperties: false
+      required: [spanId, stage, coverage, items]
+      allOf:
+        - if:
+            properties:
+              coverage: {const: not_recorded}
+          then:
+            properties:
+              items: {maxItems: 0}
+        - if:
+            properties:
+              stage: {const: final_citation}
+          then:
+            properties:
+              items:
+                items:
+                  required: [citationNumber]
+                  properties:
+                    citationNumber: {type: integer}
+                    disposition: {const: present}
+      properties:
+        spanId:
+          $ref: '#/components/schemas/OpaqueId'
+        stage:
+          enum: [retrieval_candidates, retrieval_selected, tool_pack, model_input, final_citation]
+        coverage:
+          enum: [complete, partial, truncated, not_recorded]
+          description: Completeness of the observations returned for this checkpoint.
+        items:
+          type: array
+          maxItems: 32
+          items:
+            $ref: '#/components/schemas/EvidenceItem'
+    EvidenceItem:
+      type: object
+      additionalProperties: false
+      required: [unitRef, disposition]
+      allOf:
+        - if:
+            properties:
+              disposition: {const: removed}
+          then:
+            required: [reason]
+      properties:
+        unitRef:
+          $ref: '#/components/schemas/OpaqueId'
+        disposition:
+          enum: [present, removed]
+          description: Removed is emitted when this stage recorded an explicit removal.
+        versionRef:
+          $ref: '#/components/schemas/NullableId'
+        rank: {type: [integer, 'null'], minimum: 1}
+        citationNumber: {type: [integer, 'null'], minimum: 1}
+        reason:
+          $ref: '#/components/schemas/Reason'
+    Reason:
+      enum: [insufficient_evidence, empty_evidence, weak_evidence, context_budget, context_window_trim, timeout, fallback, provider_error, citation_validation, other]
+  examples:
+    Answered:
+      summary: A passage reaches the provider and is cited
+      value:
+        schemaVersion: 1
+        trace:
+          traceId: trace_fixture_answered
+          requestId: req_fixture_answered
+          runId: run_fixture_answered
+          startedAt: '2026-11-27T00:00:00Z'
+          runtimeState: completed
+          answerStatus: answered
+          captureState: recorded
+          durationMs: 280
+          firstTextMs: 240
+        spans:
+          - {spanId: retrieve, parentSpanId: null, sequence: 1, kind: retrieval, startOffsetMs: 4, durationMs: 80, status: completed}
+          - {spanId: pack, parentSpanId: null, sequence: 2, kind: evidence_pack, startOffsetMs: 84, durationMs: 15, status: completed}
+          - {spanId: input, parentSpanId: null, sequence: 3, kind: model_input, startOffsetMs: 99, durationMs: 3, status: completed}
+          - {spanId: gen, parentSpanId: null, sequence: 4, kind: generation, startOffsetMs: 102, durationMs: 156, status: completed}
+          - {spanId: answer_citation, parentSpanId: null, sequence: 5, kind: citation, startOffsetMs: 260, durationMs: 5, status: completed}
+        checkpoints:
+          - {spanId: retrieve, stage: retrieval_selected, coverage: complete, items: [{unitRef: E-17, disposition: present, rank: 1}]}
+          - {spanId: pack, stage: tool_pack, coverage: complete, items: [{unitRef: E-17, disposition: present}]}
+          - {spanId: input, stage: model_input, coverage: complete, items: [{unitRef: E-17, disposition: present}]}
+          - {spanId: answer_citation, stage: final_citation, coverage: complete, items: [{unitRef: E-17, disposition: present, citationNumber: 1}]}
+    ContextTrimmed:
+      summary: A packed passage is trimmed before generation
+      value:
+        schemaVersion: 1
+        trace:
+          traceId: trace_fixture_trimmed
+          requestId: req_fixture_trimmed
+          runId: run_fixture_trimmed
+          startedAt: '2026-11-27T00:01:00Z'
+          runtimeState: completed
+          answerStatus: no_answer
+          captureState: partial
+          durationMs: 220
+          firstTextMs: null
+        spans:
+          - {spanId: retrieve, parentSpanId: null, sequence: 1, kind: retrieval, startOffsetMs: 5, durationMs: 90, status: completed}
+          - {spanId: pack, parentSpanId: null, sequence: 2, kind: evidence_pack, startOffsetMs: 95, durationMs: 12, status: completed}
+          - {spanId: input, parentSpanId: null, sequence: 3, kind: model_input, startOffsetMs: 107, durationMs: 5, status: completed}
+          - {spanId: gen, parentSpanId: null, sequence: 4, kind: generation, startOffsetMs: 112, durationMs: 108, status: completed, reason: insufficient_evidence}
+        checkpoints:
+          - {spanId: retrieve, stage: retrieval_selected, coverage: complete, items: [{unitRef: E-42, disposition: present, rank: 1}]}
+          - {spanId: pack, stage: tool_pack, coverage: complete, items: [{unitRef: E-42, disposition: present}]}
+          - {spanId: input, stage: model_input, coverage: complete, items: [{unitRef: E-42, disposition: removed, reason: context_window_trim}]}
+          - {spanId: gen, stage: final_citation, coverage: not_recorded, items: []}

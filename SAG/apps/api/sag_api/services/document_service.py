@@ -567,6 +567,41 @@ async def reprocess_document(
         .limit(1)
     )
     if active_job is not None:
+        if document.status == DocumentStatus.FAILED and active_job.type == JobType.PROCESS_DOCUMENT:
+            # A recovered worker can retain an active process job after its document
+            # failed. Repair both rows atomically so completion is not stuck in progress.
+            running = active_job.status == JobStatus.RUNNING
+            job_values: dict = {"error": None, "finished_at": None}
+            if not running:
+                payload = dict(active_job.payload or {})
+                payload.pop("pause_requested", None)
+                payload.pop("resume_requested", None)
+                job_values.update(status=JobStatus.QUEUED, payload=payload)
+            claimed = await _commit_document_job_transition(
+                session,
+                document,
+                active_job,
+                expected_document_status=DocumentStatus.FAILED,
+                document_values={
+                    "status": DocumentStatus.PENDING,
+                    "error": None,
+                    "error_layer": None,
+                    "error_stage": None,
+                },
+                expected_job_status=active_job.status,
+                job_values=job_values,
+            )
+            if not claimed:
+                await _raise_document_control_conflict(
+                    session,
+                    document_id,
+                    action="reprocess",
+                    fallback="Document or processing job state has changed, please refresh and retry",
+                )
+            await touch_source_revision(session, source.id)
+            await session.commit()
+            if not running:
+                await _enqueue_persisted_job(job_queue, active_job.id)
         return active_job
     latest = await session.scalar(
         select(Job)
