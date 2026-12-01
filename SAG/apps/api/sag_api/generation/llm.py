@@ -181,21 +181,29 @@ class LLMClient:
         response_format: dict[str, Any] | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        model_override: str | None = None,
+        extra_body_override: dict[str, Any] | None = None,
     ) -> Any:
         from sag_api.core.model_providers import get_model_provider
 
+        provider = get_model_provider(self._settings.llm_provider)
         resolved_temperature = (
-            get_model_provider(self._settings.llm_provider).resolve_temperature(float(temperature))
+            provider.resolve_temperature(float(temperature))
             if temperature is not None
             else self._settings.effective_llm_temperature
         )
         resolved_max_tokens = (
-            max(1, min(int(max_tokens), int(self._settings.llm_context_window)))
+            max(1, min(int(max_tokens), int(self._settings.effective_llm_context_window)))
             if max_tokens is not None
             else self._settings.llm_max_tokens
         )
+        routed_model = (
+            provider.route_model(model_override)
+            if model_override and model_override.strip()
+            else self._settings.routed_llm_model
+        )
         request: dict[str, Any] = {
-            "model": self._settings.routed_llm_model,
+            "model": routed_model,
             "api_key": self._settings.llm_api_key,
             "timeout": self._settings.llm_timeout_ms / 1000,
             "num_retries": self._settings.llm_max_retries,
@@ -213,6 +221,10 @@ class LLMClient:
             # SAG-CHAT-003: avoid multiplicative retries across structured-output fallback tiers
             if self._settings.llm_structured_output_mode == "auto":
                 request["num_retries"] = 0
+        if extra_body_override:
+            merged_extra = dict(self._settings.llm_extra_body or {})
+            merged_extra.update(extra_body_override)
+            request["extra_body"] = merged_extra
         if self._settings.llm_base_url:
             request["api_base"] = self._settings.llm_base_url
         normalized = apply_litellm_completion_policy(self._settings, request)
@@ -426,6 +438,53 @@ class LLMClient:
             content = _attr(_attr(choices[0], "message", {}), "content", "") or ""
             record_llm_usage(
                 model=self._settings.llm_model,
+                usage=extract_chat_usage(_attr(resp, "usage"), messages, content),
+            )
+            return content
+        except ApiError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            raise _classify_llm_error(e, stage=ErrorStage.GENERATE) from e
+
+    async def complete_with_options(
+        self,
+        messages: list[Message],
+        *,
+        response_format: dict[str, Any] | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        model_override: str | None = None,
+        enable_thinking: bool | None = None,
+        thinking_budget: int | None = None,
+    ) -> str:
+        """Completion with optional role-specific model override and bounded thinking controls."""
+        self._ensure_configured()
+        extra_body: dict[str, Any] | None = None
+        if enable_thinking is not None:
+            extra_body = {"enable_thinking": bool(enable_thinking)}
+            if enable_thinking and thinking_budget is not None and int(thinking_budget) > 0:
+                extra_body["thinking_budget"] = int(thinking_budget)
+        effective_model = (model_override or "").strip() or self._settings.llm_model
+        try:
+            resp = await self._create_completion(
+                messages,
+                response_format=response_format,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                model_override=model_override,
+                extra_body_override=extra_body,
+            )
+            choices = _attr(resp, "choices", []) or []
+            if not choices:
+                raise UpstreamError(
+                    "模型未返回候选答案",
+                    code=ErrorCode.LLM_EMPTY_RESPONSE,
+                    layer=ErrorLayer.LLM,
+                    stage=ErrorStage.GENERATE,
+                )
+            content = _attr(_attr(choices[0], "message", {}), "content", "") or ""
+            record_llm_usage(
+                model=effective_model,
                 usage=extract_chat_usage(_attr(resp, "usage"), messages, content),
             )
             return content

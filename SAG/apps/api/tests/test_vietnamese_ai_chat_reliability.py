@@ -211,8 +211,8 @@ async def test_search_context_tool_preserves_catalog_cardinality_and_exposes_fil
     assert captured_calls[0]["query"] == "Liệt kê tất cả các tài liệu hiện có trong dự án Database"
     assert int(captured_calls[0]["top_k"] or 0) >= 50
     assert len(result.citations) == 16
-    assert "file=00_SCHEMA_DOC.md;" in result.content
-    assert "file=15_SCHEMA_DOC.md;" in result.content
+    assert "00_SCHEMA_DOC.md" in result.content
+    assert "15_SCHEMA_DOC.md" in result.content
     assert "16" in result.content
 
 
@@ -524,5 +524,5 @@ async def test_search_context_standard_query_emits_mandatory_citation_gate_instr
     assert "[n]" in header
     assert "TUYỆT ĐỐI KHÔNG gắn" in header
     assert _CITATION_REFERENCE.findall(header) == []
-    assert body.startswith("[1] 1. Lý do lựa chọn Next.js")
+    assert body.startswith("[1] 02_FRONTEND_NEXTJS.md › 1. Lý do lựa chọn Next.js")
 

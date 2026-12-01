@@ -170,12 +170,12 @@ async def test_three_site_metadata_suffix_sync_across_tool_search_and_verifier(
     assert "[" not in computed and "]" not in computed
     assert len(computed) <= 50
 
-    # Site 1a: tools/builtin.py:_format_sections (passage branch)
+    # Site 1a: tools/builtin.py:_format_sections (passage branch — clean 1-line Cognitive header)
     passage_rendered = _format_sections([sec], offset=0)
     passage_lines = passage_rendered.splitlines()
-    assert passage_lines[0] == f"[1] {sec.heading} {expected_suffix}"
-    assert passage_lines[1].startswith("Locator: file=hr_policy.pdf;")
-    assert passage_lines[2] == sec.content
+    assert passage_lines[0].startswith("[1] hr_policy.pdf › HR > Leave (tr.2)")
+    assert passage_lines[0].endswith(f" {expected_suffix}")
+    assert passage_lines[1] == sec.content
 
     # Site 1b: tools/builtin.py:_format_sections (event branch)
     ev = GraphEventInfo(
@@ -188,8 +188,9 @@ async def test_three_site_metadata_suffix_sync_across_tool_search_and_verifier(
     )
     event_rendered = _format_sections([sec], offset=0, events=[ev])
     event_lines = event_rendered.splitlines()
-    assert event_lines[0] == f"[1] Sự kiện: {ev.title} {expected_suffix}"
-    assert event_lines[1].startswith("Locator: file=hr_policy.pdf;")
+    assert event_lines[0].startswith("[1] hr_policy.pdf › HR > Leave (tr.2)")
+    assert event_lines[0].endswith(f" {expected_suffix}")
+    assert event_lines[1] == f"Sự kiện: {ev.title}"
     assert f"Bằng chứng nguyên văn:\n{sec.content}" in event_rendered
 
     # Site 2: services/evidence_service.py:_search_prompt_messages
@@ -345,7 +346,7 @@ async def test_zero_legacy_drift_when_metadata_unset(monkeypatch: pytest.MonkeyP
     # Site 1a: _format_sections passage branch
     passage = _format_sections([legacy_sec], offset=0)
     passage_lines = passage.splitlines()
-    assert passage_lines[0] == "[1] Leave Policy"
+    assert passage_lines[0] == "[1] hr_policy.pdf › HR > Leave (tr.2)"
     assert not passage_lines[0].endswith(" ")
 
     # Site 1b: _format_sections event branch
@@ -359,7 +360,8 @@ async def test_zero_legacy_drift_when_metadata_unset(monkeypatch: pytest.MonkeyP
     )
     event_out = _format_sections([legacy_sec], offset=0, events=[ev])
     event_lines = event_out.splitlines()
-    assert event_lines[0] == "[1] Sự kiện: Policy Event"
+    assert event_lines[0] == "[1] hr_policy.pdf › HR > Leave (tr.2)"
+    assert event_lines[1] == "Sự kiện: Policy Event"
     assert not event_lines[0].endswith(" ")
 
     # Site 2: _search_prompt_messages
@@ -390,7 +392,8 @@ async def test_zero_legacy_drift_when_metadata_unset(monkeypatch: pytest.MonkeyP
     res = await SearchContextTool().invoke({"query": "Leave?"}, tool_ctx)
     header, body = res.content.split("\n\n", 1)
     assert "Lưu ý thẩm quyền & xung đột" not in header
-    assert body.startswith("[1] Leave Policy\nLocator:")
+    assert body.startswith("[1] hr_policy.pdf › HR > Leave (tr.2)")
+    assert "Locator:" not in body
 
     # Site 3: _verify_grounded_entailment evidence line has exact legacy format
     seen_user: list[str] = []

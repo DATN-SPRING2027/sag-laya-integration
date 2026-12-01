@@ -147,7 +147,9 @@ _SYSTEM_PROMPT = (
     "project_documents (uploaded knowledge base), hybrid_both (needs both or uncertain), or full_session_audit.\n"
     "- temporal_mode: current_effective (latest confirmed state), change_lineage (why/how a decision changed), "
     "past_point (when/what at a specific past point), or atemporal.\n"
-    "- answer_shape: fact_answer, multi_facet_compare, document_list, exhaustive_count, summarize_set, open_document.\n"
+    "- answer_shape: fact_answer (default for normal factual/policy/procedural QA even if referencing a document), "
+    "multi_facet_compare, document_list (ONLY when user explicitly asks to list/enumerate files or documents), "
+    "exhaustive_count, summarize_set, open_document.\n"
     "- intent_flags: booleans needs_retrieval, needs_time (asks current date/time), "
     "needs_web (explicit internet/news/weather), needs_clarification (too vague on turn 1), "
     "is_pure_math_or_transform (standalone calculation/translation/rewrite with no private context).\n"
@@ -596,6 +598,420 @@ def _should_downgrade_http_json_schema(status_code: int, body_text: str) -> bool
     return "json_schema" in lowered or "response_format" in lowered
 
 
+_SYSTEMONE_QUESTIONS: dict[str, dict[str, Any]] = {
+    "intent_type": {
+        "type": "choice",
+        "instructions": "What is the primary intent of the user message in `query`?",
+        "criteria": {
+            "chit_chat": (
+                "Greetings (hello/xin chào), goodbye, thank you, asking who you are / what you can do, "
+                "or casual small talk needing no lookup"
+            ),
+            "factual_lookup": (
+                "Questions asking for facts, rules, policies, legal fines, procedures, document contents, "
+                "or listing/counting documents"
+            ),
+            "complex_reasoning": (
+                "Comparison, multi-hop bridge reasoning across 2+ facts/entities, "
+                "lineage/why-changed analysis, or deep synthesis"
+            ),
+            "command": (
+                "Standalone text transform (translate, rewrite, format) or pure math on user-provided text "
+                "with no knowledge lookup"
+            ),
+        },
+    },
+    "question_scope": {
+        "type": "choice",
+        "instructions": "What knowledge scope does `query` belong to?",
+        "criteria": {
+            "general": (
+                "Greetings, small talk, pure public world/coding/math concepts with no private documents needed"
+            ),
+            "project": (
+                "Uploaded documents, legal/company/project policies, system design/specs/runbooks, "
+                "facts, document listing, or follow-ups about prior turns"
+            ),
+            "application": (
+                "ONLY live workspace UI records such as my personal tasks, workspace members list, "
+                "or account settings (NEVER system specs, policies, or runbooks documented in uploaded files)"
+            ),
+        },
+    },
+    "memory_scope": {
+        "type": "choice",
+        "instructions": "Which evidence source does `query` primarily require?",
+        "criteria": {
+            "none": (
+                "Casual greeting, thanks, identity question, or standalone request needing no prior chat or documents"
+            ),
+            "session_history": (
+                "Recalling earlier chat turns, user preferences, assigned owners, open tasks, "
+                "or team decisions in this chat"
+            ),
+            "project_documents": (
+                "Looking up uploaded documents, policies, legal texts, specs, contracts, or canonical knowledge base"
+            ),
+            "hybrid_both": (
+                "Comparing, cross-checking, or combining prior chat discussion with uploaded project documents"
+            ),
+            "full_session_audit": (
+                "Exhaustive summary or complete list of all decisions, tasks, or topics across the entire conversation"
+            ),
+        },
+    },
+    "temporal_mode": {
+        "type": "choice",
+        "instructions": "How does `query` treat time and document version updates?",
+        "criteria": {
+            "current_effective": "Needs the latest active/confirmed rule, current owner, or current working state",
+            "change_lineage": (
+                "Asks why, how, or when a decision/plan/policy changed from an earlier option to a newer one"
+            ),
+            "past_point": "Asks specifically when something happened or what applied at a specific past meeting/date",
+            "atemporal": "General factual, legal, or conceptual question without temporal state transitions",
+        },
+    },
+    "answer_shape": {
+        "type": "choice",
+        "instructions": (
+            "What output shape does `query` expect? Choose document_list ONLY when explicitly asking to "
+            "list or enumerate files or documents."
+        ),
+        "criteria": {
+            "fact_answer": (
+                "Direct factual answer, rule, fine, roles, explanation, or procedure from passages "
+                "(default even when referencing a specific document)"
+            ),
+            "multi_facet_compare": (
+                "Comparison, contrast, or multi-aspect synthesis across multiple entities or options"
+            ),
+            "document_list": (
+                "ONLY when explicitly asking to list, find, or show a catalog/list of filenames or documents"
+            ),
+            "exhaustive_count": "Explicitly counting how many files, documents, or records match a condition",
+            "summarize_set": "Explicitly summarizing an overview across a broad set of documents or topics",
+            "open_document": "Explicitly opening or displaying one specific named file",
+        },
+    },
+    "domain": {
+        "type": "choice",
+        "instructions": "Which domain does `query` belong to?",
+        "criteria": {
+            "technical": "Programming, software, engineering, architecture, SRE, bugs, APIs",
+            "business_hr": "Legal, HR, company policy, finance, contracts, operations, governance",
+            "general": "General conversation, casual talk, trivia, history, or common knowledge",
+        },
+    },
+    "retrieval_mode_hint": {
+        "type": "choice",
+        "instructions": "Which retrieval strategy best fits `query`?",
+        "criteria": {
+            "auto": "Standard single-topic factual lookup or casual chat",
+            "exact": "Exact identifier, code, clause number, quoted phrase, or file path lookup",
+            "entity_relational": "Relationships, roles, or attributes of specific named entities",
+            "temporal": "Time-ordered, latest-change, or historical point-in-time query",
+            "global_topic": "Broad catalog, overview, or theme across many documents",
+            "multi_hop": (
+                "Multi-step bridge question chaining 2+ separate facts/documents "
+                "(e.g., find unknown entity X from clue 1, then find attribute/event of X)"
+            ),
+        },
+    },
+    "needs_time": {
+        "type": "noul",
+        "instructions": "Does `query` explicitly ask for the current date, current time, or today's relative date?",
+    },
+    "needs_web": {
+        "type": "noul",
+        "instructions": "Does `query` explicitly require live Internet/web search, current news, or weather?",
+    },
+    "needs_clarification": {
+        "type": "noul",
+        "instructions": (
+            "Is `query` too vague or missing essential context on turn 1 to answer without asking for clarification?"
+        ),
+    },
+}
+
+_SYSTEMONE_NOUL_THRESHOLD = 0.55
+_SYSTEMONE_CLARIFICATION_THRESHOLD = 0.65
+
+
+class _RouterInvalidJsonError(ValueError):
+    """Raised when an HTTP decision router returns non-JSON response content."""
+
+
+def _is_systemone_model(provider: str, model: str) -> bool:
+    if provider != "siliconflow":
+        return False
+    normalized = (model or "").strip().lower()
+    return (
+        normalized.startswith("kev-")
+        or normalized.startswith("systemone/")
+        or normalized == "systemone"
+    )
+
+
+def _build_systemone_state(
+    normalized_query: str,
+    *,
+    prior_turns: Sequence[Mapping[str, Any]] | None,
+    has_thread_history: bool,
+    has_sources: bool,
+    web_enabled: bool,
+    scoped: bool,
+    context: Mapping[str, Any] | None,
+) -> str:
+    state: dict[str, Any] = {
+        "query": normalized_query,
+        "has_thread_history": bool(has_thread_history or prior_turns),
+        "has_sources": bool(has_sources),
+        "web_enabled": bool(web_enabled),
+        "scoped": bool(scoped),
+    }
+    if context:
+        extra = {k: v for k, v in context.items() if k != "query"}
+        if extra:
+            state["extra_context"] = extra
+    if prior_turns:
+        history_snippets: list[str] = []
+        for item in list(prior_turns)[-_MAX_PRIOR_TURNS:]:
+            role = item.get("role")
+            if role not in {"user", "assistant"}:
+                continue
+            text = _extract_turn_text(item.get("content"))
+            if not text:
+                continue
+            label = "User" if role == "user" else "Assistant"
+            truncated = text[:_MAX_TURN_CHARS] + ("..." if len(text) > _MAX_TURN_CHARS else "")
+            history_snippets.append(f"{label}: {truncated}")
+        if history_snippets:
+            state["prior_turns"] = history_snippets
+    return json.dumps(state, ensure_ascii=False, default=str)
+
+
+def _systemone_noul_score(answers: Mapping[str, Any], key: str) -> float:
+    entry = answers.get(key)
+    if not isinstance(entry, Mapping):
+        return 0.0
+    raw = entry.get("noul")
+    if raw is None:
+        raw = entry.get("probability")
+    return _confidence(raw)
+
+
+def _systemone_choice_entry(
+    answers: Mapping[str, Any],
+    key: str,
+    *,
+    valid_values: frozenset[str],
+    default: str,
+) -> tuple[str | None, float]:
+    entry = answers.get(key)
+    if entry is None:
+        return default, 0.0
+    if not isinstance(entry, Mapping):
+        return None, 0.0
+    raw_choice = entry.get("choice")
+    if not isinstance(raw_choice, str):
+        return None, 0.0
+    choice = raw_choice.strip().lower()
+    if choice not in valid_values:
+        return None, 0.0
+    conf = _confidence(entry.get("confidence", 0.5))
+    return choice, conf
+
+
+def _parse_systemone_answers(answers: Mapping[str, Any]) -> dict[str, Any] | None:
+    if not isinstance(answers, Mapping):
+        return None
+    intent_entry = answers.get("intent_type")
+    if not isinstance(intent_entry, Mapping):
+        return None
+    raw_intent = intent_entry.get("choice")
+    if not isinstance(raw_intent, str) or not raw_intent.strip():
+        return None
+    intent_choice = raw_intent.strip().lower()
+    intent_confidence = _confidence(intent_entry.get("confidence", 0.5))
+    if intent_confidence == 0.0 and isinstance(intent_entry.get("probabilities"), Mapping):
+        probs = intent_entry["probabilities"]
+        if raw_intent in probs:
+            intent_confidence = _confidence(probs[raw_intent])
+
+    if intent_choice in {"chit_chat", "chat", "greeting"}:
+        coarse_intent = "CHAT" if intent_confidence >= CHAT_HIGH_CONFIDENCE else "AMBIGUOUS"
+    elif intent_choice in {"factual_lookup", "complex_reasoning", "knowledge"}:
+        coarse_intent = "KNOWLEDGE"
+    elif intent_choice == "command":
+        coarse_intent = "COMMAND"
+    elif intent_choice == "ambiguous":
+        coarse_intent = "AMBIGUOUS"
+    else:
+        return None
+
+    question_scope, _ = _systemone_choice_entry(
+        answers,
+        "question_scope",
+        valid_values=VALID_QUESTION_SCOPES,
+        default="general" if coarse_intent == "CHAT" else "unknown",
+    )
+    if question_scope is None:
+        return None
+
+    memory_scope, _ = _systemone_choice_entry(
+        answers,
+        "memory_scope",
+        valid_values=VALID_MEMORY_SCOPES,
+        default="none" if coarse_intent == "CHAT" else "project_documents",
+    )
+    if memory_scope is None:
+        return None
+    if coarse_intent == "CHAT":
+        memory_scope = "none"
+    elif (
+        question_scope in {"general", "application"}
+        and memory_scope in {"project_documents", "hybrid_both", "session_history", "full_session_audit"}
+    ):
+        # SystemOne evaluates each question independently; reconcile contradictory
+        # (question_scope="general"|"application", memory_scope="project_documents"/session)
+        # so business/system-spec queries mentioning "hệ thống"/"service" do not drop into
+        # ungrounded Tier 0 or strip search_context.
+        question_scope = "project"
+
+    temporal_mode, _ = _systemone_choice_entry(
+        answers,
+        "temporal_mode",
+        valid_values=VALID_TEMPORAL_MODES,
+        default="atemporal",
+    )
+    if temporal_mode is None:
+        return None
+    if coarse_intent == "CHAT":
+        temporal_mode = "atemporal"
+
+    answer_shape, _ = _systemone_choice_entry(
+        answers,
+        "answer_shape",
+        valid_values=VALID_ANSWER_SHAPES,
+        default="fact_answer",
+    )
+    if answer_shape is None:
+        return None
+
+    domain, _ = _systemone_choice_entry(
+        answers,
+        "domain",
+        valid_values=VALID_DOMAINS,
+        default="general",
+    )
+    if domain is None:
+        return None
+
+    retrieval_mode_hint, _ = _systemone_choice_entry(
+        answers,
+        "retrieval_mode_hint",
+        valid_values=VALID_RETRIEVAL_MODE_HINTS,
+        default="auto",
+    )
+    if retrieval_mode_hint is None:
+        return None
+    if intent_choice == "complex_reasoning" and retrieval_mode_hint == "auto":
+        retrieval_mode_hint = "multi_hop"
+
+    is_pure_math_or_transform = intent_choice == "command"
+    needs_time = _systemone_noul_score(answers, "needs_time") >= _SYSTEMONE_NOUL_THRESHOLD
+    needs_web = _systemone_noul_score(answers, "needs_web") >= _SYSTEMONE_NOUL_THRESHOLD
+    needs_clarification = (
+        _systemone_noul_score(answers, "needs_clarification") >= _SYSTEMONE_CLARIFICATION_THRESHOLD
+    )
+    if coarse_intent == "CHAT" or is_pure_math_or_transform:
+        needs_retrieval = False
+    elif needs_time and question_scope == "general" and memory_scope == "none":
+        needs_retrieval = False
+    else:
+        needs_retrieval = True
+
+    target_unit = (
+        "document"
+        if answer_shape in {"document_list", "exhaustive_count", "summarize_set", "open_document"}
+        else "passage"
+    )
+    is_catalog_query = (
+        answer_shape in {"document_list", "exhaustive_count"} and retrieval_mode_hint == "global_topic"
+    )
+
+    return {
+        "coarse_intent": coarse_intent,
+        "question_scope": question_scope,
+        "memory_scope": memory_scope,
+        "temporal_mode": temporal_mode,
+        "answer_shape": answer_shape,
+        "intent_flags": {
+            "needs_retrieval": needs_retrieval,
+            "needs_time": needs_time,
+            "needs_web": needs_web,
+            "needs_clarification": needs_clarification,
+            "is_pure_math_or_transform": is_pure_math_or_transform,
+        },
+        "domain": domain,
+        "confidence": intent_confidence,
+        "reason_codes": [f"SYSTEMONE_{intent_choice.upper()}"],
+        "order_mode": "relevance",
+        "explicit_count": None,
+        "target_unit": target_unit,
+        "is_catalog_query": is_catalog_query,
+        "retrieval_mode_hint": retrieval_mode_hint,
+        "subqueries": [],
+        "topic_slot_key": None,
+        "hierarchy_bias": "none",
+        "entities": [],
+    }
+
+
+async def _call_siliconflow_systemone_router(
+    *,
+    base_url: str,
+    api_key: str,
+    model: str,
+    state: str,
+    timeout_seconds: float,
+    http_transport: httpx.AsyncBaseTransport | None,
+) -> tuple[dict[str, Any] | None, str, Any]:
+    endpoint = f"{base_url.rstrip('/')}/systemone"
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    body: dict[str, Any] = {
+        "model": model,
+        "state": state,
+        "questions": _SYSTEMONE_QUESTIONS,
+    }
+    client_kwargs: dict[str, Any] = {
+        "timeout": httpx.Timeout(timeout_seconds, connect=min(3.0, timeout_seconds)),
+    }
+    if http_transport is not None:
+        client_kwargs["transport"] = http_transport
+
+    async with httpx.AsyncClient(**client_kwargs) as client:
+        response = await client.post(endpoint, headers=headers, json=body)
+        response.raise_for_status()
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise _RouterInvalidJsonError("systemone router returned invalid JSON") from exc
+
+    if not isinstance(payload, dict):
+        return None, model, None
+    answers = payload.get("answers")
+    resolved_model = str(payload.get("model") or model)
+    raw_usage = payload.get("usage")
+    if not isinstance(answers, dict):
+        return None, resolved_model, raw_usage
+    return answers, resolved_model, raw_usage
+
+
 async def _call_openai_compatible_router(
     *,
     base_url: str,
@@ -810,29 +1226,59 @@ async def route_query_async(
             if cached_decision is not None:
                 return cached_decision
 
+    use_systemone = _is_systemone_model(provider, model)
     try:
-        raw_content, resolved_model, raw_usage = await _call_openai_compatible_router(
-            base_url=base_url,
-            api_key=api_key,
-            model=model,
-            messages=messages,
-            timeout_seconds=timeout_seconds,
-            http_transport=http_transport,
-        )
+        if use_systemone:
+            state_str = _build_systemone_state(
+                cleaned,
+                prior_turns=prior_turns,
+                has_thread_history=has_thread_history,
+                has_sources=has_sources,
+                web_enabled=web_enabled,
+                scoped=scoped,
+                context=context,
+            )
+            raw_answers, resolved_model, raw_usage = await _call_siliconflow_systemone_router(
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+                state=state_str,
+                timeout_seconds=timeout_seconds,
+                http_transport=http_transport,
+            )
+        else:
+            raw_content, resolved_model, raw_usage = await _call_openai_compatible_router(
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+                messages=messages,
+                timeout_seconds=timeout_seconds,
+                http_transport=http_transport,
+            )
     except httpx.TimeoutException:
         return _degraded_decision(query, "decision_timeout")
     except httpx.HTTPStatusError as exc:
         log.warning("Decision router HTTP request failed (HTTP %d)", exc.response.status_code)
         return _degraded_decision(query, f"decision_http_{exc.response.status_code}")
+    except _RouterInvalidJsonError:
+        latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+        return _degraded_decision(query, "decision_invalid_json", latency_ms=latency_ms)
     except Exception as exc:  # noqa: BLE001
         log.warning("Decision router request failed (%s)", type(exc).__name__)
         return _degraded_decision(query, "decision_request_failed")
 
     latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
     _record_decision_token_usage(resolved_model, raw_usage, cleaned)
-    parsed = decode_json_object(raw_content)
-    if parsed is None:
-        return _degraded_decision(query, "decision_invalid_json", latency_ms=latency_ms)
+    if use_systemone:
+        if raw_answers is None:
+            return _degraded_decision(query, "decision_invalid_schema", latency_ms=latency_ms)
+        parsed = _parse_systemone_answers(raw_answers)
+        if parsed is None:
+            return _degraded_decision(query, "decision_invalid_schema", latency_ms=latency_ms)
+    else:
+        parsed = decode_json_object(raw_content)
+        if parsed is None:
+            return _degraded_decision(query, "decision_invalid_json", latency_ms=latency_ms)
 
     decision = _parse_unified_decision_payload(
         query,

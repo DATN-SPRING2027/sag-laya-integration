@@ -5,9 +5,12 @@ from __future__ import annotations
 from sag_api.core.errors import NotFoundError
 from sag_api.tools.base import Tool
 from sag_api.tools.builtin import (
+    ExpandEvidenceTool,
     GetEntityTool,
     GetTimeTool,
+    ListDocumentsTool,
     OpenWebPageTool,
+    ReadSectionTool,
     SearchContextTool,
     WebSearchTool,
 )
@@ -45,6 +48,9 @@ class ToolRegistry:
 
 registry = ToolRegistry()
 registry.register(SearchContextTool())
+registry.register(ExpandEvidenceTool())
+registry.register(ReadSectionTool())
+registry.register(ListDocumentsTool())
 registry.register(GetEntityTool())
 registry.register(GetTimeTool())
 registry.register(WebSearchTool())

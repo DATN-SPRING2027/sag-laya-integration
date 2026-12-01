@@ -384,6 +384,7 @@ async def test_decision_router_llm_cache_enabled_and_sf_test_key_bypass_removed(
     monkeypatch.setattr(settings, "decision_api_key", "")
     monkeypatch.setattr(settings, "siliconflow_api_key", "sf-test-key")
     monkeypatch.setattr(settings, "siliconflow_base_url", "https://router.example.com/v1")
+    monkeypatch.setattr(settings, "decision_model", "Qwen/Qwen2.5-7B-Instruct")
     http_calls = 0
 
     async def fake_call_openai(**_kwargs):
@@ -395,6 +396,36 @@ async def test_decision_router_llm_cache_enabled_and_sf_test_key_bypass_removed(
     await route_query_async("Cache check query?", use_cache=True)
     await route_query_async("Cache check query?", use_cache=True)
     assert http_calls == 1
+
+    # SiliconFlow SystemOne (Kev-4b) also shares the decision cache with zero sf-test-key bypass
+    clear_decision_route_cache()
+    monkeypatch.setattr(settings, "decision_model", "Kev-4b")
+    sysone_calls = 0
+
+    async def fake_call_systemone(**_kwargs):
+        nonlocal sysone_calls
+        sysone_calls += 1
+        return (
+            {
+                "intent_type": {"choice": "factual_lookup", "confidence": 0.92},
+                "question_scope": {"choice": "project", "confidence": 0.9},
+                "memory_scope": {"choice": "project_documents", "confidence": 0.9},
+                "temporal_mode": {"choice": "atemporal", "confidence": 0.9},
+                "answer_shape": {"choice": "fact_answer", "confidence": 0.9},
+                "domain": {"choice": "business_hr", "confidence": 0.85},
+                "retrieval_mode_hint": {"choice": "auto", "confidence": 0.8},
+                "needs_time": {"noul": 0.05},
+                "needs_web": {"noul": 0.05},
+                "needs_clarification": {"noul": 0.05},
+            },
+            "Kev-4b",
+            None,
+        )
+
+    monkeypatch.setattr(decision_router, "_call_siliconflow_systemone_router", fake_call_systemone)
+    await route_query_async("Cache check query?", use_cache=True)
+    await route_query_async("Cache check query?", use_cache=True)
+    assert sysone_calls == 1
 
 
 @pytest.mark.asyncio

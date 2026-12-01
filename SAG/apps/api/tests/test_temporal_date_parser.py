@@ -327,3 +327,38 @@ def test_repeated_invalid_dates_400_tokens_under_5ms() -> None:
         best_ms = min(samples)
         assert best_ms < 5.0, f"Parser exceeded 5ms ({best_ms:.2f}ms) on repeated invalid dates"
 
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "người phụ nữ Đức thực hiện nghi lễ trừ tà trong năm trước khi bà qua đời",
+        "tháng trước khi hợp đồng hết hiệu lực cần thông báo bao lâu",
+        "tuần trước lúc bàn giao dự án có sự cố gì",
+        "quý trước đó doanh thu là bao nhiêu",
+        "3 năm trước công ty áp dụng quy định nào",
+        "5 tháng trước nhân viên này làm ở phòng nào",
+        "the previous year before the merger was announced",
+        "events during the last month of the contract",
+        "what happened in the last year before retirement",
+    ],
+)
+def test_tier5_event_relative_and_duration_clauses_return_none(query: str) -> None:
+    ref = datetime(2026, 6, 18, 14, 0, 0, tzinfo=UTC)
+    assert extract_as_of_datetime(query, reference_time=ref) is None, (
+        f"Event-relative/duration phrase falsely parsed as wall-clock date: {query!r}"
+    )
+
+
+def test_tier5_true_deictic_relative_phrases_still_resolve() -> None:
+    ref = datetime(2026, 6, 18, 14, 0, 0, tzinfo=UTC)
+    assert extract_as_of_datetime("Chính sách năm trước là gì?", reference_time=ref) == datetime(
+        2025, 12, 31, 23, 59, 59, 999999, tzinfo=UTC
+    )
+    assert extract_as_of_datetime("Báo cáo tháng trước có gì mới?", reference_time=ref) == datetime(
+        2026, 5, 31, 23, 59, 59, 999999, tzinfo=UTC
+    )
+    assert extract_as_of_datetime("What was the policy last year?", reference_time=ref) == datetime(
+        2025, 12, 31, 23, 59, 59, 999999, tzinfo=UTC
+    )
+
+
