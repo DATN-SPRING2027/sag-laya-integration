@@ -1178,3 +1178,111 @@ async def test_explicit_as_of_override_promotes_past_point_and_retrieves_histori
     finally:
         await db_engine.dispose()
 
+
+@pytest.mark.asyncio
+async def test_implicit_past_point_falls_back_on_unversioned_corpus_but_never_bypasses_explicit_or_dated_corpora(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When documents are uploaded with no effective_from (valid_from = upload ts in 2026),
+    an implicitly parsed past year (e.g. 'phim năm 2015') must not wipe the entire corpus to 0 hits,
+    whereas explicit API as_of OR corpora carrying explicit effective_from dates stay strictly filtered."""
+    upload_ts = datetime(2026, 6, 1, 10, 0, 0, tzinfo=UTC)
+    v_inf = datetime(9999, 12, 31, 23, 59, 59, tzinfo=UTC)
+    c_film = "Star Wars: Thần Lực Thức Tỉnh là bộ phim năm 2015 có sự tham gia của Lupita Nyong'o."
+
+    # A. Unversioned archive uploaded in 2026 (effective_from=None)
+    db_unver, _f1, src1 = await _seed_versioned_db(
+        monkeypatch,
+        [
+            {
+                "document_id": "doc-film",
+                "version_id": "v-film",
+                "version_no": 1,
+                "valid_from": upload_ts,
+                "valid_to": v_inf,
+                "effective_from": None,
+                "units": [("u-film", "Star Wars", c_film)],
+            }
+        ],
+    )
+    monkeypatch.setattr(surs, "capture_routing_decisions", AsyncMock(return_value={}))
+    monkeypatch.setattr(surs, "_query_vector", AsyncMock(return_value=[1.0, 0.0]))
+    qdrant_film = {"v-film": [_qdrant_point("v-film", "u-film", c_film, 0.92)]}
+    try:
+        async with _make_mock_qdrant_client(qdrant_film) as client:
+            engine = SimpleNamespace(get_search_unit_qdrant_client=AsyncMock(return_value=client))
+            # 1. Implicit parsed past_point ("năm 2015") -> falls back cleanly on unversioned corpus
+            out_implicit = await surs._retrieve_search_unit_sections(
+                engine,
+                [src1],
+                "Lupita Nyong'o đóng phim nào năm 2015?",
+                principal=_principal(),
+                top_k=5,
+                query_strategy_plan=plan_query(
+                    "Lupita Nyong'o đóng phim nào năm 2015?",
+                    temporal_mode="past_point",
+                ),
+                candidate_limit=10,
+                deadline=asyncio.get_running_loop().time() + 5.0,
+            )
+            assert [s.document_version_id for s in out_implicit.sections] == ["v-film"]
+            assert out_implicit.stats.get("temporal_as_of_fallback") == "unversioned_corpus_upload_ts"
+
+            # 2. Explicit API as_of=2015-12-31 -> MUST remain strictly filtered (0 hits)
+            out_explicit = await surs._retrieve_search_unit_sections(
+                engine,
+                [src1],
+                "Lupita Nyong'o đóng phim nào?",
+                principal=_principal(),
+                top_k=5,
+                query_strategy_plan=plan_query(
+                    "Lupita Nyong'o đóng phim nào?",
+                    temporal_mode="past_point",
+                    as_of=datetime(2015, 12, 31, 23, 59, 59, tzinfo=UTC),
+                ),
+                candidate_limit=10,
+                deadline=asyncio.get_running_loop().time() + 5.0,
+            )
+            assert out_explicit.sections == []
+    finally:
+        await db_unver.dispose()
+
+    # B. Explicitly effective-dated policy corpus (effective_from=2024-01-01) asked about year 2020
+    #    MUST NOT leak 2024 policy into 2020 even on implicit past_point!
+    c_pol = "Chính sách nghỉ phép hiệu lực từ năm 2024 quy định 15 ngày."
+    db_dated, _f2, src2 = await _seed_versioned_db(
+        monkeypatch,
+        [
+            {
+                "document_id": "doc-pol-2024",
+                "version_id": "v-pol-2024",
+                "version_no": 1,
+                "valid_from": datetime(2024, 1, 1, tzinfo=UTC),
+                "valid_to": v_inf,
+                "effective_from": datetime(2024, 1, 1, tzinfo=UTC),
+                "units": [("u-pol", "Nghỉ phép 2024", c_pol)],
+            }
+        ],
+    )
+    qdrant_pol = {"v-pol-2024": [_qdrant_point("v-pol-2024", "u-pol", c_pol, 0.92)]}
+    try:
+        async with _make_mock_qdrant_client(qdrant_pol) as client:
+            engine = SimpleNamespace(get_search_unit_qdrant_client=AsyncMock(return_value=client))
+            out_2020 = await surs._retrieve_search_unit_sections(
+                engine,
+                [src2],
+                "Chính sách nghỉ phép năm 2020 là bao nhiêu ngày?",
+                principal=_principal(),
+                top_k=5,
+                query_strategy_plan=plan_query(
+                    "Chính sách nghỉ phép năm 2020 là bao nhiêu ngày?",
+                    temporal_mode="past_point",
+                ),
+                candidate_limit=10,
+                deadline=asyncio.get_running_loop().time() + 5.0,
+            )
+            assert out_2020.sections == []
+    finally:
+        await db_dated.dispose()
+
+

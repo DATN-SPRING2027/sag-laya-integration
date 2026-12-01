@@ -157,6 +157,31 @@ _REL_LAST_QUARTER_RE = re.compile(
 _REL_LAST_YEAR_RE = re.compile(
     r"(?<![a-zà-ỹ0-9_])(?:năm ngoái|nam ngoai|năm trước|nam truoc|(?:last|previous) year)(?![a-zà-ỹ0-9_])",
 )
+# Guard against event-relative subordinate clauses ("năm trước khi bà qua đời",
+# "tháng trước lúc bàn giao", "quý trước đó", "previous year before the merger",
+# "last month of the contract") where the period anchors to an event rather than wall-clock now.
+_REL_EVENT_CONTINUATION_RE = re.compile(
+    r"^ (?:khi|lúc|luc|ngày|ngay|thời điểm|thoi diem|đó|do|này|nay|ấy|ay|"
+    r"before|prior to|preceding|when|of|in which)(?![a-zà-ỹ0-9_])",
+)
+# Guard against multi-unit duration spans ("3 năm trước", "5 tháng trước", "vài tuần trước")
+# which express N units ago rather than "the immediately preceding calendar period".
+_REL_LEADING_QUANTITY_RE = re.compile(
+    r"(?:^|[\s,(;:])(?:\d+|hai|ba|bốn|bon|năm|nam|sáu|sau|bảy|bay|tám|tam|chín|chin|mười|muoi|"
+    r"vài|vai|nhiều|nhieu|mấy|may|several|many|few) $",
+)
+
+
+def _is_relative_false_positive(lower_text: str, start: int, end: int) -> bool:
+    """Reject event-relative clauses and multi-unit durations for Tier 5 relative periods."""
+    after = lower_text[end : min(len(lower_text), end + 24)]
+    if _REL_EVENT_CONTINUATION_RE.search(after):
+        return True
+    if start > 0:
+        before = lower_text[max(0, start - 20) : start]
+        if _REL_LEADING_QUANTITY_RE.search(before):
+            return True
+    return False
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -308,29 +333,33 @@ def _relative_period(lower_text: str, ref: datetime) -> datetime | None:
             p_start, p_end = _day_bounds(target_day.year, target_day.month, target_day.day)
             return _resolve_boundary(lower_text, m_yest.start(), p_start, p_end)
 
-        m_week = _REL_LAST_WEEK_RE.search(lower_text)
-        if m_week is not None:
+        for m_week in _REL_LAST_WEEK_RE.finditer(lower_text):
+            if _is_relative_false_positive(lower_text, *m_week.span()):
+                continue
             prev_sun = ref.date() - timedelta(days=ref.weekday() + 1)
             prev_mon = prev_sun - timedelta(days=6)
             p_start, _ = _day_bounds(prev_mon.year, prev_mon.month, prev_mon.day)
             _, p_end = _day_bounds(prev_sun.year, prev_sun.month, prev_sun.day)
             return _resolve_boundary(lower_text, m_week.start(), p_start, p_end)
 
-        m_month = _REL_LAST_MONTH_RE.search(lower_text)
-        if m_month is not None:
+        for m_month in _REL_LAST_MONTH_RE.finditer(lower_text):
+            if _is_relative_false_positive(lower_text, *m_month.span()):
+                continue
             prev_y, prev_m = (ref.year - 1, 12) if ref.month == 1 else (ref.year, ref.month - 1)
             p_start, p_end = _month_bounds(prev_y, prev_m)
             return _resolve_boundary(lower_text, m_month.start(), p_start, p_end)
 
-        m_quarter = _REL_LAST_QUARTER_RE.search(lower_text)
-        if m_quarter is not None:
+        for m_quarter in _REL_LAST_QUARTER_RE.finditer(lower_text):
+            if _is_relative_false_positive(lower_text, *m_quarter.span()):
+                continue
             cur_q = (ref.month - 1) // 3 + 1
             prev_y, prev_q = (ref.year - 1, 4) if cur_q == 1 else (ref.year, cur_q - 1)
             p_start, p_end = _quarter_bounds(prev_y, prev_q)
             return _resolve_boundary(lower_text, m_quarter.start(), p_start, p_end)
 
-        m_year = _REL_LAST_YEAR_RE.search(lower_text)
-        if m_year is not None:
+        for m_year in _REL_LAST_YEAR_RE.finditer(lower_text):
+            if _is_relative_false_positive(lower_text, *m_year.span()):
+                continue
             p_start, p_end = _year_bounds(ref.year - 1)
             return _resolve_boundary(lower_text, m_year.start(), p_start, p_end)
     except (ValueError, OverflowError):

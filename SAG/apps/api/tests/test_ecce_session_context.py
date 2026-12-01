@@ -86,7 +86,7 @@ async def test_unified_decision_router_ecce_signals_and_fail_closed(monkeypatch)
     monkeypatch.setattr(settings, "siliconflow_api_key", "sf-test-key")
     monkeypatch.setattr(settings, "decision_base_url", "")
     monkeypatch.setattr(settings, "siliconflow_base_url", "https://api.siliconflow.com/v1")
-    monkeypatch.setattr(settings, "decision_model", "Kev-4b")
+    monkeypatch.setattr(settings, "decision_model", "Qwen/Qwen2.5-7B-Instruct")
     monkeypatch.setattr(settings, "llm_structured_output_mode", "json_object")
 
     captured: list[dict[str, Any]] = []
@@ -137,6 +137,43 @@ async def test_unified_decision_router_ecce_signals_and_fail_closed(monkeypatch)
     assert res.temporal_mode == "change_lineage"
     assert res.suggested_strategy == "multi"
     assert res.topic_slot_key == "slot:database"
+
+    # SiliconFlow Kev-4b routes via /v1/systemone and also maps ECCE memory/temporal signals
+    monkeypatch.setattr(settings, "decision_model", "Kev-4b")
+    sysone_captured: list[dict[str, Any]] = []
+
+    def _sysone_transport(request: httpx.Request) -> httpx.Response:
+        sysone_captured.append({"url": str(request.url), "body": json.loads(request.content.decode("utf-8"))})
+        return httpx.Response(
+            200,
+            json={
+                "model": "Kev-4b",
+                "answers": {
+                    "intent_type": {"choice": "complex_reasoning", "confidence": 0.91},
+                    "question_scope": {"choice": "project", "confidence": 0.9},
+                    "memory_scope": {"choice": "hybrid_both", "confidence": 0.89},
+                    "temporal_mode": {"choice": "change_lineage", "confidence": 0.88},
+                    "answer_shape": {"choice": "fact_answer", "confidence": 0.92},
+                    "domain": {"choice": "technical", "confidence": 0.9},
+                    "retrieval_mode_hint": {"choice": "multi_hop", "confidence": 0.85},
+                    "needs_time": {"noul": 0.05},
+                    "needs_web": {"noul": 0.04},
+                    "needs_clarification": {"noul": 0.03},
+                },
+            },
+        )
+
+    sysone_res = await decision_router.route_query_async(
+        "Vì sao chúng ta chuyển từ CockroachDB sang PostgreSQL và có khớp tài liệu ADR-004 không?",
+        context={"has_thread_history": True, "turn_count": 42},
+        http_transport=httpx.MockTransport(_sysone_transport),
+    )
+    assert sysone_captured[0]["url"] == "https://api.siliconflow.com/v1/systemone"
+    assert sysone_res.degraded is False
+    assert sysone_res.coarse_intent == "KNOWLEDGE"
+    assert sysone_res.memory_scope == "hybrid_both"
+    assert sysone_res.temporal_mode == "change_lineage"
+    assert sysone_res.suggested_strategy == "multi"
 
     # Disabled / unreachable provider fails closed with degraded=True and zero regex guessing
     monkeypatch.setattr(settings, "decision_provider", "disabled")

@@ -2741,6 +2741,31 @@ async def _retrieve_search_unit_sections(
                     include_superseded=load_include_superseded,
                     reference_time=reference_time,
                 )
+                if (
+                    not ready_versions
+                    and as_of is not None
+                    and "EXPLICIT_AS_OF" not in strategy_plan.reason_codes
+                ):
+                    fallback_versions = await _load_current_ready_versions(
+                        session,
+                        sources,
+                        principal,
+                        include_superseded=False,
+                        reference_time=pinned_now,
+                    )
+                    if fallback_versions and not any(
+                        v.effective_from is not None for v in fallback_versions.values()
+                    ):
+                        ready_versions = fallback_versions
+                        reference_time = pinned_now
+                        allows_superseded = False
+                        include_unit_superseded = False
+                        retrieval_stats["temporal_as_of_fallback"] = "unversioned_corpus_upload_ts"
+                        log.info(
+                            "Implicit past_point as_of=%s matched 0 versions on unversioned corpus; "
+                            "falling back to current active versions",
+                            as_of.isoformat(),
+                        )
     except TimeoutError as error:
         log.warning("canonical search authorization exceeded query budget")
         raise ServiceUnavailableError("Canonical search exceeded the query budget") from error

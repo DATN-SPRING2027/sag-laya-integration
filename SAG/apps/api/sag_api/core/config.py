@@ -239,6 +239,17 @@ class Settings(BaseSettings):
     # 透传给 chat/completions 的额外请求体（JSON），如 {"enable_thinking": false}；
     # 未配置时对 qwen 系模型通过 LiteLLM reasoning_effort=none 统一关闭思考。
     llm_extra_body: dict | None = None
+    # ── Cognitive Brain (OODA + Hierarchical Tools + Surgical Repair) ───────
+    cognitive_max_ooda_iterations: int = Field(default=2, ge=1, le=4)
+    # Default 0 (live smoke showed enable_thinking=True adds ~22s on Qwen3-8B; opt-in via env)
+    cognitive_thinking_budget: int = Field(default=0, ge=0, le=4096)
+    cognitive_stream_verified_mode: Literal[
+        "buffered_with_progress", "progressive_then_verify"
+    ] = "buffered_with_progress"
+    llm_effective_context_window: int | None = Field(default=None, ge=2048, le=2_000_000)
+    # Optional role-specific model overrides (default None = reuse llm_model at zero extra cost)
+    llm_reasoner_model: str | None = None
+    llm_verifier_model: str | None = None
 
     # ── Embedding（OpenAI-compatible；仅 OpenAI provider 可复用生成配置）───────
     embedding_model: str = "bge-large-en-v1.5"
@@ -644,6 +655,16 @@ class Settings(BaseSettings):
     def effective_llm_temperature(self) -> float:
         """应用当前 provider 的采样能力约束。"""
         return get_model_provider(self.llm_provider).resolve_temperature(self.llm_temperature)
+
+    @property
+    def effective_llm_context_window(self) -> int:
+        """Safe runtime context window avoiding phantom 128k budgets on 8B models."""
+        if self.llm_effective_context_window is not None:
+            return int(self.llm_effective_context_window)
+        lowered = (self.llm_model or "").strip().lower()
+        if ("qwen3-8b" in lowered or lowered.endswith("-8b")) and self.llm_context_window > 32_768:
+            return 32_768
+        return int(self.llm_context_window)
 
     @property
     def effective_embedding_api_key(self) -> str | None:

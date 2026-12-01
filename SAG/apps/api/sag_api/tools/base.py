@@ -60,6 +60,9 @@ class ToolContext:
     citation_numbers_by_call_id: dict[str, set[int]] = field(default_factory=dict)
     route_decision: dict[str, Any] | None = None
     capture_search_evidence: bool = False
+    # Short human/LLM-friendly aliases (u1, u2...) mapped to canonical search_unit_id & doc metadata.
+    unit_alias_map: dict[str, dict[str, Any]] = field(default_factory=dict)
+    next_unit_alias_index: int = 1
 
 
 @dataclass

@@ -51,12 +51,77 @@ def _events_by_section(events: list | None) -> dict[tuple[str, str], list]:
     return grouped
 
 
+def _page_span_label(section: Any) -> str:
+    p_from = getattr(section, "page_from", None)
+    p_to = getattr(section, "page_to", None)
+    if p_from is None:
+        return ""
+    if p_to is not None and p_to != p_from:
+        return f" (tr.{p_from}-{p_to})"
+    return f" (tr.{p_from})"
+
+
+def _register_unit_aliases(
+    ctx: ToolContext,
+    sections: list[Any],
+    offset: int,
+) -> dict[str, str]:
+    """Assign short LLM-facing refs (u1, u2...) mapped to canonical search_unit_id on the host."""
+    aliases: dict[str, str] = {}
+    for idx, sec in enumerate(sections, start=1 + offset):
+        uid = str(getattr(sec, "search_unit_id", "") or getattr(sec, "chunk_id", "") or "").strip()
+        if not uid:
+            continue
+        existing_alias = next(
+            (alias for alias, info in ctx.unit_alias_map.items() if info.get("search_unit_id") == uid),
+            None,
+        )
+        if existing_alias is None:
+            alias = f"u{ctx.next_unit_alias_index}"
+            ctx.next_unit_alias_index += 1
+            ctx.unit_alias_map[alias] = {
+                "search_unit_id": uid,
+                "document_id": getattr(sec, "document_id", None),
+                "document_version_id": getattr(sec, "document_version_id", None),
+                "document_name": getattr(sec, "document_name", "") or "",
+                "section_path": getattr(sec, "section_path", "") or "",
+                "cite_n": idx,
+            }
+        else:
+            alias = existing_alias
+            ctx.unit_alias_map[alias]["cite_n"] = idx
+        aliases[uid] = alias
+    return aliases
+
+
+def _resolve_unit_ref(ctx: ToolContext, raw_ref: str) -> str | None:
+    cleaned = (raw_ref or "").strip().lstrip("[").rstrip("]").strip()
+    if not cleaned:
+        return None
+    lowered = cleaned.lower()
+    if lowered.startswith("ref:"):
+        lowered = lowered[4:].strip()
+    if lowered in ctx.unit_alias_map:
+        return str(ctx.unit_alias_map[lowered].get("search_unit_id") or "") or None
+    if lowered.isdigit():
+        target_n = int(lowered)
+        for info in ctx.unit_alias_map.values():
+            if info.get("cite_n") == target_n:
+                return str(info.get("search_unit_id") or "") or None
+    # Allow direct search_unit_id only if it was already surfaced in this run
+    for info in ctx.unit_alias_map.values():
+        if info.get("search_unit_id") == cleaned:
+            return cleaned
+    return None
+
+
 def _format_sections(
     sections: list,
     offset: int = 0,
     events: list | None = None,
     *,
     catalog_inventory: bool = False,
+    unit_aliases: dict[str, str] | None = None,
 ) -> str:
     if not sections:
         return "(Không tìm thấy tài liệu liên quan.)"
@@ -65,16 +130,18 @@ def _format_sections(
     for i, s in enumerate(sections, start=1 + offset):
         suffix = format_evidence_metadata_suffix(s)
         suffix_str = f" {suffix}" if suffix else ""
-        locator = (
-            f"Locator: file={getattr(s, 'document_name', '')}; "
-            f"document={getattr(s, 'document_id', '')}; "
-            f"version={getattr(s, 'document_version_id', '')}; "
-            f"search_unit={getattr(s, 'search_unit_id', '') or getattr(s, 'chunk_id', '')}; "
-            f"blocks={getattr(s, 'block_from_id', '')}-{getattr(s, 'block_to_id', '')}; "
-            f"page={getattr(s, 'page_from', '')}-{getattr(s, 'page_to', '')}; "
-            f"section={getattr(s, 'section_path', '')}; "
-            f"anchor={getattr(s, 'anchor', '')}"
-        )
+        uid = str(getattr(s, "search_unit_id", "") or getattr(s, "chunk_id", "") or "").strip()
+        alias = (unit_aliases or {}).get(uid)
+        ref_tag = f" [ref:{alias}]" if alias else ""
+        doc_name = str(getattr(s, "document_name", "") or "").strip()
+        sec_path = str(getattr(s, "section_path", "") or "").strip()
+        heading = str(getattr(s, "heading", "") or "").strip() or "Đoạn"
+        page_str = _page_span_label(s)
+
+        title_parts = [p for p in (doc_name, sec_path or (heading if heading != doc_name else "")) if p]
+        header_title = " › ".join(title_parts) if title_parts else heading
+        header_line = f"[{i}] {header_title}{page_str}{suffix_str}{ref_tag}"
+
         key = (
             str(getattr(s, "source_config_id", "") or "").strip(),
             str(getattr(s, "chunk_id", "") or "").strip(),
@@ -84,7 +151,7 @@ def _format_sections(
             event = related_events[0]
             title = " ".join(str(getattr(event, "title", "") or "").split())
             summary = " ".join(str(getattr(event, "summary", "") or "").split())
-            lines = [f"[{i}] Sự kiện: {title or 'Sự kiện chưa có tên'}{suffix_str}", locator]
+            lines = [f"{header_line}\nSự kiện: {title or 'Sự kiện chưa có tên'}"]
             if summary:
                 lines.append(f"Tóm tắt: {summary}")
             content = getattr(s, "content", "")
@@ -92,8 +159,7 @@ def _format_sections(
                 lines.append(f"Bằng chứng nguyên văn:\n{content}")
             blocks.append("\n".join(lines))
             continue
-        heading = getattr(s, "heading", None) or "Đoạn"
-        doc_name = getattr(s, "document_name", "") or ""
+
         catalog_line = (
             f"Danh mục tài liệu SEARCH_READY đã xác minh [{i}]: {doc_name}\n"
             if catalog_inventory and doc_name
@@ -102,7 +168,7 @@ def _format_sections(
         body_text = str(getattr(s, "content", "") or "")
         if catalog_inventory and len(body_text) > 420:
             body_text = body_text[:420].rstrip() + "…"
-        blocks.append(f"[{i}] {heading}{suffix_str}\n{locator}\n{catalog_line}{body_text}")
+        blocks.append(f"{header_line}\n{catalog_line}{body_text}")
     return "\n\n".join(blocks)
 
 
@@ -124,7 +190,7 @@ class SearchContextTool(Tool):
                 "query": {"type": "string", "description": "Câu hỏi hoặc từ khóa cần tìm"},
                 "top_k": {
                     "type": "integer",
-                    "description": "Số kết quả hoặc tài liệu cần lấy (tự động điều chỉnh theo câu hỏi, mặc định 5 cho câu hỏi chuẩn)",
+                    "description": "Số kết quả cần lấy (tự động điều chỉnh 6-8 theo độ phức tạp câu hỏi nếu bỏ trống)",
                     "minimum": 1,
                 },
             },
@@ -142,6 +208,13 @@ class SearchContextTool(Tool):
             return ToolResult(content="(Không tìm thấy tài liệu liên quan.)", citations=[], data={"section_count": 0})
         persona = ctx.persona or {}
         top_k = args.get("top_k") or persona.get("top_k")
+        if top_k is None:
+            rd = ctx.route_decision or {}
+            is_complex = (
+                str(rd.get("retrieval_mode_hint") or "") in {"multi_hop", "entity_relational"}
+                or str(rd.get("answer_shape") or "") == "multi_facet_compare"
+            )
+            top_k = 8 if is_complex else 6
         limit = max(1, int(top_k)) if top_k is not None else None
         source_refs = {s.sag_source_config_id: {"id": s.id, "name": s.name} for s in ctx.sources}
         from sag_api.services.query_strategy_planner import plan_query
@@ -209,13 +282,28 @@ class SearchContextTool(Tool):
                     "_graph": SourceGraphInfo(),
                 },
             )
+        if not unfiltered_catalog:
+            try:
+                import sag_api.core.db as core_db
+                from sag_api.services.context_expansion_service import stitch_parent_headers
+
+                async with core_db.SessionLocal() as db_session:
+                    sections = await stitch_parent_headers(
+                        db_session,
+                        sections,
+                        authorized_source_ids={s.id for s in ctx.sources if getattr(s, "id", None)},
+                    )
+            except Exception as exc:  # noqa: BLE001
+                log.debug("Parent-header stitching skipped (%s)", type(exc).__name__)
         offset = max(0, ctx.citation_offset)
+        unit_aliases = _register_unit_aliases(ctx, sections, offset)
 
         def render(candidate_sections: list[RetrievedSection]) -> str:
             return _format_sections(
                 candidate_sections,
                 offset,
                 catalog_inventory=unfiltered_catalog,
+                unit_aliases=unit_aliases,
             )
 
         packed = build_tool_evidence_pack(
@@ -223,6 +311,7 @@ class SearchContextTool(Tool):
             query="" if unfiltered_catalog else query,
             render=render,
             context_budget_tokens=ctx.evidence_token_budget,
+            soft_anchors=True,
         )
         if packed.status != "sufficient":
             return ToolResult(
@@ -305,13 +394,17 @@ class SearchContextTool(Tool):
                 if has_conflict_or_authority_signal
                 else ""
             )
+            missing_anchor_note = (
+                f" Lưu ý: cụm từ chính xác {', '.join(packed.missing_exact_anchors)} không xuất hiện nguyên văn; "
+                "hãy kiểm tra cách diễn đạt tương đương trong bằng chứng bên dưới."
+                if packed.missing_exact_anchors
+                else ""
+            )
             rendered_content = (
-                "(Bằng chứng tra cứu hợp lệ bên dưới: khi trả lời dựa trên các đoạn này, BẮT BUỘC gắn nhãn trích dẫn "
-                "[n] trong ngoặc vuông ngay sau mỗi mệnh đề, con số hoặc dòng bảng được đoạn đó hỗ trợ trực tiếp — "
-                "kể cả khi người dùng không yêu cầu trích dẫn, vì câu trả lời thiếu [n] sẽ bị cổng kiểm chứng từ chối. "
-                "Ngược lại, nếu các đoạn bên dưới KHÔNG chứa thông tin được hỏi hoặc thiếu tệp người dùng nêu đích danh, "
-                "hãy từ chối ngắn gọn và TUYỆT ĐỐI KHÔNG gắn bất kỳ nhãn [n] nào vào câu từ chối."
-                f"{conflict_guardrail})\n\n"
+                "(Bằng chứng tra cứu: BẮT BUỘC gắn nhãn trích dẫn [n] ngay sau mỗi ý/con số trích từ nguồn "
+                "tương ứng số thứ tự đoạn bên dưới; TUYỆT ĐỐI KHÔNG gắn [n] vào câu từ chối hoặc phần rào đón. "
+                "Nếu đoạn nào bị cắt giữa chừng, gọi expand_evidence(ref='uX') để đọc thêm đoạn cha/liền kề."
+                f"{conflict_guardrail}{missing_anchor_note})\n\n"
                 f"{rendered_content}"
             )
         return ToolResult(
@@ -404,14 +497,27 @@ class GetEntityTool(Tool):
                 if section.canonical_evidence_verified and has_traceable_locator(section)
             ]
             if sections:
+                try:
+                    from sag_api.services.context_expansion_service import stitch_parent_headers
+
+                    async with core_db.SessionLocal() as db_session:
+                        sections = await stitch_parent_headers(
+                            db_session,
+                            sections,
+                            authorized_source_ids={s.id for s in canonical_sources if getattr(s, "id", None)},
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("get_entity parent-header stitch skipped (%s)", type(exc).__name__)
                 offset = max(0, ctx.citation_offset)
+                unit_aliases = _register_unit_aliases(ctx, sections, offset)
                 packed = build_tool_evidence_pack(
                     sections,
                     query=name,
                     render=lambda candidate_sections: _format_sections(
-                        candidate_sections, offset
+                        candidate_sections, offset, unit_aliases=unit_aliases
                     ),
                     context_budget_tokens=ctx.evidence_token_budget,
+                    soft_anchors=True,
                 )
                 if packed.status == "sufficient" and packed.sections:
                     source_refs = {
@@ -431,6 +537,81 @@ class GetEntityTool(Tool):
                             "_graph": SourceGraphInfo(),
                         }
                     )
+                    # Traverse KnowledgeUnitEdge graph neighbors when populated for this scope
+                    try:
+                        from sqlalchemy import or_, select
+
+                        from sag_api.db.models import KnowledgeUnit, KnowledgeUnitEdge
+
+                        allowed_src_ids = {s.id for s in canonical_sources if getattr(s, "id", None)}
+                        ver_ids = {
+                            str(s.document_version_id)
+                            for s in packed.sections
+                            if getattr(s, "document_version_id", None)
+                        }
+                        if ver_ids and allowed_src_ids:
+                            async with core_db.SessionLocal() as db_session:
+                                seed_units = list(
+                                    (
+                                        await db_session.scalars(
+                                            select(KnowledgeUnit)
+                                            .where(
+                                                KnowledgeUnit.source_id.in_(allowed_src_ids),
+                                                KnowledgeUnit.document_version_id.in_(ver_ids),
+                                                KnowledgeUnit.is_current.is_(True),
+                                            )
+                                            .limit(8)
+                                        )
+                                    ).all()
+                                )
+                                seed_ids = [u.id for u in seed_units]
+                                if seed_ids:
+                                    edges = list(
+                                        (
+                                            await db_session.scalars(
+                                                select(KnowledgeUnitEdge)
+                                                .where(
+                                                    or_(
+                                                        KnowledgeUnitEdge.source_unit_id.in_(seed_ids),
+                                                        KnowledgeUnitEdge.target_unit_id.in_(seed_ids),
+                                                    )
+                                                )
+                                                .order_by(KnowledgeUnitEdge.weight.desc())
+                                                .limit(6)
+                                            )
+                                        ).all()
+                                    )
+                                    neighbor_ids = [
+                                        e.target_unit_id if e.source_unit_id in seed_ids else e.source_unit_id
+                                        for e in edges
+                                    ]
+                                    neighbor_ids = [nid for nid in dict.fromkeys(neighbor_ids) if nid not in seed_ids]
+                                    if neighbor_ids:
+                                        neighbors = list(
+                                            (
+                                                await db_session.scalars(
+                                                    select(KnowledgeUnit)
+                                                    .where(
+                                                        KnowledgeUnit.id.in_(neighbor_ids[:4]),
+                                                        KnowledgeUnit.source_id.in_(allowed_src_ids),
+                                                        KnowledgeUnit.is_current.is_(True),
+                                                    )
+                                                )
+                                            ).all()
+                                        )
+                                        if neighbors:
+                                            rel_lines = [
+                                                f"- {(' '.join((u.text or '').split()))[:260]}"
+                                                for u in neighbors
+                                                if (u.text or "").strip()
+                                            ]
+                                            if rel_lines:
+                                                content_parts.append(
+                                                    "Liên kết đồ thị tri thức liên quan (dùng search_context để trích dẫn nếu cần):\n"
+                                                    + "\n".join(rel_lines)
+                                                )
+                    except Exception as exc:  # noqa: BLE001
+                        log.debug("get_entity graph neighbor traversal skipped (%s)", type(exc).__name__)
 
         lowered = name.lower()
         for source in legacy_sources:
@@ -464,6 +645,266 @@ class GetEntityTool(Tool):
             content="\n\n".join(content_parts),
             citations=citations,
             data=data_payload,
+        )
+
+
+class ExpandEvidenceTool(Tool):
+    meta = ToolMeta(
+        name="expand_evidence",
+        description=(
+            "Đọc mở rộng các đoạn liền trước và liền sau (bao gồm đầu mục/khoản cha) của một mảnh bằng chứng "
+            "đã trả về từ search_context (ví dụ ref='u1' hoặc '1') khi đoạn đó bị cắt giữa danh sách, thiếu mức phạt, "
+            "thiếu điều kiện áp dụng hoặc thiếu phần kết luận."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "ref": {
+                    "type": "string",
+                    "description": "Mã tham chiếu ngắn của đoạn cần mở rộng (ví dụ 'u1' hoặc số trích dẫn '1')",
+                },
+                "before_blocks": {
+                    "type": "integer",
+                    "description": "Số đoạn liền trước cần đọc thêm (mặc định 2, tối đa 6)",
+                    "minimum": 0,
+                    "maximum": 6,
+                },
+                "after_blocks": {
+                    "type": "integer",
+                    "description": "Số đoạn liền sau cần đọc thêm (mặc định 2, tối đa 6)",
+                    "minimum": 0,
+                    "maximum": 6,
+                },
+            },
+            "required": ["ref"],
+        },
+        capabilities=frozenset({ToolCapability.KNOWLEDGE_SEARCH, ToolCapability.RESEARCH}),
+    )
+
+    async def invoke(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        import sag_api.core.db as core_db
+        from sag_api.services.context_expansion_service import expand_search_unit_window
+
+        raw_ref = str(args.get("ref") or "").strip()
+        unit_id = _resolve_unit_ref(ctx, raw_ref)
+        if not unit_id or not ctx.sources:
+            return ToolResult(
+                content="(Không tìm thấy mã đoạn cần mở rộng trong lượt tra cứu hiện tại.)",
+                citations=[],
+                data={"section_count": 0},
+            )
+        before_blocks = int(args.get("before_blocks", 2))
+        after_blocks = int(args.get("after_blocks", 2))
+        source_by_id = {s.id: s for s in ctx.sources if getattr(s, "id", None)}
+        source_refs = {s.sag_source_config_id: {"id": s.id, "name": s.name} for s in ctx.sources}
+
+        async with core_db.SessionLocal() as session:
+            expanded = await expand_search_unit_window(
+                session,
+                search_unit_id=unit_id,
+                authorized_source_ids=set(source_by_id),
+                source_by_id=source_by_id,
+                before_blocks=before_blocks,
+                after_blocks=after_blocks,
+            )
+        if expanded is None:
+            return ToolResult(
+                content="(Không thể mở rộng đoạn này trong phạm vi tài liệu được cấp quyền.)",
+                citations=[],
+                data={"section_count": 0},
+            )
+
+        offset = max(0, ctx.citation_offset)
+        sections = [expanded.section]
+        unit_aliases = _register_unit_aliases(ctx, sections, offset)
+        rendered = _format_sections(sections, offset, unit_aliases=unit_aliases)
+        citations = build_citations(sections, source_refs)
+        for c in citations:
+            c["n"] = c["n"] + offset
+        return ToolResult(
+            content=(
+                f"(Đã mở rộng ngữ cảnh: +{expanded.before_added} đoạn trước, +{expanded.after_added} đoạn sau. "
+                f"Trích dẫn bằng [{1 + offset}].)\n\n{rendered}"
+            ),
+            citations=citations,
+            data={
+                "sections": sections,
+                "section_count": 1,
+                "expanded_ref": raw_ref,
+                "before_added": expanded.before_added,
+                "after_added": expanded.after_added,
+                "_graph": SourceGraphInfo(),
+            },
+        )
+
+
+class ReadSectionTool(Tool):
+    meta = ToolMeta(
+        name="read_document_section",
+        description=(
+            "Đọc trọn một mục, điều khoản hoặc trang cụ thể trong một tài liệu đã biết tên "
+            "(ví dụ khi bằng chứng nhắc tham chiếu chéo 'xem Điều 12' hoặc 'xem ADR-004')."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "document": {
+                    "type": "string",
+                    "description": "Tên tệp hoặc một phần tên tệp tài liệu cần đọc",
+                },
+                "section": {
+                    "type": "string",
+                    "description": "Tên điều/khoản/mục cần đọc trong tài liệu (tùy chọn)",
+                },
+                "page": {
+                    "type": "integer",
+                    "description": "Số trang cần đọc (tùy chọn, >= 1)",
+                    "minimum": 1,
+                },
+            },
+            "required": ["document"],
+        },
+        capabilities=frozenset({ToolCapability.KNOWLEDGE_SEARCH, ToolCapability.RESEARCH}),
+    )
+
+    async def invoke(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        import sag_api.core.db as core_db
+        from sag_api.services.context_expansion_service import read_document_section
+
+        doc_query = str(args.get("document") or "").strip()
+        section_query = str(args.get("section") or "").strip() or None
+        raw_page = args.get("page")
+        page_no = int(raw_page) if isinstance(raw_page, int) and not isinstance(raw_page, bool) else None
+        if not doc_query or not ctx.sources:
+            return ToolResult(
+                content="(Thiếu tên tài liệu hoặc không có nguồn tài liệu trong phạm vi.)",
+                citations=[],
+                data={"section_count": 0},
+            )
+        source_by_id = {s.id: s for s in ctx.sources if getattr(s, "id", None)}
+        source_refs = {s.sag_source_config_id: {"id": s.id, "name": s.name} for s in ctx.sources}
+
+        async with core_db.SessionLocal() as session:
+            result = await read_document_section(
+                session,
+                document_query=doc_query,
+                section_query=section_query,
+                page_no=page_no,
+                authorized_source_ids=set(source_by_id),
+                source_by_id=source_by_id,
+            )
+        if result is None:
+            return ToolResult(
+                content=f"(Không tìm thấy mục/trang phù hợp trong tài liệu '{doc_query}' thuộc phạm vi hiện tại.)",
+                citations=[],
+                data={"section_count": 0},
+            )
+
+        offset = max(0, ctx.citation_offset)
+        sections = [result.section]
+        unit_aliases = _register_unit_aliases(ctx, sections, offset)
+        rendered = _format_sections(sections, offset, unit_aliases=unit_aliases)
+        citations = build_citations(sections, source_refs)
+        for c in citations:
+            c["n"] = c["n"] + offset
+        return ToolResult(
+            content=f"(Nội dung mục đã đọc, trích dẫn bằng [{1 + offset}].)\n\n{rendered}",
+            citations=citations,
+            data={
+                "sections": sections,
+                "section_count": 1,
+                "document_query": doc_query,
+                "_graph": SourceGraphInfo(),
+            },
+        )
+
+
+class ListDocumentsTool(Tool):
+    meta = ToolMeta(
+        name="list_documents",
+        description=(
+            "Liệt kê chính xác danh mục các tài liệu đã sẵn sàng tra cứu trong dự án/phạm vi hiện tại "
+            "(kèm số trang, hiệu lực và các đề mục chính). Dùng khi người dùng hỏi có những tài liệu nào hoặc đếm số tệp."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "filter": {
+                    "type": "string",
+                    "description": "Từ khóa lọc theo tên tài liệu (bỏ trống để lấy toàn bộ danh mục)",
+                },
+            },
+            "required": [],
+        },
+        capabilities=frozenset({ToolCapability.KNOWLEDGE_SEARCH}),
+    )
+
+    async def invoke(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        import sag_api.core.db as core_db
+        from sag_api.services.context_expansion_service import list_authorized_documents
+
+        if not ctx.sources:
+            return ToolResult(
+                content="(Hiện không có tài liệu nào trong phạm vi dự án.)",
+                citations=[],
+                data={"section_count": 0},
+            )
+        filter_query = str(args.get("filter") or "").strip() or None
+        source_by_id = {s.id: s for s in ctx.sources if getattr(s, "id", None)}
+
+        async with core_db.SessionLocal() as session:
+            items = await list_authorized_documents(
+                session,
+                authorized_source_ids=set(source_by_id),
+                source_by_id=source_by_id,
+                filter_query=filter_query,
+            )
+        if not items:
+            return ToolResult(
+                content="(Không tìm thấy tài liệu nào phù hợp trong phạm vi hiện tại.)",
+                citations=[],
+                data={"section_count": 0},
+            )
+
+        offset = max(0, ctx.citation_offset)
+        lines: list[str] = [
+            f"(Danh mục xác minh gồm {len(items)} tài liệu sẵn sàng tra cứu; gắn [n] sau mỗi tên tệp khi liệt kê.)"
+        ]
+        citations: list[dict[str, Any]] = []
+        for idx, item in enumerate(items, start=1 + offset):
+            headings_part = f" | Mục chính: {', '.join(item.top_headings)}" if item.top_headings else ""
+            pages_part = f" ({item.page_count} trang)" if item.page_count > 0 else ""
+            lines.append(f"[{idx}] `{item.filename}`{pages_part}{headings_part}")
+            snippet = f"{item.filename}{pages_part}{headings_part}"
+            citations.append(
+                {
+                    "n": idx,
+                    "chunk_id": f"doc:{item.document_version_id}",
+                    "heading": item.filename,
+                    "snippet": snippet[:400],
+                    "_verifier_content": snippet,
+                    "score": 1.0,
+                    "source_id": item.source_id,
+                    "source_name": item.source_name,
+                    "document_id": item.document_id,
+                    "document_version_id": item.document_version_id,
+                    "document_name": item.filename,
+                    "version_no": item.version_no,
+                    "page_from": 1,
+                    "page_to": max(1, item.page_count),
+                    "anchor": "p1:doc",
+                    "authority_tier": item.authority_tier,
+                    "effective_from": item.effective_from.isoformat() if item.effective_from else None,
+                }
+            )
+        return ToolResult(
+            content="\n".join(lines),
+            citations=citations,
+            data={
+                "section_count": len(items),
+                "ready_documents": len(items),
+                "_graph": SourceGraphInfo(),
+            },
         )
 
 

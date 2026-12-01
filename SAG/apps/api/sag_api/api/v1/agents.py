@@ -604,6 +604,7 @@ async def ask(
 
     return EventSourceResponse(
         event_gen(),
+        ping=10,
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 

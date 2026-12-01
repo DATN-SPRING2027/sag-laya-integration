@@ -1391,7 +1391,7 @@ async def prepare_ask(
         owner_key=owner_key,
         source_ids=source_ids,
         llm=llm,
-        budget_tokens=int(settings.llm_context_window * 0.4),
+        budget_tokens=int(settings.effective_llm_context_window * 0.4),
         web_enabled=web_enabled,
     )
     if route_decision is None:
