@@ -7,6 +7,7 @@ import hashlib
 import os
 import re
 import uuid
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1534,6 +1535,92 @@ def compact_logical_source_id(value: str, *, max_length: int = _LOGICAL_SOURCE_I
     return f"{cleaned[:prefix_len]}:{digest}"
 
 
+async def sync_typed_entity_links_for_source(
+    session: AsyncSession,
+    *,
+    tenant_id: str,
+    project_id: str,
+    security_partition_id: str,
+    source_kind: str,
+    source_ref_id: str,
+    links: Sequence[Mapping[str, Any]],
+) -> int:
+    """Idempotently replace outgoing TypedEntityLink rows for one scoped source."""
+    from sqlalchemy import delete as sa_delete
+
+    from sag_api.db.models.knowledge import TypedEntityLink
+
+    src_kind = str(source_kind or "").strip().upper()
+    src_ref = str(source_ref_id or "").strip()
+    if not src_kind or not src_ref or len(src_ref) > 128:
+        return 0
+
+    await session.execute(
+        sa_delete(TypedEntityLink).where(
+            TypedEntityLink.tenant_id == tenant_id,
+            TypedEntityLink.project_id == project_id,
+            TypedEntityLink.security_partition_id == security_partition_id,
+            TypedEntityLink.source_kind == src_kind,
+            TypedEntityLink.source_ref_id == src_ref,
+        )
+    )
+
+    now_utc = datetime.now(UTC)
+    dedup: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for raw in links:
+        t_kind = str(raw.get("target_kind") or "").strip().upper()
+        t_ref = str(raw.get("target_ref_id") or "").strip()
+        e_type = str(raw.get("edge_type") or "").strip().upper()
+        if not t_kind or not t_ref or not e_type or len(t_ref) > 128:
+            continue
+        if t_kind == src_kind and t_ref == src_ref:
+            continue
+        raw_w = raw.get("weight")
+        w_val = float(raw_w) if raw_w is not None and not isinstance(raw_w, bool) else 1.0
+        if not (0.0 < w_val <= 10.0):
+            w_val = 1.0
+        occ = raw.get("occurred_at")
+        occ_dt: datetime | None = None
+        if isinstance(occ, datetime):
+            occ_dt = _as_utc_dt(occ)
+        elif isinstance(occ, str) and occ.strip():
+            raw_iso = occ.strip()
+            iso = f"{raw_iso[:-1]}+00:00" if raw_iso.endswith(("Z", "z")) else raw_iso
+            try:
+                occ_dt = _as_utc_dt(datetime.fromisoformat(iso))
+            except ValueError:
+                occ_dt = None
+        dedup[(t_kind, t_ref, e_type)] = {
+            "weight": w_val,
+            "occurred_at": occ_dt,
+        }
+
+    inserted = 0
+    for (t_kind, t_ref, e_type), meta in sorted(dedup.items()):
+        session.add(
+            TypedEntityLink(
+                id=str(uuid.uuid4()),
+                tenant_id=tenant_id,
+                project_id=project_id,
+                security_partition_id=security_partition_id,
+                source_kind=src_kind,
+                source_ref_id=src_ref,
+                target_kind=t_kind,
+                target_ref_id=t_ref,
+                edge_type=e_type,
+                weight=meta["weight"],
+                occurred_at=meta["occurred_at"],
+                valid_from=now_utc,
+                valid_to=_MAX_VALID_TO,
+                metadata_json={},
+                created_at=now_utc,
+            )
+        )
+        inserted += 1
+    await session.flush()
+    return inserted
+
+
 async def handle_document_upload(
     session: AsyncSession,
     *,
@@ -1551,6 +1638,7 @@ async def handle_document_upload(
     authority_tier: int | str | None = None,
     effective_from: datetime | None = None,
     scope_tags: list[str] | None = None,
+    typed_links: Sequence[Mapping[str, Any]] | None = None,
     research_task_id: str | None = None,
     job_queue: JobQueue | None = None,
     source_id: str | None = None,
@@ -1854,6 +1942,18 @@ async def handle_document_upload(
                                     run_id=existing_run.id,
                                 )
                             )
+                        if typed_links is not None:
+                            link_src_kind = "LOGICAL_SOURCE" if len(logical_id) <= 128 else "DOCUMENT_VERSION"
+                            link_src_ref = logical_id if len(logical_id) <= 128 else latest_ver.id
+                            await sync_typed_entity_links_for_source(
+                                session,
+                                tenant_id=tenant_id,
+                                project_id=project_id,
+                                security_partition_id=security_partition_id,
+                                source_kind=link_src_kind,
+                                source_ref_id=link_src_ref,
+                                links=typed_links,
+                            )
                         await session.flush()
                         duplicate_response = DocumentUploadResponse(
                             document_id=doc.id,
@@ -2010,6 +2110,19 @@ async def handle_document_upload(
                         .values(document_count=Source.document_count + 1)
                     )
                     await touch_source_revision(session, source_id)
+
+                if typed_links is not None:
+                    link_src_kind = "LOGICAL_SOURCE" if len(logical_id) <= 128 else "DOCUMENT_VERSION"
+                    link_src_ref = logical_id if len(logical_id) <= 128 else doc_version.id
+                    await sync_typed_entity_links_for_source(
+                        session,
+                        tenant_id=tenant_id,
+                        project_id=project_id,
+                        security_partition_id=security_partition_id,
+                        source_kind=link_src_kind,
+                        source_ref_id=link_src_ref,
+                        links=typed_links,
+                    )
 
                 await session.flush()
                 break

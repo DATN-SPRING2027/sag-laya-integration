@@ -9,6 +9,7 @@ from typing import Any
 from sag_api.branding import DEFAULT_AGENT_NAME
 from sag_api.core.text_utils import estimate_tokens as _shared_estimate_tokens
 from sag_api.sag import RetrievedSection
+from sag_api.services.temporal_metadata_format import format_evidence_metadata_suffix
 
 _EXCESS_BLANK_LINES_RE = re.compile(r"\n{3,}")
 _FENCE_MARKER_RE = re.compile(r"(?m)^\s*```")
@@ -199,7 +200,9 @@ def _format_context(sections: list[RetrievedSection]) -> str:
     blocks = []
     for i, s in enumerate(sections, start=1):
         heading = s.heading or "Excerpt"
-        blocks.append(f"[{i}] {heading}\n{s.content}")
+        suffix = format_evidence_metadata_suffix(s)
+        header = f"[{i}] {heading} {suffix}" if suffix else f"[{i}] {heading}"
+        blocks.append(f"{header}\n{s.content}")
     return "\n\n".join(blocks)
 
 

@@ -13,6 +13,7 @@ from sag_api.db.models.knowledge import (
     KnowledgeTreeNode,
     KnowledgeUnit,
     KnowledgeUnitEdge,
+    TypedEntityLink,
 )
 from sag_api.db.models.knowledge_quality import (
     KnowledgeGap,
@@ -112,6 +113,7 @@ __all__ = [
     "TreeManifest",
     "TreeRoutingProfile",
     "TreeSnapshotLease",
+    "TypedEntityLink",
     "UniverseDirtySource",
     "UniverseOverview",
     "UniversePartition",

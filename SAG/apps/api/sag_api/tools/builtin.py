@@ -433,6 +433,179 @@ class SearchContextTool(Tool):
         )
 
 
+async def _load_cross_doc_entity_neighbors(
+    db_session: Any,
+    *,
+    seed_version_ids: set[str],
+    allowed_source_ids: set[str],
+    allowed_partitions: set[str],
+    limit: int = 4,
+) -> list[str]:
+    """Load strictly cross-document, ACL-partitioned, active-build neighbors for `get_entity`."""
+    from sqlalchemy import and_, or_, select
+
+    from sag_api.db.models import (
+        KnowledgeGraphBuild,
+        KnowledgeUnit,
+        KnowledgeUnitEdge,
+        ProjectSearchState,
+        TreeManifest,
+        TypedEntityLink,
+    )
+
+    if not seed_version_ids or not allowed_source_ids or not allowed_partitions:
+        return []
+
+    seed_units = list(
+        (
+            await db_session.scalars(
+                select(KnowledgeUnit)
+                .where(
+                    KnowledgeUnit.source_id.in_(allowed_source_ids),
+                    KnowledgeUnit.document_version_id.in_(seed_version_ids),
+                    KnowledgeUnit.security_partition_id.in_(allowed_partitions),
+                    KnowledgeUnit.is_current.is_(True),
+                )
+                .limit(12)
+            )
+        ).all()
+    )
+    if not seed_units:
+        return []
+
+    seed_ids = [str(u.id) for u in seed_units]
+    seed_id_set = set(seed_ids)
+    project_ids = sorted({str(u.project_id) for u in seed_units if getattr(u, "project_id", None)})
+
+    # 1. Resolve strictly ACTIVE KnowledgeGraphBuild per project (never pull stale builds).
+    active_build_ids: set[str] = set()
+    pinned_projects: set[str] = set()
+    if project_ids:
+        active_rows = (
+            await db_session.execute(
+                select(
+                    TreeManifest.project_id,
+                    TreeManifest.manifest_json["knowledge_graph_build_id"].as_string(),
+                )
+                .join(ProjectSearchState, ProjectSearchState.active_tree_version == TreeManifest.tree_version)
+                .where(
+                    TreeManifest.project_id.in_(project_ids),
+                    TreeManifest.status == "ACTIVE",
+                )
+            )
+        ).all()
+        for proj_id, build_id in active_rows:
+            if build_id:
+                active_build_ids.add(str(build_id))
+                pinned_projects.add(str(proj_id))
+        unpinned_projects = [p for p in project_ids if p not in pinned_projects]
+        for proj_id in unpinned_projects:
+            latest_build = await db_session.scalar(
+                select(KnowledgeGraphBuild.id)
+                .where(KnowledgeGraphBuild.project_id == proj_id)
+                .order_by(KnowledgeGraphBuild.id.desc())
+                .limit(1)
+            )
+            if latest_build:
+                active_build_ids.add(str(latest_build))
+
+    ordered_neighbor_ids: list[str] = []
+    seen_neighbor_ids: set[str] = set()
+
+    # 2. Priority 1: Explicit TypedEntityLink cross-doc links within caller's partitions.
+    if project_ids:
+        typed_rows = list(
+            (
+                await db_session.scalars(
+                    select(TypedEntityLink)
+                    .where(
+                        TypedEntityLink.project_id.in_(project_ids),
+                        TypedEntityLink.security_partition_id.in_(allowed_partitions),
+                        TypedEntityLink.source_kind == "KNOWLEDGE_UNIT",
+                        TypedEntityLink.target_kind == "KNOWLEDGE_UNIT",
+                        or_(
+                            TypedEntityLink.source_ref_id.in_(seed_ids),
+                            TypedEntityLink.target_ref_id.in_(seed_ids),
+                        ),
+                    )
+                    .order_by(TypedEntityLink.weight.desc())
+                    .limit(limit * 3)
+                )
+            ).all()
+        )
+        for link in typed_rows:
+            nid = str(link.target_ref_id if str(link.source_ref_id) in seed_id_set else link.source_ref_id)
+            if nid not in seed_id_set and nid not in seen_neighbor_ids:
+                seen_neighbor_ids.add(nid)
+                ordered_neighbor_ids.append(nid)
+
+    # 3. Priority 2: Active-build KnowledgeUnitEdge joined with cross-doc KnowledgeUnit BEFORE limit().
+    if active_build_ids and len(ordered_neighbor_ids) < limit * 2:
+        edge_join_rows = (
+            await db_session.execute(
+                select(KnowledgeUnit.id, KnowledgeUnit.text)
+                .select_from(KnowledgeUnitEdge)
+                .join(
+                    KnowledgeUnit,
+                    or_(
+                        and_(
+                            KnowledgeUnitEdge.source_unit_id.in_(seed_ids),
+                            KnowledgeUnit.id == KnowledgeUnitEdge.target_unit_id,
+                        ),
+                        and_(
+                            KnowledgeUnitEdge.target_unit_id.in_(seed_ids),
+                            KnowledgeUnit.id == KnowledgeUnitEdge.source_unit_id,
+                        ),
+                    ),
+                )
+                .where(
+                    KnowledgeUnitEdge.build_id.in_(active_build_ids),
+                    KnowledgeUnitEdge.security_partition_id.in_(allowed_partitions),
+                    KnowledgeUnit.source_id.in_(allowed_source_ids),
+                    KnowledgeUnit.security_partition_id.in_(allowed_partitions),
+                    KnowledgeUnit.document_version_id.notin_(seed_version_ids),
+                    KnowledgeUnit.is_current.is_(True),
+                )
+                .order_by(KnowledgeUnitEdge.weight.desc())
+                .limit(limit * 3)
+            )
+        ).all()
+        for nid, _text in edge_join_rows:
+            nid_str = str(nid)
+            if nid_str not in seed_id_set and nid_str not in seen_neighbor_ids:
+                seen_neighbor_ids.add(nid_str)
+                ordered_neighbor_ids.append(nid_str)
+
+    if not ordered_neighbor_ids:
+        return []
+
+    neighbors = list(
+        (
+            await db_session.scalars(
+                select(KnowledgeUnit).where(
+                    KnowledgeUnit.id.in_(ordered_neighbor_ids[: limit * 2]),
+                    KnowledgeUnit.source_id.in_(allowed_source_ids),
+                    KnowledgeUnit.security_partition_id.in_(allowed_partitions),
+                    KnowledgeUnit.document_version_id.notin_(seed_version_ids),
+                    KnowledgeUnit.is_current.is_(True),
+                )
+            )
+        ).all()
+    )
+    by_id = {str(u.id): u for u in neighbors}
+    rel_lines: list[str] = []
+    for nid in ordered_neighbor_ids:
+        u = by_id.get(nid)
+        if u is None:
+            continue
+        snippet = " ".join((u.text or "").split())[:260]
+        if snippet:
+            rel_lines.append(f"- {snippet}")
+            if len(rel_lines) >= limit:
+                break
+    return rel_lines
+
+
 class GetEntityTool(Tool):
     meta = ToolMeta(
         name="get_entity",
@@ -537,79 +710,33 @@ class GetEntityTool(Tool):
                             "_graph": SourceGraphInfo(),
                         }
                     )
-                    # Traverse KnowledgeUnitEdge graph neighbors when populated for this scope
+                    # Traverse strictly cross-doc, ACL-partitioned, active-build graph neighbors
                     try:
-                        from sqlalchemy import or_, select
-
-                        from sag_api.db.models import KnowledgeUnit, KnowledgeUnitEdge
-
                         allowed_src_ids = {s.id for s in canonical_sources if getattr(s, "id", None)}
                         ver_ids = {
                             str(s.document_version_id)
                             for s in packed.sections
                             if getattr(s, "document_version_id", None)
                         }
-                        if ver_ids and allowed_src_ids:
+                        allowed_parts = {
+                            str(p)
+                            for p in (getattr(ctx.principal, "security_partition_ids", None) or ())
+                            if str(p)
+                        }
+                        if ver_ids and allowed_src_ids and allowed_parts:
                             async with core_db.SessionLocal() as db_session:
-                                seed_units = list(
-                                    (
-                                        await db_session.scalars(
-                                            select(KnowledgeUnit)
-                                            .where(
-                                                KnowledgeUnit.source_id.in_(allowed_src_ids),
-                                                KnowledgeUnit.document_version_id.in_(ver_ids),
-                                                KnowledgeUnit.is_current.is_(True),
-                                            )
-                                            .limit(8)
-                                        )
-                                    ).all()
+                                rel_lines = await _load_cross_doc_entity_neighbors(
+                                    db_session,
+                                    seed_version_ids=ver_ids,
+                                    allowed_source_ids=allowed_src_ids,
+                                    allowed_partitions=allowed_parts,
+                                    limit=4,
                                 )
-                                seed_ids = [u.id for u in seed_units]
-                                if seed_ids:
-                                    edges = list(
-                                        (
-                                            await db_session.scalars(
-                                                select(KnowledgeUnitEdge)
-                                                .where(
-                                                    or_(
-                                                        KnowledgeUnitEdge.source_unit_id.in_(seed_ids),
-                                                        KnowledgeUnitEdge.target_unit_id.in_(seed_ids),
-                                                    )
-                                                )
-                                                .order_by(KnowledgeUnitEdge.weight.desc())
-                                                .limit(6)
-                                            )
-                                        ).all()
-                                    )
-                                    neighbor_ids = [
-                                        e.target_unit_id if e.source_unit_id in seed_ids else e.source_unit_id
-                                        for e in edges
-                                    ]
-                                    neighbor_ids = [nid for nid in dict.fromkeys(neighbor_ids) if nid not in seed_ids]
-                                    if neighbor_ids:
-                                        neighbors = list(
-                                            (
-                                                await db_session.scalars(
-                                                    select(KnowledgeUnit)
-                                                    .where(
-                                                        KnowledgeUnit.id.in_(neighbor_ids[:4]),
-                                                        KnowledgeUnit.source_id.in_(allowed_src_ids),
-                                                        KnowledgeUnit.is_current.is_(True),
-                                                    )
-                                                )
-                                            ).all()
-                                        )
-                                        if neighbors:
-                                            rel_lines = [
-                                                f"- {(' '.join((u.text or '').split()))[:260]}"
-                                                for u in neighbors
-                                                if (u.text or "").strip()
-                                            ]
-                                            if rel_lines:
-                                                content_parts.append(
-                                                    "Liên kết đồ thị tri thức liên quan (dùng search_context để trích dẫn nếu cần):\n"
-                                                    + "\n".join(rel_lines)
-                                                )
+                            if rel_lines:
+                                content_parts.append(
+                                    "Liên kết đồ thị tri thức liên quan (dùng search_context để trích dẫn nếu cần):\n"
+                                    + "\n".join(rel_lines)
+                                )
                     except Exception as exc:  # noqa: BLE001
                         log.debug("get_entity graph neighbor traversal skipped (%s)", type(exc).__name__)
 

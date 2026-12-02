@@ -168,6 +168,10 @@ _COLUMN_UPGRADES: dict[str, dict[str, str]] = {
         "effective_from": "TIMESTAMP WITH TIME ZONE",
         "scope_tags_json": "JSON",
     },
+    "knowledge_units": {
+        "entity_index_json": "JSON",
+        "sparse_index_json": "JSON",
+    },
 }
 
 # Existing tables also need newly introduced hot-path indexes. Keep these
@@ -231,6 +235,17 @@ _INDEX_UPGRADES = (
     ),
     "CREATE INDEX IF NOT EXISTS idx_kcr_winner_document ON knowledge_conflict_resolutions (winner_document_id)",
     "CREATE INDEX IF NOT EXISTS idx_kcr_loser_document ON knowledge_conflict_resolutions (loser_document_id)",
+    (
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_typed_links_scope_edge "
+        "ON typed_entity_links (tenant_id, project_id, security_partition_id, "
+        "source_kind, source_ref_id, target_kind, target_ref_id, edge_type)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS idx_typed_links_scope_type "
+        "ON typed_entity_links (tenant_id, project_id, security_partition_id, edge_type)"
+    ),
+    "CREATE INDEX IF NOT EXISTS idx_typed_links_source ON typed_entity_links (project_id, source_ref_id)",
+    "CREATE INDEX IF NOT EXISTS idx_typed_links_target ON typed_entity_links (project_id, target_ref_id)",
 )
 
 

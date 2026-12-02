@@ -11,7 +11,7 @@ import threading
 import time
 import unicodedata
 from collections import OrderedDict, defaultdict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -46,6 +46,7 @@ from sag_api.db.models import (
     SourceProjectMapping,
     StageRun,
     TreeManifest,
+    TypedEntityLink,
 )
 from sag_api.enums import DocumentStatus, JobStatus, JobType, normalize_scope_tags
 from sag_api.sag import RetrievedSection, SearchOutcome
@@ -57,6 +58,19 @@ from sag_api.sag.search_unit_store import (
     build_sparse_query_vector,
 )
 from sag_api.services.knowledge_quality_persistence import record_query_demand
+from sag_api.services.propagation_engine import (
+    PropagatedCandidate,
+    PropagationKU,
+    ScopePropagationGraph,
+    TypedEdgeRecord,
+    assess_coverage_gap,
+    build_scope_propagation_graph,
+    fuse_propagated_channels,
+    resolve_negative_authority_propagation,
+    run_bm25_residual_propagation,
+    run_directed_typed_propagation,
+    run_soft_bipartite_propagation,
+)
 from sag_api.services.query_routing_service import (
     RouteDecision,
     capture_routing_decisions,
@@ -187,6 +201,8 @@ class _ReadyVersion:
     authority_tier: int | None = None
     effective_from: datetime | None = None
     scope_tags: tuple[str, ...] = ()
+    logical_source_id: str | None = None
+    supersedes_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -559,6 +575,8 @@ async def _load_current_ready_versions_checked(
                 DocumentVersion.authority_tier.label("authority_tier"),
                 DocumentVersion.effective_from.label("effective_from"),
                 DocumentVersion.scope_tags_json.label("scope_tags_json"),
+                DocumentVersion.supersedes_id.label("supersedes_id"),
+                Document.logical_source_id.label("logical_source_id"),
                 Document.source_id,
                 Document.project_id,
                 Document.tenant_id,
@@ -710,6 +728,8 @@ async def _load_current_ready_versions_checked(
             authority_tier=norm_tier,
             effective_from=norm_eff,
             scope_tags=norm_tags,
+            logical_source_id=(str(getattr(row, "logical_source_id", "") or "").strip() or None),
+            supersedes_id=(str(getattr(row, "supersedes_id", "") or "").strip() or None),
         )
     return versions
 
@@ -1250,6 +1270,8 @@ def _routing_trace(
     graph_expansion_attempted: bool = False,
     graph_expanded_candidates: int = 0,
     temporal_bypass: bool = False,
+    tree_route_bypass_reason: str | None = None,
+    propagation_v2: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     routed_groups: list[dict[str, Any]] = []
     request_snapshot_ids: set[str] = set()
@@ -1289,12 +1311,24 @@ def _routing_trace(
                 "reason_code": (
                     route.reason_code
                     if route
-                    else ("TEMPORAL_HISTORY_BYPASS_TREE" if is_temporal_bypass else "TREE_SNAPSHOT_UNAVAILABLE")
+                    else (
+                        "TEMPORAL_HISTORY_BYPASS_TREE"
+                        if is_temporal_bypass
+                        else (
+                            "CORPUS_BELOW_TREE_ROUTE_MIN_DOCS"
+                            if tree_route_bypass_reason == "corpus_below_tree_route_min_docs"
+                            else "TREE_SNAPSHOT_UNAVAILABLE"
+                        )
+                    )
                 ),
                 "fallback_reason": (
                     route.fallback_reason
                     if route
-                    else ("temporal_superseded_scope" if is_temporal_bypass else "routing_snapshot_unavailable")
+                    else (
+                        "temporal_superseded_scope"
+                        if is_temporal_bypass
+                        else (tree_route_bypass_reason or "routing_snapshot_unavailable")
+                    )
                 ),
                 "branch_local_candidates": len(local_ids),
                 "global_candidates": len(global_ids),
@@ -1332,6 +1366,7 @@ def _routing_trace(
             "graph_expanded_candidates": graph_expanded_candidates,
             "graph_expansion_skip_reason": graph_skip_reason,
         },
+        **({"propagation_v2": propagation_v2} if propagation_v2 is not None else {}),
         "fallback_used": fallback_used,
     }
 
@@ -1403,6 +1438,8 @@ class _ScopeKnowledgeIndex:
     hydrated_su_by_version: dict[str, list[tuple[RetrievedSection, int, int]]]
     # Maps (seed_version_id, seed_ordinal) -> [(target_version_id, target_s_ord, target_e_ord, weight, relation)]
     lineage_by_version_ordinal: dict[tuple[str, int], list[tuple[str, int, int, float, str]]] = None  # type: ignore[assignment]
+    propagation_graph: ScopePropagationGraph | None = None
+    is_hydration_only: bool = False
 
     def __post_init__(self) -> None:
         if self.lineage_by_version_ordinal is None:
@@ -1411,8 +1448,10 @@ class _ScopeKnowledgeIndex:
 
 _SCOPE_KNOWLEDGE_INDEX_CACHE: dict[str, _ScopeKnowledgeIndex] = {}
 _SCOPE_KNOWLEDGE_INDEX_CACHE_MAX = 16
-_SCOPE_KNOWLEDGE_EPOCH_CACHE: OrderedDict[tuple[Any, ...], _ScopeKnowledgeIndex] = OrderedDict()
+_SCOPE_KNOWLEDGE_EPOCH_CACHE: OrderedDict[tuple[Any, ...], tuple[str, _ScopeKnowledgeIndex]] = OrderedDict()
 _SCOPE_KNOWLEDGE_EPOCH_CACHE_MAX = 32
+_HYDRATED_VERSION_SU_CACHE: OrderedDict[tuple[Any, ...], tuple[tuple[RetrievedSection, int, int], ...]] = OrderedDict()
+_HYDRATED_VERSION_SU_CACHE_MAX = 256
 
 
 def _scope_knowledge_digest(current_versions: dict[str, _ReadyVersion]) -> str:
@@ -1428,6 +1467,8 @@ def _scope_knowledge_digest(current_versions: dict[str, _ReadyVersion]) -> str:
             v.authority_tier,
             v.effective_from.isoformat() if isinstance(v.effective_from, datetime) else None,
             v.scope_tags,
+            v.logical_source_id,
+            v.supersedes_id,
         )
         for v in sorted(current_versions.values(), key=lambda item: item.document_version_id)
     ]
@@ -1468,22 +1509,12 @@ async def _get_or_build_scope_knowledge_index(
         )
     projects = sorted({v.project_id for v in current_versions.values() if v.project_id})
     scope_versions_digest = _scope_knowledge_digest(current_versions)
-    # SAG-PERF-003: collapse 4-6 cache-key PG scans into 1 lightweight metadata fingerprint query on warm hits.
+    prop_v2_enabled = bool(settings.search_propagation_v2_enabled)
+    # O(1) warm epoch cache key using ProjectSearchState + indexed count/max scalars (zero TOAST or 3-way edge joins).
     fast_cache_key: tuple[Any, ...] | None = None
     if version_ids and norm_partitions and projects:
-        edge_src_fp = aliased(SearchUnit)
-        edge_tgt_fp = aliased(SearchUnit)
         ku_count_sq = (
             select(func.count(KnowledgeUnit.id))
-            .where(
-                KnowledgeUnit.document_version_id.in_(version_ids),
-                KnowledgeUnit.is_current.is_(True),
-                KnowledgeUnit.security_partition_id.in_(norm_partitions),
-            )
-            .scalar_subquery()
-        )
-        ku_max_sq = (
-            select(func.max(KnowledgeUnit.checksum))
             .where(
                 KnowledgeUnit.document_version_id.in_(version_ids),
                 KnowledgeUnit.is_current.is_(True),
@@ -1503,31 +1534,41 @@ async def _get_or_build_scope_knowledge_index(
         )
         edge_count_sq = (
             select(func.count(KnowledgeGraphEdge.id))
-            .select_from(KnowledgeGraphEdge)
-            .join(edge_src_fp, edge_src_fp.id == KnowledgeGraphEdge.source_unit_id)
-            .join(edge_tgt_fp, edge_tgt_fp.id == KnowledgeGraphEdge.target_unit_id)
             .where(
                 KnowledgeGraphEdge.project_id.in_(projects),
                 KnowledgeGraphEdge.edge_type.in_(("CONTRADICTS", "SUPERSEDES")),
-                edge_src_fp.document_version_id.in_(version_ids),
-                edge_tgt_fp.document_version_id.in_(version_ids),
-                edge_src_fp.security_partition_id.in_(norm_partitions),
-                edge_tgt_fp.security_partition_id.in_(norm_partitions),
             )
             .scalar_subquery()
         )
         edge_max_sq = (
             select(func.max(KnowledgeGraphEdge.id))
-            .select_from(KnowledgeGraphEdge)
-            .join(edge_src_fp, edge_src_fp.id == KnowledgeGraphEdge.source_unit_id)
-            .join(edge_tgt_fp, edge_tgt_fp.id == KnowledgeGraphEdge.target_unit_id)
             .where(
                 KnowledgeGraphEdge.project_id.in_(projects),
                 KnowledgeGraphEdge.edge_type.in_(("CONTRADICTS", "SUPERSEDES")),
-                edge_src_fp.document_version_id.in_(version_ids),
-                edge_tgt_fp.document_version_id.in_(version_ids),
-                edge_src_fp.security_partition_id.in_(norm_partitions),
-                edge_tgt_fp.security_partition_id.in_(norm_partitions),
+            )
+            .scalar_subquery()
+        )
+        typed_count_sq = (
+            select(func.count(TypedEntityLink.id))
+            .where(
+                TypedEntityLink.project_id.in_(projects),
+                TypedEntityLink.security_partition_id.in_(norm_partitions),
+            )
+            .scalar_subquery()
+        )
+        typed_max_sq = (
+            select(func.max(TypedEntityLink.id))
+            .where(
+                TypedEntityLink.project_id.in_(projects),
+                TypedEntityLink.security_partition_id.in_(norm_partitions),
+            )
+            .scalar_subquery()
+        )
+        typed_max_created_sq = (
+            select(func.max(TypedEntityLink.created_at))
+            .where(
+                TypedEntityLink.project_id.in_(projects),
+                TypedEntityLink.security_partition_id.in_(norm_partitions),
             )
             .scalar_subquery()
         )
@@ -1538,28 +1579,43 @@ async def _get_or_build_scope_knowledge_index(
                     ProjectSearchState.active_search_epoch,
                     ProjectSearchState.active_tree_version,
                     ku_count_sq,
-                    ku_max_sq,
                     gb_count_sq,
                     gb_max_sq,
                     edge_count_sq,
                     edge_max_sq,
+                    typed_count_sq,
+                    typed_max_sq,
+                    typed_max_created_sq,
                 ).where(ProjectSearchState.project_id.in_(projects))
             )
         ).all()
         if fp_rows:
             state_sig = tuple(sorted((str(r[0]), int(r[1] or 0), str(r[2] or "")) for r in fp_rows))
-            agg_sig = (fp_rows[0][3], fp_rows[0][4], fp_rows[0][5], fp_rows[0][6], fp_rows[0][7], fp_rows[0][8])
+            agg_sig = (
+                fp_rows[0][3],
+                fp_rows[0][4],
+                fp_rows[0][5],
+                fp_rows[0][6],
+                fp_rows[0][7],
+                fp_rows[0][8],
+                fp_rows[0][9],
+                fp_rows[0][10],
+            )
             fast_cache_key = (
                 scope_versions_digest,
                 tuple(norm_partitions),
                 state_sig,
                 agg_sig,
                 effective_overlay_fp,
+                prop_v2_enabled,
             )
             epoch_hit = _SCOPE_KNOWLEDGE_EPOCH_CACHE.get(fast_cache_key)
             if epoch_hit is not None:
-                _SCOPE_KNOWLEDGE_EPOCH_CACHE.move_to_end(fast_cache_key)
-                return epoch_hit
+                hit_digest, hit_index = epoch_hit
+                if hit_digest in _SCOPE_KNOWLEDGE_INDEX_CACHE:
+                    _SCOPE_KNOWLEDGE_EPOCH_CACHE.move_to_end(fast_cache_key)
+                    return hit_index
+                _SCOPE_KNOWLEDGE_EPOCH_CACHE.pop(fast_cache_key, None)
 
     checksum_rows = (await session.execute(
         select(KnowledgeUnit.id, KnowledgeUnit.checksum, KnowledgeUnit.project_id).where(
@@ -1616,23 +1672,40 @@ async def _get_or_build_scope_knowledge_index(
                 )
             ).all()
         )
+    typed_link_rows: list[Any] = []
+    typed_link_ids: list[str] = []
+    if prop_v2_enabled and projects_set and norm_partitions:
+        typed_link_rows = list(
+            (
+                await session.scalars(
+                    select(TypedEntityLink).where(
+                        TypedEntityLink.project_id.in_(projects_set),
+                        TypedEntityLink.security_partition_id.in_(norm_partitions),
+                    )
+                )
+            ).all()
+        )
+        typed_link_ids = sorted(str(link.id) for link in typed_link_rows)
     digest = hashlib.sha256(repr((
         scope_versions_digest,
         norm_partitions,
         sorted(checksums.items()),
         sorted(graph_ids),
         kg_edge_ids,
+        typed_link_ids,
         effective_overlay_fp,
+        prop_v2_enabled,
     )).encode()).hexdigest()
     cached = _SCOPE_KNOWLEDGE_INDEX_CACHE.get(digest)
     if cached is not None:
         if fast_cache_key is not None:
-            _SCOPE_KNOWLEDGE_EPOCH_CACHE[fast_cache_key] = cached
+            _SCOPE_KNOWLEDGE_EPOCH_CACHE[fast_cache_key] = (digest, cached)
             _SCOPE_KNOWLEDGE_EPOCH_CACHE.move_to_end(fast_cache_key)
             while len(_SCOPE_KNOWLEDGE_EPOCH_CACHE) > _SCOPE_KNOWLEDGE_EPOCH_CACHE_MAX:
                 _SCOPE_KNOWLEDGE_EPOCH_CACHE.popitem(last=False)
         return cached
 
+    # Lean non-TOAST scan: read entity_index_json & sparse_index_json without touching TOASTed dense vectors.
     ku_rows = (
         await session.execute(
             select(
@@ -1642,8 +1715,9 @@ async def _get_or_build_scope_knowledge_index(
                 KnowledgeUnit.tenant_id,
                 KnowledgeUnit.project_id,
                 KnowledgeUnit.security_partition_id,
-                KnowledgeUnit.provenance_json["section_path"],
-                KnowledgeUnit.features_json["entities"],
+                KnowledgeUnit.provenance_json,
+                KnowledgeUnit.entity_index_json,
+                KnowledgeUnit.sparse_index_json,
                 KnowledgeUnit.text,
             ).where(
                 KnowledgeUnit.document_version_id.in_(version_ids),
@@ -1653,11 +1727,44 @@ async def _get_or_build_scope_knowledge_index(
         )
     ).all()
 
+    # Fallback to features_json ONLY for legacy rows where lean columns have not been backfilled yet.
+    fallback_ids = [
+        str(row[0])
+        for row in ku_rows
+        if row[7] is None
+    ]
+    fallback_features_by_id: dict[str, dict[str, Any]] = {}
+    if fallback_ids:
+        for offset in range(0, len(fallback_ids), 500):
+            fb_rows = (
+                await session.execute(
+                    select(KnowledgeUnit.id, KnowledgeUnit.features_json).where(
+                        KnowledgeUnit.id.in_(fallback_ids[offset : offset + 500])
+                    )
+                )
+            ).all()
+            for fb_id, fb_feat in fb_rows:
+                if isinstance(fb_feat, dict):
+                    fallback_features_by_id[str(fb_id)] = fb_feat
+
     ku_by_version: dict[str, list[_CompactKU]] = defaultdict(list)
     ku_by_id: dict[str, _CompactKU] = {}
     ent_exact_versions: dict[str, set[str]] = defaultdict(set)
+    prop_kus: list[PropagationKU] = []
+    ku_id_by_ver_ord: dict[tuple[str, int], str] = {}
 
-    for ku_id, ver_id, ordinal, tenant_id, project_id, partition_id, sec_path_val, ents_val, ku_text in ku_rows:
+    for (
+        ku_id,
+        ver_id,
+        ordinal,
+        tenant_id,
+        project_id,
+        partition_id,
+        prov_val,
+        ents_col_val,
+        sparse_col_val,
+        ku_text,
+    ) in ku_rows:
         ver_id_str = str(ver_id)
         ver = current_versions.get(ver_id_str)
         if (
@@ -1668,9 +1775,9 @@ async def _get_or_build_scope_knowledge_index(
         ):
             continue
         sec_path_raw = (
-            sec_path_val.get("section_path")
-            if isinstance(sec_path_val, dict)
-            else sec_path_val
+            prov_val.get("section_path")
+            if isinstance(prov_val, dict)
+            else prov_val
         )
         sec_path_str = str(sec_path_raw or "")
         sec_path_norm = re.sub(
@@ -1678,11 +1785,26 @@ async def _get_or_build_scope_knowledge_index(
             " ",
             sec_path_str.lower(),
         )
+        fb_feat = fallback_features_by_id.get(str(ku_id))
+        ents_source = ents_col_val if ents_col_val is not None else (fb_feat.get("entities") if fb_feat else [])
         ents_iter = (
-            ents_val.get("entities", [])
-            if isinstance(ents_val, dict)
-            else (ents_val if isinstance(ents_val, (list, tuple)) else [])
+            ents_source.get("entities", [])
+            if isinstance(ents_source, dict)
+            else (ents_source if isinstance(ents_source, (list, tuple)) else [])
         )
+        sparse_source = (
+            sparse_col_val if sparse_col_val is not None else (fb_feat.get("sparse") if fb_feat else [])
+        )
+        sparse_pairs: list[tuple[str, int]] = []
+        if isinstance(sparse_source, (list, tuple)):
+            for item in sparse_source:
+                if isinstance(item, (list, tuple)) and len(item) >= 2:
+                    t_str = str(item[0] or "").strip()
+                    if t_str:
+                        try:
+                            sparse_pairs.append((t_str, int(item[1])))
+                        except (TypeError, ValueError):
+                            pass
         artifact_codes = _extract_artifact_codes(f"{sec_path_str}\n{ku_text or ''}")
         uri_slugs = _extract_uri_slugs(ku_text or "")
         for raw_e in ents_iter:
@@ -1714,11 +1836,28 @@ async def _get_or_build_scope_knowledge_index(
         )
         ku_by_version[ver_id_str].append(compact)
         ku_by_id[compact.id] = compact
+        ku_id_by_ver_ord[(ver_id_str, int(ordinal))] = compact.id
         for e_norm in norm_ents:
             ent_exact_versions[e_norm].add(ver_id_str)
+        if prop_v2_enabled:
+            prop_kus.append(
+                PropagationKU(
+                    id=compact.id,
+                    document_version_id=ver_id_str,
+                    document_id=ver.document_id,
+                    ordinal=int(ordinal),
+                    security_partition_id=str(partition_id),
+                    section_path=sec_path_str,
+                    entities=raw_ents,
+                    sparse_terms=tuple(sparse_pairs),
+                    text_for_sparse=(str(ku_text or "") if not sparse_pairs else ""),
+                    authority_tier=int(ver.authority_tier or 4),
+                    logical_source_id=str(ver.logical_source_id or ""),
+                )
+            )
 
     edges_by_ku: dict[str, list[tuple[str, float]]] = defaultdict(list)
-    if ku_by_id and graph_ids:
+    if (not prop_v2_enabled) and ku_by_id and graph_ids:
         edge_rows = (
             await session.execute(
                 select(
@@ -1898,6 +2037,151 @@ async def _get_or_build_scope_knowledge_index(
                         (tv_id, tt_lo, tt_hi, 0.88, "SUPERSEDES")
                     )
 
+    propagation_graph: ScopePropagationGraph | None = None
+    if prop_v2_enabled and prop_kus:
+        typed_records: list[TypedEdgeRecord] = []
+        seen_typed_keys: set[tuple[str, str, str]] = set()
+
+        def _append_typed_edge(rec: TypedEdgeRecord) -> None:
+            key = (rec.source_ku_id, rec.target_ku_id, rec.edge_type)
+            if rec.source_ku_id == rec.target_ku_id or key in seen_typed_keys:
+                return
+            seen_typed_keys.add(key)
+            typed_records.append(rec)
+
+        # Map explicit TypedEntityLink rows into KU-level directed edges (respecting partition ACL).
+        first_ku_by_ver = {
+            v_id: min(ku_list, key=lambda item: item.ordinal).id
+            for v_id, ku_list in ku_by_version.items()
+            if ku_list
+        }
+        # Dynamically resolve LOGICAL_SOURCE from ACL-verified ready versions (active preferred over superseded).
+        first_ku_by_logical_source: dict[str, str] = {}
+        for v_id, ver in sorted(
+            current_versions.items(),
+            key=lambda item: (bool(item[1].is_superseded), item[0]),
+        ):
+            lsid = str(ver.logical_source_id or "").strip()
+            if lsid and v_id in first_ku_by_ver and lsid not in first_ku_by_logical_source:
+                first_ku_by_logical_source[lsid] = first_ku_by_ver[v_id]
+
+        def _resolve_link_ku(kind: str, ref_id: str) -> str | None:
+            ref = str(ref_id or "").strip()
+            if not ref:
+                return None
+            if kind == "KNOWLEDGE_UNIT":
+                return ref if ref in ku_by_id else None
+            if kind == "DOCUMENT_VERSION":
+                return first_ku_by_ver.get(ref)
+            if kind == "LOGICAL_SOURCE":
+                return first_ku_by_logical_source.get(ref)
+            return None
+
+        # Group TASK-attached artifacts by (security_partition_id, task_ref_id) for SAME_TASK pairing.
+        task_attached_kus: dict[tuple[str, str], dict[str, tuple[datetime | None, datetime | None]]] = defaultdict(dict)
+        for link in typed_link_rows:
+            s_ku = _resolve_link_ku(str(link.source_kind), str(link.source_ref_id))
+            if s_ku is None:
+                continue
+            target_kind = str(link.target_kind)
+            target_ref = str(link.target_ref_id or "").strip()
+            if target_kind == "TASK":
+                if target_ref:
+                    task_attached_kus[(str(link.security_partition_id), target_ref)][s_ku] = (
+                        link.valid_from,
+                        link.valid_to,
+                    )
+                continue
+            t_ku = _resolve_link_ku(target_kind, target_ref)
+            if t_ku and s_ku != t_ku:
+                _append_typed_edge(
+                    TypedEdgeRecord(
+                        source_ku_id=s_ku,
+                        target_ku_id=t_ku,
+                        edge_type=str(link.edge_type),
+                        weight=float(link.weight or 1.0),
+                        valid_from=link.valid_from,
+                        valid_to=link.valid_to,
+                        occurred_at=link.occurred_at,
+                    )
+                )
+
+        # Pair distinct artifacts sharing the same TASK within the same partition (cap <= 16 to avoid O(N^2) hub noise).
+        for (_part_id, _task_ref), ku_bounds in task_attached_kus.items():
+            if not (2 <= len(ku_bounds) <= 16):
+                continue
+            ordered_kus = sorted(ku_bounds.items(), key=lambda item: item[0])
+            for idx_a in range(len(ordered_kus)):
+                ku_a, (vf_a, vt_a) = ordered_kus[idx_a]
+                for idx_b in range(idx_a + 1, len(ordered_kus)):
+                    ku_b, (vf_b, vt_b) = ordered_kus[idx_b]
+                    vf_pair = max(vf_a, vf_b) if (vf_a is not None and vf_b is not None) else (vf_a or vf_b)
+                    vt_pair = min(vt_a, vt_b) if (vt_a is not None and vt_b is not None) else (vt_a or vt_b)
+                    _append_typed_edge(
+                        TypedEdgeRecord(
+                            source_ku_id=ku_a,
+                            target_ku_id=ku_b,
+                            edge_type="SAME_TASK",
+                            weight=0.85,
+                            valid_from=vf_pair,
+                            valid_to=vt_pair,
+                        )
+                    )
+                    _append_typed_edge(
+                        TypedEdgeRecord(
+                            source_ku_id=ku_b,
+                            target_ku_id=ku_a,
+                            edge_type="SAME_TASK",
+                            weight=0.85,
+                            valid_from=vf_pair,
+                            valid_to=vt_pair,
+                        )
+                    )
+
+        # Project DocumentVersion.supersedes_id in-memory into DirectedTypedGraph (zero extra DB writes).
+        for v_id, ver in current_versions.items():
+            sup_id = str(ver.supersedes_id or "").strip()
+            if not sup_id:
+                continue
+            new_ku = first_ku_by_ver.get(v_id)
+            old_ku = first_ku_by_ver.get(sup_id)
+            if new_ku and old_ku and new_ku != old_ku:
+                _append_typed_edge(
+                    TypedEdgeRecord(
+                        source_ku_id=new_ku,
+                        target_ku_id=old_ku,
+                        edge_type="SUPERSEDES",
+                        weight=0.92,
+                    )
+                )
+                _append_typed_edge(
+                    TypedEdgeRecord(
+                        source_ku_id=old_ku,
+                        target_ku_id=new_ku,
+                        edge_type="SUPERSEDED_BY",
+                        weight=0.92,
+                    )
+                )
+
+        # Also project lineage_by_version_ordinal (CONTRADICTS / SUPERSEDES / SUPERSEDED_BY) into DirectedTypedGraph.
+        for (sv_id, s_ord), targets in lineage_by_version_ordinal.items():
+            s_ku_id = ku_id_by_ver_ord.get((sv_id, s_ord))
+            if not s_ku_id:
+                continue
+            for tv_id, t_lo, t_hi, rel_w, rel_kind in targets:
+                for t_ord in range(t_lo, t_hi + 1):
+                    t_ku_id = ku_id_by_ver_ord.get((tv_id, t_ord))
+                    if t_ku_id and t_ku_id != s_ku_id:
+                        _append_typed_edge(
+                            TypedEdgeRecord(
+                                source_ku_id=s_ku_id,
+                                target_ku_id=t_ku_id,
+                                edge_type=rel_kind,
+                                weight=float(rel_w),
+                            )
+                        )
+        propagation_graph = build_scope_propagation_graph(prop_kus, typed_edges=typed_records)
+
     index = _ScopeKnowledgeIndex(
         ku_by_version=dict(ku_by_version),
         ku_by_id=ku_by_id,
@@ -1905,30 +2189,56 @@ async def _get_or_build_scope_knowledge_index(
         ent_exact_versions=dict(ent_exact_versions),
         hydrated_su_by_version={},
         lineage_by_version_ordinal=dict(lineage_by_version_ordinal),
+        propagation_graph=propagation_graph,
+        is_hydration_only=False,
     )
     if len(_SCOPE_KNOWLEDGE_INDEX_CACHE) >= _SCOPE_KNOWLEDGE_INDEX_CACHE_MAX:
         _SCOPE_KNOWLEDGE_INDEX_CACHE.pop(next(iter(_SCOPE_KNOWLEDGE_INDEX_CACHE)))
     _SCOPE_KNOWLEDGE_INDEX_CACHE[digest] = index
     if fast_cache_key is not None:
-        _SCOPE_KNOWLEDGE_EPOCH_CACHE[fast_cache_key] = index
+        _SCOPE_KNOWLEDGE_EPOCH_CACHE[fast_cache_key] = (digest, index)
         _SCOPE_KNOWLEDGE_EPOCH_CACHE.move_to_end(fast_cache_key)
         while len(_SCOPE_KNOWLEDGE_EPOCH_CACHE) > _SCOPE_KNOWLEDGE_EPOCH_CACHE_MAX:
             _SCOPE_KNOWLEDGE_EPOCH_CACHE.popitem(last=False)
     return index
 
 
-async def _ensure_versions_hydrated(
+async def _hydrate_versions_cached(
     session: AsyncSession,
-    k_index: _ScopeKnowledgeIndex,
-    version_ids: list[str],
+    version_ids: Sequence[str],
     current_versions: dict[str, _ReadyVersion],
     sources: list[SearchableSource],
-) -> None:
-    unhydrated_version_ids = [
-        v_id for v_id in version_ids if v_id in current_versions and v_id not in k_index.hydrated_su_by_version
-    ]
-    if not unhydrated_version_ids:
-        return
+) -> dict[str, list[tuple[RetrievedSection, int, int]]]:
+    """Hydrate SearchUnits for specific versions using bounded LRU cache — NEVER loads full scope graph."""
+    bind_key = id(session.bind) if getattr(session, "bind", None) is not None else 0
+    allowed_source_ids = tuple(sorted({str(source.id) for source in sources if getattr(source, "id", None)}))
+    result: dict[str, list[tuple[RetrievedSection, int, int]]] = {}
+    cache_miss_ids: list[str] = []
+    cache_keys_by_vid: dict[str, tuple[Any, ...]] = {}
+
+    for v_id in dict.fromkeys(version_ids):
+        ver = current_versions.get(v_id)
+        if ver is None:
+            continue
+        c_key = (
+            bind_key,
+            v_id,
+            str(ver.search_manifest_checksum or ""),
+            ver.source_id,
+            ver.partition_id,
+            allowed_source_ids,
+        )
+        cache_keys_by_vid[v_id] = c_key
+        cached_items = _HYDRATED_VERSION_SU_CACHE.get(c_key)
+        if cached_items is not None:
+            _HYDRATED_VERSION_SU_CACHE.move_to_end(c_key)
+            result[v_id] = list(cached_items)
+        else:
+            cache_miss_ids.append(v_id)
+
+    if not cache_miss_ids:
+        return result
+
     start_block = aliased(CanonicalBlock)
     end_block = aliased(CanonicalBlock)
     su_rows = (
@@ -1949,10 +2259,10 @@ async def _ensure_versions_hydrated(
             .join(start_block, start_block.id == SearchUnit.block_from_id)
             .join(end_block, end_block.id == SearchUnit.block_to_id)
             .where(
-                SearchUnit.document_version_id.in_(unhydrated_version_ids),
+                SearchUnit.document_version_id.in_(cache_miss_ids),
                 start_block.document_version_id == SearchUnit.document_version_id,
                 end_block.document_version_id == SearchUnit.document_version_id,
-                Document.source_id.in_([source.id for source in sources]),
+                Document.source_id.in_(list(allowed_source_ids)),
                 Document.is_active.is_(True),
             )
             .order_by(start_block.ordinal.asc(), end_block.ordinal.asc(), SearchUnit.id.asc())
@@ -1968,7 +2278,7 @@ async def _ensure_versions_hydrated(
                     CanonicalBlock.normalized_text,
                 )
                 .where(
-                    CanonicalBlock.document_version_id.in_(unhydrated_version_ids),
+                    CanonicalBlock.document_version_id.in_(cache_miss_ids),
                     CanonicalBlock.is_boilerplate.is_(False),
                 )
                 .order_by(CanonicalBlock.document_version_id, CanonicalBlock.ordinal)
@@ -1977,8 +2287,7 @@ async def _ensure_versions_hydrated(
         for b_ver_id, b_ord, b_text in blk_rows:
             blocks_by_version[str(b_ver_id)].append((int(b_ord), str(b_text or "")))
 
-    for v_id in unhydrated_version_ids:
-        k_index.hydrated_su_by_version[v_id] = []
+    fresh_by_vid: dict[str, list[tuple[RetrievedSection, int, int]]] = {v_id: [] for v_id in cache_miss_ids}
     for raw_su_row in su_rows:
         row_tuple = tuple(raw_su_row)
         unit, doc_id, filename, source_id, version_no, anchor, s_ord, e_ord = row_tuple[:8]
@@ -2041,7 +2350,38 @@ async def _ensure_versions_hydrated(
             effective_from=ver.effective_from,
             scope_tags=ver.scope_tags,
         )
-        k_index.hydrated_su_by_version[v_id_str].append((sec_template, int(s_ord), int(e_ord)))
+        fresh_by_vid[v_id_str].append((sec_template, int(s_ord), int(e_ord)))
+
+    for v_id, items in fresh_by_vid.items():
+        c_key = cache_keys_by_vid[v_id]
+        _HYDRATED_VERSION_SU_CACHE[c_key] = tuple(items)
+        _HYDRATED_VERSION_SU_CACHE.move_to_end(c_key)
+        while len(_HYDRATED_VERSION_SU_CACHE) > _HYDRATED_VERSION_SU_CACHE_MAX:
+            _HYDRATED_VERSION_SU_CACHE.popitem(last=False)
+        result[v_id] = list(items)
+    return result
+
+
+async def _ensure_versions_hydrated(
+    session: AsyncSession,
+    k_index: _ScopeKnowledgeIndex,
+    version_ids: list[str],
+    current_versions: dict[str, _ReadyVersion],
+    sources: list[SearchableSource],
+) -> None:
+    unhydrated_version_ids = [
+        v_id for v_id in version_ids if v_id in current_versions and v_id not in k_index.hydrated_su_by_version
+    ]
+    if not unhydrated_version_ids:
+        return
+    hydrated = await _hydrate_versions_cached(
+        session,
+        unhydrated_version_ids,
+        current_versions,
+        sources,
+    )
+    for v_id in unhydrated_version_ids:
+        k_index.hydrated_su_by_version[v_id] = hydrated.get(v_id, [])
 
 
 async def _hydrate_sibling_sections_for_top_versions(
@@ -2059,7 +2399,7 @@ async def _hydrate_sibling_sections_for_top_versions(
     reference_time: datetime | None = None,
     organization_id: str | None = None,
 ) -> list[RetrievedSection]:
-    """Hydrate sibling SearchUnits of top admitted documents so context completion stays coherent."""
+    """Hydrate sibling SearchUnits of top admitted documents directly without loading full scope graph."""
     if not sections or not current_versions:
         return []
     top_version_scores: dict[str, float] = {}
@@ -2075,36 +2415,33 @@ async def _hydrate_sibling_sections_for_top_versions(
         return []
 
     existing_ids = {str(s.search_unit_id or s.chunk_id or "") for s in sections}
-    eff_partitions = (
-        sorted(set(allowed_partitions))
-        if allowed_partitions is not None
-        else sorted({v.partition_id for v in current_versions.values()})
-    )
     sup_map = superseded_units or {}
     conflict_ids = active_conflict_unit_ids or frozenset()
     try:
         async with SessionLocal() as session:
-            k_index = await _get_or_build_scope_knowledge_index(
+            hydrated_map = await _hydrate_versions_cached(
                 session,
-                current_versions,
-                eff_partitions,
-                overlay_fingerprint=overlay_fingerprint,
-                reference_time=reference_time,
-                organization_id=organization_id,
-            )
-            if index_holder is not None:
-                index_holder.append(k_index)
-            await _ensure_versions_hydrated(
-                session,
-                k_index,
                 list(top_version_scores),
                 current_versions,
                 sources,
             )
+            if index_holder is not None:
+                index_holder.append(
+                    _ScopeKnowledgeIndex(
+                        ku_by_version={},
+                        ku_by_id={},
+                        edges_by_ku={},
+                        ent_exact_versions={},
+                        hydrated_su_by_version=hydrated_map,
+                        lineage_by_version_ordinal={},
+                        propagation_graph=None,
+                        is_hydration_only=True,
+                    )
+                )
             siblings: list[RetrievedSection] = []
             for v_id, parent_score in top_version_scores.items():
                 for idx_su, (sec_template, _s_ord, _e_ord) in enumerate(
-                    k_index.hydrated_su_by_version.get(v_id, ())
+                    hydrated_map.get(v_id, ())
                 ):
                     if len(siblings) >= limit:
                         return siblings
@@ -2162,11 +2499,21 @@ async def _expand_multi_hop_sections(
     overlay_fingerprint: str = "",
     allowed_partitions: list[str] | None = None,
     organization_id: str | None = None,
+    temporal_mode: str = "current_effective",
+    suppressed_stage1_losers: Sequence[Any] = (),
+    force_v2_channels: bool = False,
+    propagation_trace_out: dict[str, Any] | None = None,
 ) -> list[RetrievedSection]:
-    """HippoRAG 2 associative passage expansion over ACL-scoped KnowledgeUnitEdge + Artifact Bridges + Stage 2B Lineage."""
-    if not seed_sections or not current_versions:
+    """Multi-Data Propagation Engine v2 (or v1 fallback) over ACL-scoped graphs, BM25 residual, and active supersessions."""
+    if (not seed_sections and not suppressed_stage1_losers) or not current_versions:
         return []
-    if lineage_only and preloaded_k_index is not None and not preloaded_k_index.lineage_by_version_ordinal:
+    if (
+        lineage_only
+        and not suppressed_stage1_losers
+        and preloaded_k_index is not None
+        and not preloaded_k_index.is_hydration_only
+        and not preloaded_k_index.lineage_by_version_ordinal
+    ):
         return []
     pool_scores = existing_pool_scores or {}
     seed_ranges: list[tuple[str, int, int, float]] = []
@@ -2178,14 +2525,20 @@ async def _expand_multi_hop_sections(
             continue
         if idx_s >= 2 and s_val < 0.90 * top_anchor_score:
             continue
+        if (
+            idx_s >= 1
+            and settings.search_propagation_v2_enabled
+            and not lineage_only
+            and section.raw_dense_score is not None
+            and float(section.raw_dense_score) < 0.48
+        ):
+            continue
         unit_id = str(section.search_unit_id or section.chunk_id or "")
         version_id = str(section.document_version_id or "")
         ordinals = unit_ordinals.get(unit_id)
         if not unit_id or not version_id or ordinals is None or version_id not in current_versions:
             continue
         seed_ranges.append((version_id, ordinals[0], ordinals[1], s_val))
-    if not seed_ranges:
-        return []
 
     seed_version_ids = {str(item[0]) for item in seed_ranges}
     eff_partitions = (
@@ -2198,6 +2551,32 @@ async def _expand_multi_hop_sections(
     )
     sup_map = superseded_units or {}
     conflict_ids = active_conflict_unit_ids or frozenset()
+
+    # Mode 3: Active Negative / Authority Propagation — resolve transitive winners for any superseded seeds/hits.
+    promoted_winner_specs: dict[str, dict[str, tuple[float, tuple[str, ...]]]] = defaultdict(dict)
+    winner_promotions_count = 0
+    if sup_map:
+        auth_res = resolve_negative_authority_propagation(
+            [*seed_sections, *suppressed_stage1_losers],
+            superseded_units=sup_map,
+            temporal_mode=temporal_mode,
+        )
+        for win_uid in auth_res.promote_winner_unit_ids:
+            if win_uid in existing_unit_ids or win_uid in sup_map:
+                continue
+            win_info = auth_res.winner_info_by_unit_id.get(win_uid)
+            if win_info is None or win_info.winner_version_id not in current_versions:
+                continue
+            win_score = max(0.5, top_anchor_score * 0.98)
+            promoted_winner_specs[win_info.winner_version_id][win_uid] = (
+                win_score,
+                auth_res.trace_by_winner_unit_id.get(win_uid, ()),
+            )
+            winner_promotions_count += 1
+
+    if not seed_ranges and not promoted_winner_specs:
+        return []
+
     query_folded = re.sub(r"[\s_-]+", " ", normalize_text(query or "").lower()).strip()
     query_single_words = set(re.findall(r"[^\W_]+", query_folded, flags=re.UNICODE))
     allowed_lineage_kinds: set[str] = {"SUPERSEDED_BY"}
@@ -2207,7 +2586,8 @@ async def _expand_multi_hop_sections(
         allowed_lineage_kinds.add("SUPERSEDES")
     try:
         k_index = preloaded_k_index
-        if k_index is None:
+        if seed_ranges and (k_index is None or k_index.is_hydration_only):
+            prior_hydrated = dict(k_index.hydrated_su_by_version) if k_index is not None else {}
             async with SessionLocal() as session:
                 k_index = await _get_or_build_scope_knowledge_index(
                     session,
@@ -2217,10 +2597,26 @@ async def _expand_multi_hop_sections(
                     reference_time=reference_time,
                     organization_id=organization_id,
                 )
+            for v_id, items in prior_hydrated.items():
+                if v_id not in k_index.hydrated_su_by_version:
+                    k_index.hydrated_su_by_version[v_id] = items
+        if k_index is None:
+            k_index = _ScopeKnowledgeIndex(
+                ku_by_version={},
+                ku_by_id={},
+                edges_by_ku={},
+                ent_exact_versions={},
+                hydrated_su_by_version={},
+                lineage_by_version_ordinal={},
+                propagation_graph=None,
+                is_hydration_only=True,
+            )
+
         valid_neighbors: dict[str, list[tuple[int, float]]] = defaultdict(list)
+        meta_by_ver_ord: dict[tuple[str, int], tuple[str, tuple[str, ...]]] = {}
 
         # 1. Stage 2B / KnowledgeGraphEdge Lineage Expansion (CONTRADICTS & SUPERSEDES)
-        if k_index.lineage_by_version_ordinal:
+        if seed_ranges and k_index.lineage_by_version_ordinal:
             for v_id, s_ord, e_ord, s_score in seed_ranges:
                 for ord_cursor in range(s_ord, e_ord + 1):
                     for tgt_ver, t_lo, t_hi, rel_weight, rel_kind in k_index.lineage_by_version_ordinal.get(
@@ -2235,8 +2631,189 @@ async def _expand_multi_hop_sections(
                         lin_score = s_score * rel_weight
                         for t_ord in range(t_lo, t_hi + 1):
                             valid_neighbors[tgt_ver].append((t_ord, lin_score))
+                            meta_by_ver_ord.setdefault(
+                                (tgt_ver, t_ord),
+                                ("LINEAGE_SUPERSEDED", (f"{rel_kind}: {v_id} -> {tgt_ver}",)),
+                            )
 
-        if not lineage_only:
+        use_v2_engine = bool(
+            settings.search_propagation_v2_enabled
+            and not lineage_only
+            and seed_ranges
+            and k_index.propagation_graph is not None
+        )
+        if use_v2_engine:
+            t_prop_v2 = time.perf_counter()
+            prop_graph = k_index.propagation_graph
+            assert prop_graph is not None
+            seed_ku_scores: dict[str, float] = {}
+            seed_artifact_codes: dict[str, float] = {}
+            for idx_r, (v_id, s_ord, e_ord, s_score) in enumerate(seed_ranges):
+                for ku in k_index.ku_by_version.get(v_id, ()):
+                    if s_ord <= ku.ordinal <= e_ord:
+                        seed_ku_scores[ku.id] = max(seed_ku_scores.get(ku.id, 0.0), s_score)
+                    if idx_r == 0 or (s_ord <= ku.ordinal <= e_ord):
+                        for ent_norm in ku.entities_norm:
+                            if _ARTIFACT_CODE_RE.fullmatch(ent_norm):
+                                seed_artifact_codes[ent_norm] = max(
+                                    seed_artifact_codes.get(ent_norm, 0.0),
+                                    s_score * (0.88 if not (s_ord <= ku.ordinal <= e_ord) else 1.0),
+                                )
+            seed_ku_ids = sorted(seed_ku_scores, key=lambda uid: (-seed_ku_scores[uid], uid))
+            distinct_seed_docs = len({current_versions[v].document_id for v in seed_version_ids if v in current_versions})
+            gap = assess_coverage_gap(
+                query=query,
+                seed_texts=[s.content for s in ordered_seeds[:3]],
+                distinct_seed_docs=distinct_seed_docs,
+                requested_limit=limit,
+                bm25_index=prop_graph.bm25_index,
+                explicit_multi_hop=force_v2_channels,
+                coverage_gap_threshold=float(settings.search_propagation_coverage_gap_threshold),
+            )
+            eff_part_set = set(eff_partitions)
+            channel_results: dict[str, list[PropagatedCandidate]] = {}
+
+            if seed_ku_ids and (gap.should_propagate or force_v2_channels):
+                # Channel 1 & 2: Directed Typed Graph (TypedEntityLink + Lineage)
+                if prop_graph.directed.has_edges:
+                    dir_mode = (
+                        "in"
+                        if "CAUSAL" in gap.propagation_intents and "IMPACT" not in gap.propagation_intents
+                        else ("out" if "IMPACT" in gap.propagation_intents and "CAUSAL" not in gap.propagation_intents else "both")
+                    )
+                    blocked_types: set[str] = set()
+                    if not allows_superseded:
+                        blocked_types.add("SUPERSEDES")
+                    if not allow_contradiction_lineage:
+                        blocked_types.add("CONTRADICTS")
+                    typed_cands = run_directed_typed_propagation(
+                        prop_graph,
+                        seed_ku_ids=seed_ku_ids,
+                        seed_version_ids=seed_version_ids,
+                        blocked_edge_types=blocked_types or None,
+                        allowed_partitions=eff_part_set,
+                        as_of=reference_time,
+                        direction=dir_mode,
+                        max_hops=3,
+                        limit=max(limit, 8),
+                        seed_scores=seed_ku_scores,
+                    )
+                    if typed_cands:
+                        channel_results["directed_typed"] = typed_cands
+
+                # Channel 5: Soft-Linked Bipartite CSR Forward Local Push PPR + PathRAG 2-Hop Flow
+                bp_cands = run_soft_bipartite_propagation(
+                    prop_graph,
+                    seed_ku_ids=seed_ku_ids,
+                    seed_version_ids=seed_version_ids,
+                    query=query,
+                    allowed_partitions=eff_part_set,
+                    alpha=float(settings.search_propagation_ppr_alpha),
+                    epsilon=float(settings.search_propagation_ppr_epsilon),
+                    limit=max(limit, 10),
+                    seed_scores=seed_ku_scores,
+                )
+                if bp_cands:
+                    channel_results["soft_bipartite"] = bp_cands
+
+                # Channel 6A: Zero-API In-Memory BM25 Residual Bridge (with strict OOD / Abstention floor)
+                bm25_cands = run_bm25_residual_propagation(
+                    prop_graph,
+                    seed_ku_ids=seed_ku_ids,
+                    seed_version_ids=seed_version_ids,
+                    query=query,
+                    uncovered_terms=gap.uncovered_terms,
+                    allowed_partitions=eff_part_set,
+                    ood_min_score=float(settings.search_propagation_ood_min_score),
+                    limit=max(limit, 8),
+                )
+                if bm25_cands:
+                    channel_results["bm25_residual"] = bm25_cands
+
+                # Channel Artifact 2-Hop (explicit cross-reference chains like PR-19422 -> SUP-18510)
+                art_cands: list[PropagatedCandidate] = []
+                hop1_art_versions: set[str] = set()
+                for art_code, a_score in seed_artifact_codes.items():
+                    target_vers = k_index.ent_exact_versions.get(art_code, set()) - seed_version_ids
+                    if 1 <= len(target_vers) <= 4:
+                        hop1_art_versions.update(target_vers)
+                        for v_id in target_vers:
+                            for ku in k_index.ku_by_version.get(v_id, ()):
+                                if art_code in ku.entities_norm or art_code in ku.sec_path_norm:
+                                    ver_meta = current_versions.get(v_id)
+                                    art_cands.append(
+                                        PropagatedCandidate(
+                                            ku_id=ku.id,
+                                            document_version_id=v_id,
+                                            document_id=(ver_meta.document_id if ver_meta else v_id),
+                                            ordinal=ku.ordinal,
+                                            score=round(a_score * 0.92, 6),
+                                            channel="artifact_2hop",
+                                            evidence_role="ENTITY_BRIDGE",
+                                            propagation_trace=(f"artifact_code: {art_code}",),
+                                            is_strong_bridge=True,
+                                        )
+                                    )
+                # 2nd hop from hop-1 artifact docs
+                if hop1_art_versions:
+                    for v_id in hop1_art_versions:
+                        for ku in k_index.ku_by_version.get(v_id, ()):
+                            for ent_norm in ku.entities_norm:
+                                if _ARTIFACT_CODE_RE.fullmatch(ent_norm) and ent_norm not in seed_artifact_codes:
+                                    t2_vers = k_index.ent_exact_versions.get(ent_norm, set()) - seed_version_ids - {v_id}
+                                    if 1 <= len(t2_vers) <= 3:
+                                        for v2 in t2_vers:
+                                            for ku2 in k_index.ku_by_version.get(v2, ()):
+                                                if ent_norm in ku2.entities_norm or ent_norm in ku2.sec_path_norm:
+                                                    ver2 = current_versions.get(v2)
+                                                    art_cands.append(
+                                                        PropagatedCandidate(
+                                                            ku_id=ku2.id,
+                                                            document_version_id=v2,
+                                                            document_id=(ver2.document_id if ver2 else v2),
+                                                            ordinal=ku2.ordinal,
+                                                            score=round(top_anchor_score * 0.86, 6),
+                                                            channel="artifact_2hop",
+                                                            evidence_role="ENTITY_BRIDGE",
+                                                            propagation_trace=(f"artifact_2hop: {ent_norm}",),
+                                                            is_strong_bridge=True,
+                                                        )
+                                                    )
+                if art_cands:
+                    channel_results["artifact_2hop"] = art_cands
+
+            fused_v2 = fuse_propagated_channels(
+                channel_results,
+                seed_version_ids=seed_version_ids,
+                limit=max(limit * 2, 12),
+            )
+            for cand in fused_v2:
+                calibrated = (
+                    top_anchor_score * (0.82 + 0.12 * cand.score)
+                    if (cand.is_strong_bridge or cand.score >= 0.70)
+                    else top_anchor_score * (0.74 + 0.08 * cand.score)
+                )
+                valid_neighbors[cand.document_version_id].append((cand.ordinal, calibrated))
+                meta_by_ver_ord[(cand.document_version_id, cand.ordinal)] = (
+                    cand.evidence_role,
+                    cand.propagation_trace,
+                )
+
+            if propagation_trace_out is not None:
+                propagation_trace_out.update(
+                    {
+                        "engine": "v2",
+                        "triggered_reason": gap.trigger_reason,
+                        "coverage_gap_ratio": gap.uncovered_idf_ratio,
+                        "intents": sorted(gap.propagation_intents),
+                        "channels_used": sorted(channel_results),
+                        "candidates_by_channel": {k: len(v) for k, v in channel_results.items()},
+                        "fused_candidates": len(fused_v2),
+                        "winner_promotions": winner_promotions_count,
+                        "propagation_ms": round((time.perf_counter() - t_prop_v2) * 1000, 3),
+                    }
+                )
+        elif not lineage_only and seed_ranges:
             seed_ku_scores: dict[str, float] = {}
             top_seed_entities: dict[str, float] = {}
             max_seed_score = max((item[3] for item in seed_ranges), default=0.5)
@@ -2484,10 +3061,10 @@ async def _expand_multi_hop_sections(
                         continue
                     valid_neighbors[ku.document_version_id].append((ku.ordinal, n_score))
 
-        if not valid_neighbors:
+        if not valid_neighbors and not promoted_winner_specs:
             return []
 
-        neighbor_version_ids = sorted(valid_neighbors)
+        neighbor_version_ids = sorted(set(valid_neighbors) | set(promoted_winner_specs))
         if any(v not in k_index.hydrated_su_by_version for v in neighbor_version_ids):
             async with SessionLocal() as session:
                 await _ensure_versions_hydrated(
@@ -2504,30 +3081,47 @@ async def _expand_multi_hop_sections(
         expanded: list[RetrievedSection] = []
         for v_id_str in neighbor_version_ids:
             ord_scores = valid_neighbors.get(v_id_str, ())
+            promoted_for_ver = promoted_winner_specs.get(v_id_str, {})
             ver_candidates: list[RetrievedSection] = []
             for sec_template, s_ord, e_ord in k_index.hydrated_su_by_version.get(v_id_str, ()):
-                if sec_template.search_unit_id in existing_unit_ids:
+                u_id_str = str(sec_template.search_unit_id or sec_template.chunk_id or "")
+                if u_id_str in existing_unit_ids:
                     continue
                 if not allows_superseded and _is_superseded_section(
                     sec_template,
                     reference_time=reference_time,
                 ):
                     continue
-                best_score = max(
-                    (score for ku_ord, score in ord_scores if s_ord <= ku_ord <= e_ord),
-                    default=0.0,
-                )
-                if best_score <= 0.0:
-                    continue
+                promo_spec = promoted_for_ver.get(u_id_str)
+                if promo_spec is not None:
+                    best_score, prop_trace = promo_spec
+                    ev_role: str | None = "AUTHORITY_OVERRIDE"
+                else:
+                    best_score = 0.0
+                    best_ord: int | None = None
+                    for ku_ord, score in ord_scores:
+                        if s_ord <= ku_ord <= e_ord and score > best_score:
+                            best_score = score
+                            best_ord = ku_ord
+                    if best_score <= 0.0:
+                        continue
+                    meta_entry = meta_by_ver_ord.get((v_id_str, best_ord)) if best_ord is not None else None
+                    ev_role = meta_entry[0] if meta_entry is not None else None
+                    prop_trace = meta_entry[1] if meta_entry is not None else ()
+                extra_upd: dict[str, Any] = {
+                    "score": round(best_score, 4),
+                    "rank": len(seed_sections) + len(expanded),
+                }
+                if ev_role is not None:
+                    extra_upd["evidence_role"] = ev_role
+                if prop_trace:
+                    extra_upd["propagation_trace"] = prop_trace
                 stamped = _apply_unit_overlay_to_section(
                     sec_template,
                     superseded_units=sup_map,
                     active_conflict_unit_ids=conflict_ids,
                     include_unit_superseded=eff_include_unit_superseded,
-                    extra_updates={
-                        "score": round(best_score, 4),
-                        "rank": len(seed_sections) + len(expanded),
-                    },
+                    extra_updates=extra_upd,
                 )
                 if stamped is None:
                     continue
@@ -2801,6 +3395,7 @@ async def _retrieve_search_unit_sections(
     t_retrieval_ms = 0.0
 
     decisions: dict[tuple[str, str, str, str], RouteDecision] = {}
+    tree_route_bypass_reason: str | None = None
     local_failures: dict[tuple[str, str, str, str], str] = {}
     escape_failures: dict[tuple[str, str, str, str], str] = {}
     vector_tasks: dict[str, asyncio.Task[list[float]]] = {}
@@ -2858,6 +3453,10 @@ async def _retrieve_search_unit_sections(
             if allows_superseded:
                 decisions = {}
                 t_route_ms = 0.0
+            elif settings.search_tree_route_min_docs > 0 and ready_documents_count < settings.search_tree_route_min_docs:
+                decisions = {}
+                t_route_ms = 0.0
+                tree_route_bypass_reason = "corpus_below_tree_route_min_docs"
             else:
                 decisions = await capture_routing_decisions(
                     engine_manager,
@@ -3308,6 +3907,7 @@ async def _retrieve_search_unit_sections(
 
     unit_by_id: dict[str, tuple[SearchUnit, dict[str, Any]]] = {}
     unit_ordinals: dict[str, tuple[int, int]] = {}
+    suppressed_stage1_losers: list[Any] = []
     for raw_row in rows:
         row_tuple = tuple(raw_row)
         unit, document_id, filename, source_id, version_no, anchor, start_ordinal, end_ordinal = row_tuple[:8]
@@ -3327,6 +3927,13 @@ async def _retrieve_search_unit_sections(
         unit_id_str = str(unit.id)
         sup_info = superseded_units.get(unit_id_str)
         if sup_info is not None and not include_unit_superseded:
+            suppressed_stage1_losers.append(
+                SimpleNamespace(
+                    search_unit_id=unit_id_str,
+                    chunk_id=unit_id_str,
+                    heading=unit.section_path or str(filename or ""),
+                )
+            )
             continue
         base_is_superseded = (
             bool(version.is_superseded)
@@ -3673,18 +4280,77 @@ async def _retrieve_search_unit_sections(
     graph_expansion_attempted = False
     graph_expanded_candidates = 0
     graph_skip_reason: str | None = None
+    propagation_v2_trace: dict[str, Any] | None = None
     t_graph_expansion_ms = 0.0
     is_multi_hop_mode = (
         effective_plan.primary_strategy.value == "MULTI_HOP" or effective_plan.multi_hop_eligible
     )
-    if is_multi_hop_mode or requested_limit > 1:
+    seed_pool_preview = selected if selected else (fused.sections if selection_fallback_reason is None else [])
+    adaptive_v2_trigger = False
+    has_mode3_trigger = bool(suppressed_stage1_losers) or (
+        bool(superseded_units)
+        and any(str(s.search_unit_id or s.chunk_id or "") in superseded_units for s in seed_pool_preview)
+    )
+    if (
+        settings.search_propagation_v2_enabled
+        and not strategy_plan.retrieval_plan.is_unfiltered_catalog
+        and selection_fallback_reason is None
+    ):
+        if is_multi_hop_mode:
+            adaptive_v2_trigger = True
+        elif selected and requested_limit > 1:
+            # Strict OOD / Abstention floor: NEVER fire speculative Coverage-Gap propagation on weak/OOD Stage 1 seeds!
+            raw_dense_vals = [float(s.raw_dense_score) for s in selected if s.raw_dense_score is not None]
+            max_seed_raw_dense = max(raw_dense_vals) if raw_dense_vals else None
+            seed_dense_floor = max(0.45, float(settings.search_propagation_ood_min_score))
+            passes_ood_floor = max_seed_raw_dense is None or max_seed_raw_dense >= seed_dense_floor
+            if passes_ood_floor:
+                # Assess coverage gap on high-confidence Stage-1 seeds only so weak distractors never mask Hop-1 gaps.
+                high_conf_seeds = [
+                    s
+                    for s in selected[:3]
+                    if s.raw_dense_score is None or float(s.raw_dense_score) >= 0.48
+                ] or selected[:1]
+                distinct_preview_docs = len({str(s.document_id or "") for s in high_conf_seeds if s.document_id})
+                quick_gap = assess_coverage_gap(
+                    query=query,
+                    seed_texts=[s.content for s in high_conf_seeds],
+                    distinct_seed_docs=distinct_preview_docs,
+                    requested_limit=requested_limit,
+                    explicit_multi_hop=False,
+                    coverage_gap_threshold=float(settings.search_propagation_coverage_gap_threshold),
+                )
+                adaptive_v2_trigger = quick_gap.should_propagate
+                if not adaptive_v2_trigger:
+                    propagation_v2_trace = {
+                        "engine": "v2",
+                        "triggered_reason": "coverage_sufficient",
+                        "coverage_gap_ratio": quick_gap.uncovered_idf_ratio,
+                        "winner_promotions": 0,
+                    }
+            else:
+                graph_skip_reason = "seed_below_ood_floor"
+                propagation_v2_trace = {
+                    "engine": "v2",
+                    "triggered_reason": "seed_below_ood_floor",
+                    "max_seed_raw_dense": round(max_seed_raw_dense, 4),
+                    "winner_promotions": 0,
+                }
+
+    should_run_expansion = (
+        is_multi_hop_mode
+        or adaptive_v2_trigger
+        or has_mode3_trigger
+        or (requested_limit > 1 and not strategy_plan.retrieval_plan.is_unfiltered_catalog)
+    )
+    if should_run_expansion:
         if selection_fallback_reason is not None or (deadline - loop.time()) <= 0.08:
-            if is_multi_hop_mode:
+            if is_multi_hop_mode or adaptive_v2_trigger:
                 graph_skip_reason = "budget_exhausted"
         else:
-            if is_multi_hop_mode:
+            if is_multi_hop_mode or adaptive_v2_trigger:
                 graph_expansion_attempted = True
-            seed_pool = selected if selected else (fused.sections if not selection_fallback_reason else [])
+            seed_pool = seed_pool_preview
             # Keep unselected candidates available for bridge re-scoring within the current breadth.
             existing_ids = {
                 str(s.search_unit_id or s.chunk_id or "")
@@ -3705,6 +4371,9 @@ async def _retrieve_search_unit_sections(
                 or effective_plan.retrieval_plan.answer_shape == AnswerShape.MULTI_FACET_COMPARE
                 or effective_plan.primary_strategy.value in {"ENTITY_RELATIONAL", "MULTI_HOP"}
             )
+            run_v2_full = bool(is_multi_hop_mode or adaptive_v2_trigger)
+            if settings.search_propagation_v2_enabled and propagation_v2_trace is None:
+                propagation_v2_trace = {}
             t_graph_start = time.perf_counter()
             expanded_sections = await _expand_multi_hop_sections(
                 seed_sections=list(seed_pool),
@@ -3714,7 +4383,7 @@ async def _retrieve_search_unit_sections(
                 sources=sources,
                 existing_pool_scores=existing_pool_scores,
                 limit=min(settings.search_unit_candidate_limit, max(8, requested_limit * 2)),
-                lineage_only=not is_multi_hop_mode,
+                lineage_only=not run_v2_full,
                 query=query,
                 allow_contradiction_lineage=allow_contradiction,
                 preloaded_k_index=(scope_k_index_holder[0] if scope_k_index_holder else None),
@@ -3726,6 +4395,10 @@ async def _retrieve_search_unit_sections(
                 overlay_fingerprint=overlay_fingerprint,
                 allowed_partitions=principal_partitions,
                 organization_id=principal.organization_id,
+                temporal_mode=effective_temporal_mode,
+                suppressed_stage1_losers=suppressed_stage1_losers if not include_unit_superseded else (),
+                force_v2_channels=run_v2_full,
+                propagation_trace_out=propagation_v2_trace,
             )
             t_graph_expansion_ms = round((time.perf_counter() - t_graph_start) * 1000, 2)
             if expanded_sections:
@@ -3762,23 +4435,53 @@ async def _retrieve_search_unit_sections(
                         seen_exp_ids.add(f_id)
                         exp_score = float(exp_match.score or 0.0)
                         is_cross_doc_multi_hop = bool(seed_doc_ids) and str(f_sec.document_id or "") not in seed_doc_ids
-                        is_strong_bridge = exp_score >= 0.82 * top_seed_score
+                        is_strong_bridge = (
+                            exp_match.evidence_role == "AUTHORITY_OVERRIDE"
+                            or exp_score >= 0.82 * top_seed_score
+                        )
                         bonus = 0.08 if (is_cross_doc_multi_hop and is_strong_bridge) else 0.0
                         raw_boost = max(float(f_sec.score or 0.0), exp_score + bonus)
-                        boosted_score = max(float(f_sec.score or 0.0), min(hop2_cap, raw_boost))
-                        boosted_fused.append(f_sec.model_copy(update={"score": round(boosted_score, 6)}))
+                        cap_val = max(hop2_cap, top_seed_score) if exp_match.evidence_role == "AUTHORITY_OVERRIDE" else hop2_cap
+                        boosted_score = max(float(f_sec.score or 0.0), min(cap_val, raw_boost))
+                        upd: dict[str, Any] = {"score": round(boosted_score, 6)}
+                        if exp_match.evidence_role:
+                            upd["evidence_role"] = exp_match.evidence_role
+                        if exp_match.propagation_trace:
+                            upd["propagation_trace"] = exp_match.propagation_trace
+                        boosted_fused.append(f_sec.model_copy(update=upd))
                     else:
                         boosted_fused.append(f_sec)
+                strong_stage1_scores = [
+                    float(s.score or 0.0)
+                    for s in selected
+                    if s.raw_dense_score is None or float(s.raw_dense_score) >= 0.48
+                ]
                 unconfirmed_cap = min(
                     hop2_cap,
-                    max(0.05, top_seed_score * (0.90 if not is_multi_hop_mode else 0.85)),
+                    max(0.05, top_seed_score * (0.92 if settings.search_propagation_v2_enabled else (0.90 if not is_multi_hop_mode else 0.85))),
                 )
-                new_expanded = [
-                    s.model_copy(update={"score": round(min(unconfirmed_cap, float(s.score or 0.0)), 6)})
-                    for s in expanded_sections
-                    if str(s.search_unit_id or s.chunk_id or "") not in seen_exp_ids
-                    and float(s.score or 0.0) >= 0.78 * top_seed_score
-                ]
+                # Protect strong Stage-1 verified docs (>= 0.48 raw_dense) from eviction by speculative bridges.
+                if settings.search_propagation_v2_enabled and len(strong_stage1_scores) >= 2:
+                    unconfirmed_cap = min(unconfirmed_cap, max(0.05, strong_stage1_scores[1] - 0.005))
+                min_admit_ratio = 0.72 if settings.search_propagation_v2_enabled else 0.78
+                authority_expanded: list[RetrievedSection] = []
+                bridge_expanded: list[RetrievedSection] = []
+                for s in expanded_sections:
+                    s_id = str(s.search_unit_id or s.chunk_id or "")
+                    if s_id in seen_exp_ids:
+                        continue
+                    if s.evidence_role == "AUTHORITY_OVERRIDE":
+                        authority_expanded.append(
+                            s.model_copy(update={"score": round(max(unconfirmed_cap, float(s.score or 0.0)), 6)})
+                        )
+                    elif float(s.score or 0.0) >= min_admit_ratio * top_seed_score:
+                        bridge_expanded.append(
+                            s.model_copy(update={"score": round(min(unconfirmed_cap, float(s.score or 0.0)), 6)})
+                        )
+                if settings.search_propagation_v2_enabled:
+                    max_new_bridges = min(3, max(2, requested_limit - min(len(strong_stage1_scores), 2)))
+                    bridge_expanded = bridge_expanded[:max_new_bridges]
+                new_expanded = authority_expanded + bridge_expanded
                 combined_pool = boosted_fused + new_expanded
                 try:
                     selected, diversity_stats = await _select_diverse_sections(
@@ -3787,7 +4490,7 @@ async def _retrieve_search_unit_sections(
                         limit=selection_limit,
                         deadline=selection_deadline,
                         per_document_limit=per_doc_limit,
-                        multi_hop=is_multi_hop_mode,
+                        multi_hop=(is_multi_hop_mode or adaptive_v2_trigger),
                         entities=effective_plan.retrieval_plan.entities,
                         temporal_mode=effective_temporal_mode,
                     )
@@ -3809,6 +4512,15 @@ async def _retrieve_search_unit_sections(
                     ),
                     "semantic_answerability": "unknown",
                 }
+    if effective_temporal_mode == "change_lineage" and superseded_units and selected:
+        selected = [
+            (
+                sec.model_copy(update={"evidence_role": "NON_AUTHORITATIVE_CONTEXT"})
+                if str(sec.search_unit_id or sec.chunk_id or "") in superseded_units and not sec.evidence_role
+                else sec
+            )
+            for sec in selected
+        ]
     routing = _routing_trace(
         groups,
         decisions,
@@ -3822,6 +4534,8 @@ async def _retrieve_search_unit_sections(
         graph_expansion_attempted=graph_expansion_attempted,
         graph_expanded_candidates=graph_expanded_candidates,
         temporal_bypass=allows_superseded,
+        tree_route_bypass_reason=tree_route_bypass_reason,
+        propagation_v2=propagation_v2_trace,
     )
     from sag_api.services.retrieval_plan import OutputMode
 
@@ -3849,17 +4563,8 @@ async def _retrieve_search_unit_sections(
 
                 async with asyncio.timeout_at(deadline):
                     async with SessionLocal() as session:
-                        k_index = await _get_or_build_scope_knowledge_index(
+                        hydrated_catalog = await _hydrate_versions_cached(
                             session,
-                            current_versions,
-                            principal_partitions,
-                            overlay_fingerprint=overlay_fingerprint,
-                            reference_time=reference_time,
-                            organization_id=principal.organization_id,
-                        )
-                        await _ensure_versions_hydrated(
-                            session,
-                            k_index,
                             missing_vids,
                             current_versions,
                             sources,
@@ -3870,7 +4575,7 @@ async def _retrieve_search_unit_sections(
                     for vid in missing_vids:
                         if len(selected) >= max_catalog_slots:
                             break
-                        hydrated_items = k_index.hydrated_su_by_version.get(vid, ())
+                        hydrated_items = hydrated_catalog.get(vid, ())
                         if not hydrated_items:
                             continue
                         ver = current_versions[vid]

@@ -300,9 +300,17 @@ class Settings(BaseSettings):
     search_min_dense_score: float = Field(default=0.35, ge=0.0, le=1.0)
     search_rerank_min_remaining_seconds: float = Field(default=0.1, ge=0.0, le=2.0)
     search_tree_profile_limit: int = Field(default=8192, ge=256, le=16384)
+    # Optional opt-in bypass for small corpora where direct Qdrant HNSW beats tree snapshot overhead (0 = always route).
+    search_tree_route_min_docs: int = Field(default=0, ge=0)
     # Keep part of the routed query's deadline available to its ACL-scoped global escape.
     search_tree_escape_reserve_seconds: float = Field(default=1.5, ge=0.1, le=10.0)
     search_tree_snapshot_timeout: float = Field(default=3.0, ge=0.05, le=10.0)
+    # Multi-Data Propagation Engine v2 (Soft-Bipartite CSR Local Push PPR + PathRAG Flow + BM25 Residual + Typed Links)
+    search_propagation_v2_enabled: bool = True
+    search_propagation_coverage_gap_threshold: float = Field(default=0.28, ge=0.0, le=1.0)
+    search_propagation_ppr_alpha: float = Field(default=0.45, gt=0.05, lt=0.95)
+    search_propagation_ppr_epsilon: float = Field(default=5e-4, gt=1e-6, le=1e-1)
+    search_propagation_ood_min_score: float = Field(default=0.22, ge=0.0, le=1.0)
     # Exact, profile-content-addressed route decisions only.
     search_route_decision_cache_enabled: bool = True
     # Reject Qdrant points missing embedding_model_signature when enabled (mismatched signatures are always rejected).

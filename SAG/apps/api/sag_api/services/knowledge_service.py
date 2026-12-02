@@ -37,6 +37,7 @@ from sag_api.db.models import (
     SourceProjectMapping,
     SourceSnapshot,
 )
+from sag_api.services.propagation_engine import extract_unconditional_heading_anchors
 
 
 class KnowledgeConfig(BaseModel):
@@ -388,12 +389,7 @@ def extract_e0_e1(
             )
 
     # Structural heading titles from Canonical section_path + optional Dual-Level SAG-Engine entities
-    heading_entities: list[str] = []
-    if block.section_path:
-        for raw_seg in block.section_path.split(">"):
-            seg = raw_seg.strip()
-            if 2 <= len(seg) <= 80 and seg not in heading_entities:
-                heading_entities.append(seg)
+    heading_entities = extract_unconditional_heading_anchors(block.section_path or "")
     combined_extra = tuple(dict.fromkeys([*extra_entities, *heading_entities]))
     if combined_extra:
         seen_spans = {(f["start"], f["end"]) for f in facts if f["kind"] in {"entity", "alias"}}
@@ -419,7 +415,8 @@ def extract_e0_e1(
         (f for f in facts if f["kind"] in {"entity", "alias"}),
         key=lambda f: (f["start"], f["end"]),
     )
-    labels = sorted({str(f["label"]) for f in entity_facts})
+    # Unconditionally anchor section_path headings into entity labels even when body uses middle names / aliases.
+    labels = sorted({*(str(f["label"]) for f in entity_facts), *heading_entities})
 
     # Guarantee at least one anchored quote per KnowledgeUnit for provenance/contradiction verification
     # without bloating KnowledgeEvidence with per-sentence claims or synthetic CO_OCCURS pairs.
@@ -872,6 +869,10 @@ async def rebuild_knowledge_version(
             and unit.checksum == existing_checksums.get(unit.id)
         ):
             unit.is_current = True
+            if unit.entity_index_json is None:
+                unit.entity_index_json = list(features.get("entities") or ())
+            if unit.sparse_index_json is None:
+                unit.sparse_index_json = list(features.get("sparse") or ())
             units.append(unit)
             continue
         unit = unit or KnowledgeUnit(id=unit_id)
@@ -880,6 +881,8 @@ async def rebuild_knowledge_version(
         unit.ordinal, unit.text, unit.content_hash = block.ordinal, block.normalized_text, block.content_hash
         unit.input_checksum, unit.checksum, unit.is_current = input_hash, "", True
         unit.provenance_json, unit.features_json = provenance, features
+        unit.entity_index_json = list(features.get("entities") or ())
+        unit.sparse_index_json = list(features.get("sparse") or ())
         unit.valid_from, unit.valid_to = version.valid_from, version.valid_to
         session.add(unit)
         updated_unit_ids.append(unit_id)

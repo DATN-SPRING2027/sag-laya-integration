@@ -184,15 +184,12 @@ async def test_sibling_expansion_uses_one_budget_across_documents(monkeypatch):
         section.model_copy(update={"document_version_id": version})
         for section, version in zip(sections(3), versions, strict=True)
     ]
-    index = SimpleNamespace(
-        hydrated_su_by_version={version: [(section, 0, 1) for section in sections(8)] for version in versions}
-    )
+    hydrated_map = {version: [(section, 0, 1) for section in sections(8)] for version in versions}
     context = MagicMock()
     context.__aenter__ = AsyncMock()
     context.__aexit__ = AsyncMock(return_value=False)
     monkeypatch.setattr(retrieval, "SessionLocal", lambda: context)
-    monkeypatch.setattr(retrieval, "_get_or_build_scope_knowledge_index", AsyncMock(return_value=index))
-    monkeypatch.setattr(retrieval, "_ensure_versions_hydrated", AsyncMock())
+    monkeypatch.setattr(retrieval, "_hydrate_versions_cached", AsyncMock(return_value=hydrated_map))
     expanded = await retrieval._hydrate_sibling_sections_for_top_versions(
         sections=seeds,
         current_versions=versions,
