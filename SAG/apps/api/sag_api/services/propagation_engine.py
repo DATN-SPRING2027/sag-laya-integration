@@ -84,6 +84,12 @@ _NUMERIC_QUANTIFIER_RE = re.compile(
     re.IGNORECASE,
 )
 _PAREN_STRIP_RE = re.compile(r"\s*\([^)]{1,48}\)\s*")
+_GENERIC_STRUCTURAL_HEADING_RE = re.compile(
+    r"^(?:section|chapter|part|appendix|table|figure|item|step|phần|chương|mục|điều|khoản|bảng|hình)(?:\s+[a-z0-9ivxlcdm._-]+)?$"
+    r"|^(?:introduction|overview|summary|background|conclusion|references|notes|abstract|general|misc|"
+    r"tổng quan|giới thiệu|kết luận|ghi chú|tài liệu tham khảo)$",
+    re.IGNORECASE,
+)
 _ARTIFACT_LIKE_RE = re.compile(r"^[a-z]{2,8}[\s_#-]+\d{2,6}[a-z0-9]*$", re.IGNORECASE)
 _CONTINUOUS_SCRIPT_RE = re.compile(
     r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\u0e00-\u0eff\u1780-\u17ff\u1000-\u109f]"
@@ -282,14 +288,20 @@ def extract_unconditional_heading_anchors(section_path: str | None) -> list[str]
         seg = re.sub(r"\s+", " ", raw_seg).strip()
         if not (2 <= len(seg) <= 100):
             continue
-        if re.fullmatch(r"[\d\W_]+", seg):
+        if re.fullmatch(r"[\d\W_]+", seg) or _GENERIC_STRUCTURAL_HEADING_RE.fullmatch(seg):
             continue
         seg_key = seg.lower()
         if seg_key not in seen:
             seen.add(seg_key)
             anchors.append(seg)
         stripped = re.sub(r"\s+", " ", _PAREN_STRIP_RE.sub(" ", seg)).strip()
-        if stripped and stripped.lower() != seg_key and 2 <= len(stripped) <= 100 and not re.fullmatch(r"[\d\W_]+", stripped):
+        if (
+            stripped
+            and stripped.lower() != seg_key
+            and 2 <= len(stripped) <= 100
+            and not re.fullmatch(r"[\d\W_]+", stripped)
+            and not _GENERIC_STRUCTURAL_HEADING_RE.fullmatch(stripped)
+        ):
             stripped_key = stripped.lower()
             if stripped_key not in seen:
                 seen.add(stripped_key)

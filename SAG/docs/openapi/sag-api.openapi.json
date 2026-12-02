@@ -566,6 +566,17 @@
               }
             ],
             "title": "Source Published At"
+          },
+          "typed_links": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Typed Links"
           }
         },
         "required": [
