@@ -44,6 +44,8 @@ class RetrievedSection(BaseModel):
     effective_from: datetime | None = None
     scope_tags: tuple[str, ...] = ()
     conflict_status: str | None = None
+    evidence_role: str | None = None
+    propagation_trace: tuple[str, ...] = ()
 
     @classmethod
     def from_section(cls, s: Any) -> RetrievedSection:
@@ -77,6 +79,18 @@ class RetrievedSection(BaseModel):
         raw_conflict_status = s.get("conflict_status")
         if raw_conflict_status is None:
             raw_conflict_status = metadata.get("conflict_status")
+        raw_evidence_role = s.get("evidence_role")
+        if raw_evidence_role is None:
+            raw_evidence_role = metadata.get("evidence_role")
+        raw_prop_trace = s.get("propagation_trace")
+        if raw_prop_trace is None:
+            raw_prop_trace = metadata.get("propagation_trace")
+        if isinstance(raw_prop_trace, (list, tuple)):
+            propagation_trace = tuple(str(step) for step in raw_prop_trace if str(step).strip())
+        elif isinstance(raw_prop_trace, str) and raw_prop_trace.strip():
+            propagation_trace = (raw_prop_trace.strip(),)
+        else:
+            propagation_trace = ()
         return cls(
             chunk_id=s.get("chunk_id") or s.get("id"),
             heading=(s.get("heading") or s.get("title") or metadata.get("heading") or "").strip(),
@@ -101,6 +115,8 @@ class RetrievedSection(BaseModel):
             effective_from=raw_effective_from,
             scope_tags=scope_tags,
             conflict_status=(str(raw_conflict_status) if raw_conflict_status is not None else None),
+            evidence_role=(str(raw_evidence_role) if raw_evidence_role is not None else None),
+            propagation_trace=propagation_trace,
         )
 
 

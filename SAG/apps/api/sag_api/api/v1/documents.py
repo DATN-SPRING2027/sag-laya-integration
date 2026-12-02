@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 
 from fastapi import (
     APIRouter,
@@ -98,6 +100,112 @@ project_router = APIRouter(prefix="/projects/{project_id}/documents", tags=["doc
 log = get_logger("documents")
 
 _SENTINEL_EFFECTIVE_CUTOFF = datetime(9999, 1, 1, 0, 0, 0, tzinfo=UTC)
+_TYPED_LINK_ALLOWED_TARGET_KINDS: frozenset[str] = frozenset(
+    {"LOGICAL_SOURCE", "TASK", "KNOWLEDGE_UNIT", "DOCUMENT_VERSION"}
+)
+_TYPED_LINK_ALLOWED_EDGE_TYPES: frozenset[str] = frozenset(
+    {"REFERENCES_DOC", "ATTACHED_TO_TASK", "REPORTED_IN", "SUPERSEDES", "MODIFIES_DOC"}
+)
+_TYPED_LINK_MAX_ITEMS = 64
+_TYPED_LINK_MAX_REF_LEN = 128
+
+
+def _parse_typed_links_form(raw: str | None) -> list[dict[str, Any]]:
+    """Strict fail-closed parser for optional upload `typed_links` JSON form field."""
+    if raw is None:
+        return []
+    stripped = raw.strip()
+    if not stripped:
+        return []
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError as exc:
+        raise ValidationError(
+            "typed_links must be a valid JSON array",
+            layer=ErrorLayer.CLIENT,
+            stage=ErrorStage.UPLOAD,
+        ) from exc
+    if not isinstance(parsed, list):
+        raise ValidationError(
+            "typed_links must be a JSON array of objects",
+            layer=ErrorLayer.CLIENT,
+            stage=ErrorStage.UPLOAD,
+        )
+    if len(parsed) > _TYPED_LINK_MAX_ITEMS:
+        raise ValidationError(
+            f"typed_links cannot exceed {_TYPED_LINK_MAX_ITEMS} items",
+            layer=ErrorLayer.CLIENT,
+            stage=ErrorStage.UPLOAD,
+        )
+    normalized: list[dict[str, Any]] = []
+    for idx, item in enumerate(parsed):
+        if not isinstance(item, dict):
+            raise ValidationError(
+                f"typed_links[{idx}] must be an object",
+                layer=ErrorLayer.CLIENT,
+                stage=ErrorStage.UPLOAD,
+            )
+        target_kind = str(item.get("target_kind") or "").strip().upper()
+        if target_kind not in _TYPED_LINK_ALLOWED_TARGET_KINDS:
+            raise ValidationError(
+                f"typed_links[{idx}].target_kind '{target_kind}' is not allowed",
+                layer=ErrorLayer.CLIENT,
+                stage=ErrorStage.UPLOAD,
+            )
+        edge_type = str(item.get("edge_type") or "").strip().upper()
+        if edge_type not in _TYPED_LINK_ALLOWED_EDGE_TYPES:
+            raise ValidationError(
+                f"typed_links[{idx}].edge_type '{edge_type}' is not allowed",
+                layer=ErrorLayer.CLIENT,
+                stage=ErrorStage.UPLOAD,
+            )
+        raw_ref = item.get("target_ref_id")
+        if not isinstance(raw_ref, str):
+            raise ValidationError(
+                f"typed_links[{idx}].target_ref_id must be a non-empty string",
+                layer=ErrorLayer.CLIENT,
+                stage=ErrorStage.UPLOAD,
+            )
+        ref = raw_ref.strip()
+        if not ref or len(ref) > _TYPED_LINK_MAX_REF_LEN or any(ord(ch) < 32 or ord(ch) == 127 for ch in ref):
+            raise ValidationError(
+                f"typed_links[{idx}].target_ref_id is invalid or exceeds {_TYPED_LINK_MAX_REF_LEN} chars",
+                layer=ErrorLayer.CLIENT,
+                stage=ErrorStage.UPLOAD,
+            )
+        raw_weight = item.get("weight", 1.0)
+        if isinstance(raw_weight, bool) or not isinstance(raw_weight, (int, float)):
+            raise ValidationError(
+                f"typed_links[{idx}].weight must be a number in (0, 10]",
+                layer=ErrorLayer.CLIENT,
+                stage=ErrorStage.UPLOAD,
+            )
+        w_val = float(raw_weight)
+        if not math.isfinite(w_val) or not (0.0 < w_val <= 10.0):
+            raise ValidationError(
+                f"typed_links[{idx}].weight must be in (0, 10]",
+                layer=ErrorLayer.CLIENT,
+                stage=ErrorStage.UPLOAD,
+            )
+        entry: dict[str, Any] = {
+            "target_kind": target_kind,
+            "target_ref_id": ref,
+            "edge_type": edge_type,
+            "weight": w_val,
+        }
+        raw_occ = item.get("occurred_at")
+        if raw_occ is not None:
+            if not isinstance(raw_occ, str):
+                raise ValidationError(
+                    f"typed_links[{idx}].occurred_at must be an ISO-8601 string",
+                    layer=ErrorLayer.CLIENT,
+                    stage=ErrorStage.UPLOAD,
+                )
+            occ_dt = _parse_effective_from_form(raw_occ)
+            if occ_dt is not None:
+                entry["occurred_at"] = occ_dt
+        normalized.append(entry)
+    return normalized
 
 
 def get_optional_engine_manager(request: Request) -> EngineManager | None:
@@ -856,6 +964,7 @@ async def upload_document_version(
     authority_tier: str | None = Form(None),
     effective_from: str | None = Form(None),
     scope_tags: str | None = Form(None),
+    typed_links: str | None = Form(None),
     idempotency_key: str = Header(..., alias="Idempotency-Key"),
     x_continuum_user_id: str | None = Header(None, alias="X-Continuum-User-Id"),
     x_continuum_security_partition: str | None = Header(None, alias="X-Continuum-Security-Partition"),
@@ -899,6 +1008,11 @@ async def upload_document_version(
     parsed_authority_tier = _parse_authority_tier_form(authority_tier)
     parsed_effective_from = _parse_effective_from_form(effective_from)
     parsed_scope_tags = _parse_scope_tags_form(scope_tags)
+    parsed_typed_links = (
+        _parse_typed_links_form(typed_links)
+        if typed_links is not None and typed_links.strip()
+        else None
+    )
 
     filename = _upload_filename(file.filename)
     _check_extension(filename)
@@ -926,6 +1040,7 @@ async def upload_document_version(
         authority_tier=parsed_authority_tier,
         effective_from=parsed_effective_from,
         scope_tags=parsed_scope_tags,
+        typed_links=parsed_typed_links,
         job_queue=job_queue,
         engine_manager=engine_manager,
     )

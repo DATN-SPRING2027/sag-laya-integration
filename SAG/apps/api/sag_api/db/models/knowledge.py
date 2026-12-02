@@ -2,9 +2,22 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 
-from sqlalchemy import JSON, Boolean, Float, ForeignKey, Index, Integer, String, Text, func
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    CheckConstraint,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from sag_api.db.base import Base, UTCDateTime
@@ -29,6 +42,9 @@ class KnowledgeUnit(Base):
     # Locator, source snapshot, clocks and extractor configuration are frozen here.
     provenance_json: Mapped[dict] = mapped_column(JSON)
     features_json: Mapped[dict] = mapped_column(JSON)
+    # Lean non-TOAST columns so Propagation Engine v2 never decompresses 1024-d dense vectors on read.
+    entity_index_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    sparse_index_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
     valid_from: Mapped[datetime] = mapped_column(UTCDateTime())
     valid_to: Mapped[datetime] = mapped_column(UTCDateTime())
 
@@ -113,3 +129,62 @@ class KnowledgeTreeNode(Base):
     security_partition_id: Mapped[str] = mapped_column(String(64))
     payload_json: Mapped[dict] = mapped_column(JSON)
     checksum: Mapped[str] = mapped_column(String(64))
+
+
+class TypedEntityLink(Base):
+    """Directed, ACL-partitioned, temporally scoped typed edge for Multi-Data Propagation v2."""
+
+    __tablename__ = "typed_entity_links"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "project_id",
+            "security_partition_id",
+            "source_kind",
+            "source_ref_id",
+            "target_kind",
+            "target_ref_id",
+            "edge_type",
+            name="uq_typed_links_scope_edge",
+        ),
+        CheckConstraint("weight > 0.0 AND weight <= 10.0", name="ck_typed_links_weight_positive"),
+        Index(
+            "idx_typed_links_scope_type",
+            "tenant_id",
+            "project_id",
+            "security_partition_id",
+            "edge_type",
+        ),
+        Index("idx_typed_links_source", "project_id", "source_ref_id"),
+        Index("idx_typed_links_target", "project_id", "target_ref_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    project_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    security_partition_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_ref_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    target_kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    target_ref_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    edge_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    weight: Mapped[float] = mapped_column(Float, default=1.0, server_default=text("1.0"), nullable=False)
+    occurred_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    valid_from: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=lambda: datetime.now(UTC),
+        server_default=func.now(),
+        nullable=False,
+    )
+    valid_to: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=lambda: datetime(9999, 12, 31, 23, 59, 59, tzinfo=UTC),
+        nullable=False,
+    )
+    metadata_json: Mapped[dict] = mapped_column(JSON, default=dict, server_default=text("'{}'"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        default=lambda: datetime.now(UTC),
+        server_default=func.now(),
+        nullable=False,
+    )

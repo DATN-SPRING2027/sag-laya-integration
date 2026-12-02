@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -78,6 +78,31 @@ def _normalize_id_list(values: str | IdCollection) -> list[str]:
 
 def _tie_break_key(info: SupersededUnitInfo) -> tuple[datetime, str]:
     return (info.effective_valid_to or _MIN_UTC, info.resolution_id)
+
+
+def resolve_transitive_winner(
+    unit_id: str,
+    superseded_map: Mapping[str, SupersededUnitInfo],
+    *,
+    max_depth: int = 8,
+) -> SupersededUnitInfo | None:
+    """Resolve transitive supersession chain `v1 <- v2 <- v3` safely with cycle detection."""
+    current_info = superseded_map.get(unit_id)
+    if current_info is None:
+        return None
+    visited: set[str] = {unit_id}
+    depth = 0
+    while depth < max_depth:
+        next_winner_id = current_info.winner_unit_id
+        if not next_winner_id or next_winner_id in visited:
+            break
+        next_info = superseded_map.get(next_winner_id)
+        if next_info is None:
+            break
+        visited.add(next_winner_id)
+        current_info = next_info
+        depth += 1
+    return current_info
 
 
 def _build_live_side_predicates(
@@ -487,4 +512,5 @@ __all__ = [
     "compute_scope_supersession_digest",
     "load_active_conflict_unit_ids_for_scope",
     "load_superseded_unit_ids_for_scope",
+    "resolve_transitive_winner",
 ]

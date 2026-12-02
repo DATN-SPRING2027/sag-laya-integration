@@ -465,7 +465,7 @@ async def test_search_unit_retrieval_hydrate_siblings_propagates_key_error(monke
     # SQLAlchemyError -> degrades cleanly to []
     monkeypatch.setattr(
         surs,
-        "_get_or_build_scope_knowledge_index",
+        "_hydrate_versions_cached",
         AsyncMock(side_effect=OperationalError("SELECT", {}, Exception("db down"))),
     )
     assert (
@@ -477,7 +477,7 @@ async def test_search_unit_retrieval_hydrate_siblings_propagates_key_error(monke
 
     # KeyError -> propagates
     monkeypatch.setattr(
-        surs, "_get_or_build_scope_knowledge_index", AsyncMock(side_effect=KeyError("bad_key"))
+        surs, "_hydrate_versions_cached", AsyncMock(side_effect=KeyError("bad_key"))
     )
     with pytest.raises(KeyError, match="bad_key"):
         await surs._hydrate_sibling_sections_for_top_versions(

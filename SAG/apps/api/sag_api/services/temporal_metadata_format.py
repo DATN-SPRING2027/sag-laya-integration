@@ -82,6 +82,12 @@ def format_evidence_metadata_suffix(
         if isinstance(raw_conflict_status, str)
         else ""
     )
+    raw_evidence_role = _extract_field(item, "evidence_role")
+    evidence_role = (
+        raw_evidence_role.strip().upper()
+        if isinstance(raw_evidence_role, str)
+        else ""
+    )
 
     # Status prefix (at most 1)
     status_part: str | None = None
@@ -89,6 +95,8 @@ def format_evidence_metadata_suffix(
         status_part = "Bản cũ"
     elif conflict_status == "ACTIVE_CONFLICT":
         status_part = "Xung đột"
+    elif evidence_role == "AUTHORITY_OVERRIDE":
+        status_part = "Thay thế bản cũ"
 
     # Authority label
     authority_part: str | None = None

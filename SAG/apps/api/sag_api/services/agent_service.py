@@ -788,6 +788,7 @@ def _extract_verifier_metadata(source: Any) -> dict[str, Any] | None:
         nested = source.get("_verifier_meta")
         if isinstance(nested, Mapping):
             source = nested
+        raw_role = source.get("evidence_role")
         meta = {
             "authority_tier": source.get("authority_tier"),
             "effective_from": source.get("effective_from"),
@@ -796,6 +797,7 @@ def _extract_verifier_metadata(source: Any) -> dict[str, Any] | None:
             "conflict_status": source.get("conflict_status"),
         }
     else:
+        raw_role = getattr(source, "evidence_role", None)
         meta = {
             "authority_tier": getattr(source, "authority_tier", None),
             "effective_from": getattr(source, "effective_from", None),
@@ -803,6 +805,8 @@ def _extract_verifier_metadata(source: Any) -> dict[str, Any] | None:
             "is_superseded": bool(getattr(source, "is_superseded", False)),
             "conflict_status": getattr(source, "conflict_status", None),
         }
+    if isinstance(raw_role, str) and raw_role.strip().upper() == "AUTHORITY_OVERRIDE":
+        meta["evidence_role"] = "AUTHORITY_OVERRIDE"
     if any(v is not None and v is not False for v in meta.values()):
         return meta
     return None

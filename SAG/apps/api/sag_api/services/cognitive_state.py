@@ -243,6 +243,8 @@ class CognitiveWorkingMemory:
                 val = getattr(entry.section, key, None)
                 if val is not None and val is not False:
                     meta[key] = val
+            if str(getattr(entry.section, "evidence_role", "") or "").strip().upper() == "AUTHORITY_OVERRIDE":
+                meta["evidence_role"] = "AUTHORITY_OVERRIDE"
             if meta:
                 verifier_meta[entry.cite_n] = meta
         return citations, verifier_content, verifier_meta
