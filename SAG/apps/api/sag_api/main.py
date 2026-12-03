@@ -68,11 +68,28 @@ async def lifespan(app: FastAPI):
 
     runtime = KnowledgeRuntime(settings, SessionLocal, active_path=Path(settings.data_dir))
     from sag_api.jobs.knowledge import KnowledgeWorker
+    from sag_api.tools.operational_catalog import (
+        OperationalCatalogCache,
+        set_operational_catalog_cache,
+    )
+    from sag_api.tools.operational_ipc import OperationalIpcClient, set_operational_ipc_client
+    from sag_api.tools.sandbox import SandboxRunner, set_sandbox_runner
 
     knowledge_worker = KnowledgeWorker(SessionLocal, settings)
+    sandbox_runner: SandboxRunner | None = None
+    operational_ipc: OperationalIpcClient | None = None
+
+    if settings.operational_plane_enabled:
+        sandbox_runner = SandboxRunner()
+        operational_ipc = OperationalIpcClient()
+        set_sandbox_runner(sandbox_runner)
+        set_operational_ipc_client(operational_ipc)
+        set_operational_catalog_cache(OperationalCatalogCache(operational_ipc))
 
     try:
         async with principal_assertion_lifespan():
+            if sandbox_runner is not None:
+                await sandbox_runner.start()
             await runtime.start(app)
             knowledge_worker.job_queue = app.state.job_queue
             knowledge_worker.engine_manager = getattr(app.state, "engine_manager", None)
@@ -101,16 +118,24 @@ async def lifespan(app: FastAPI):
         from sag_api.core.http_client import close_pooled_http_clients
 
         failures: list[BaseException] = []
-        for cleanup in (
+        cleanups: list[Any] = [
             knowledge_worker.stop,
             runtime.stop,
             close_pooled_http_clients,
             dispose_db,
-        ):
+        ]
+        if operational_ipc is not None:
+            cleanups.append(operational_ipc.close)
+        if sandbox_runner is not None:
+            cleanups.append(sandbox_runner.close)
+        for cleanup in cleanups:
             try:
                 await cleanup()
             except BaseException as error:
                 failures.append(error)
+        set_operational_catalog_cache(None)
+        set_operational_ipc_client(None)
+        set_sandbox_runner(None)
         if failures:
             raise BaseExceptionGroup("application shutdown failed", failures)
 

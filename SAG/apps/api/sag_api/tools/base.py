@@ -55,14 +55,34 @@ class ToolContext:
     # Recomputed by the agent host's per-turn context budget guard.
     evidence_token_budget: int | None = None
     search_context_called: bool = False
+    knowledge_tool_called: bool = False
     search_context_no_answer_reason: str | None = None
     search_context_unavailable: bool = False
     citation_numbers_by_call_id: dict[str, set[int]] = field(default_factory=dict)
+    fresh_citation_numbers_by_call_id: dict[str, set[int]] = field(default_factory=dict)
     route_decision: dict[str, Any] | None = None
     capture_search_evidence: bool = False
     # Short human/LLM-friendly aliases (u1, u2...) mapped to canonical search_unit_id & doc metadata.
     unit_alias_map: dict[str, dict[str, Any]] = field(default_factory=dict)
     next_unit_alias_index: int = 1
+    # Append-only delta deduplication: (document_version_id, search_unit_id) -> (cite_n, unit_alias)
+    seen_unit_citations: dict[tuple[str, str], tuple[int, str]] = field(default_factory=dict)
+    escalate_to_gear2: bool = False
+    escalation_reasons: tuple[str, ...] = ()
+    # Operational CodeMode plane runtime state (isolated per request/run)
+    run_capability: str | None = None
+    thread_id: str | None = None
+    user_query: str = ""
+    operational_project_id: str | None = None
+    operational_evidence: dict[str, dict[str, Any]] = field(default_factory=dict)
+    next_operational_evidence_index: int = 1
+    staged_writes: list[dict[str, Any]] = field(default_factory=list)
+    committed_writes: list[dict[str, Any]] = field(default_factory=list)
+    pending_proposal: dict[str, Any] | None = None
+    pending_proposal_id: str | None = None
+    operational_tool_called: bool = False
+    operational_degraded: bool = False
+    operational_degraded_reason: str | None = None
 
 
 @dataclass

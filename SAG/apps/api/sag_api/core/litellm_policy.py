@@ -186,6 +186,12 @@ def _is_deepseek_v4(model: str) -> bool:
     return model_id in _DEEPSEEK_V4_MODELS
 
 
+def supports_interleaved_thinking(model: str) -> bool:
+    """Return True only for Qwen / DeepSeek model families that accept per-turn thinking overrides."""
+    lowered = (model or "").casefold()
+    return "qwen" in lowered or "deepseek" in lowered
+
+
 def _with_allowed_openai_param(request: dict[str, Any], name: str) -> None:
     configured = request.get("allowed_openai_params")
     if configured is None:
@@ -217,10 +223,36 @@ def apply_litellm_completion_policy(
         or ("stream_options" in request and request.get("stream_options") is None)
     )
     normalized = _PolicyRequest(request, omit_stream_options=explicit_omit_stream_options)
+    sag_thinking_override = normalized.pop("_sag_thinking_override", None)
     if "extra_body" not in normalized and settings.llm_extra_body:
         normalized["extra_body"] = dict(settings.llm_extra_body)
 
     model = str(normalized.get("model") or settings.routed_llm_model)
+    if (
+        isinstance(sag_thinking_override, tuple)
+        and len(sag_thinking_override) == 2
+        and supports_interleaved_thinking(model)
+    ):
+        req_enabled, req_budget = sag_thinking_override
+        extra_body = dict(normalized.get("extra_body") or {})
+        tmpl_kwargs = extra_body.get("chat_template_kwargs")
+        if isinstance(tmpl_kwargs, Mapping) and "enable_thinking" in tmpl_kwargs:
+            cleaned_tmpl = dict(tmpl_kwargs)
+            cleaned_tmpl.pop("enable_thinking", None)
+            if cleaned_tmpl:
+                extra_body["chat_template_kwargs"] = cleaned_tmpl
+            else:
+                extra_body.pop("chat_template_kwargs", None)
+        if _is_deepseek_v4(model):
+            extra_body["thinking"] = {"type": "enabled" if req_enabled else "disabled"}
+        else:
+            extra_body["enable_thinking"] = bool(req_enabled)
+            if req_enabled and req_budget is not None and int(req_budget) > 0:
+                extra_body["thinking_budget"] = int(req_budget)
+            else:
+                extra_body.pop("thinking_budget", None)
+        normalized["extra_body"] = extra_body
+
     thinking = _thinking_override(normalized.get("extra_body"))
     if _is_deepseek_v4(model) and thinking is not True:
         extra_body = dict(normalized.get("extra_body") or {})

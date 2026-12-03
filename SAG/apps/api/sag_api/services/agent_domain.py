@@ -909,6 +909,16 @@ def _message_source_ids(message: Message) -> set[str] | None:
             return None
         if citation.get("source_id"):
             source_ids.add(str(citation["source_id"]))
+        elif (
+            citation.get("provenance") == "operational_live"
+            and isinstance(citation.get("ref"), str)
+            and citation["ref"].upper().startswith("R")
+            and citation["ref"][1:].isdigit()
+            and not citation.get("document_id")
+            and not citation.get("document_version_id")
+            and not citation.get("chunk_id")
+        ):
+            continue
         elif citation.get("kind") != "external" or citation.get("chunk_id") or not citation.get("url"):
             return None
 

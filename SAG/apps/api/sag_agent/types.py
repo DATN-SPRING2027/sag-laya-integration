@@ -114,6 +114,7 @@ class AgentMessage:
     tool_calls: tuple[ToolCall, ...] = ()
     tool_call_id: str | None = None
     name: str | None = None
+    reasoning_content: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -148,17 +149,24 @@ class AgentMessage:
                     parse_error=parse_error,
                 )
             )
+        raw_reasoning = value.get("reasoning_content")
+        reasoning_content = (
+            str(raw_reasoning) if isinstance(raw_reasoning, str) and raw_reasoning else None
+        )
         return cls(
             role=str(value.get("role") or "user"),
             content=value.get("content", ""),
             tool_calls=tuple(calls),
             tool_call_id=value.get("tool_call_id"),
             name=value.get("name"),
+            reasoning_content=reasoning_content,
             metadata=dict(value.get("metadata") or {}),
         )
 
-    def to_model_dict(self) -> dict[str, Any]:
+    def to_model_dict(self, *, include_reasoning: bool = True) -> dict[str, Any]:
         value: dict[str, Any] = {"role": self.role, "content": self.content}
+        if include_reasoning and self.reasoning_content:
+            value["reasoning_content"] = self.reasoning_content
         if self.tool_calls:
             value["tool_calls"] = [call.to_model_dict() for call in self.tool_calls]
         if self.tool_call_id:
@@ -236,6 +244,7 @@ class Usage:
 @dataclass(frozen=True, slots=True)
 class ModelChunk:
     text_delta: str = ""
+    reasoning_delta: str = ""
     tool_calls: tuple[ToolCall, ...] = ()
     finish_reason: str | None = None
     usage: Usage | None = None

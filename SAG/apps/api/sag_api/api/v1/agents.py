@@ -525,7 +525,9 @@ async def ask(
     tool_registry: ToolRegistry = Depends(get_tool_registry),
     agent_runtime: AgentRuntime = Depends(get_agent_runtime),
 ) -> EventSourceResponse:
-    if request.headers.get("x-continuum-rag-trace") == "1":
+    if request.headers.get("x-continuum-rag-trace") == "1" or (
+        request.headers.get("x-continuum-run-capability") or ""
+    ).strip():
         await require_bff_service_token(request)
     agent = await svc.get_agent(session, agent_id, owner_key=owner_key)
     thread = await svc.get_thread(session, agent.id, thread_id, owner_key=owner_key)
@@ -570,6 +572,7 @@ async def ask(
                     runtime=agent_runtime,
                     knowledge_only=not web_enabled,
                     principal=principal,
+                    run_capability=(request.headers.get("x-continuum-run-capability") or "").strip() or None,
                 )
             ) as events:
                 async for event in events:
@@ -765,6 +768,8 @@ async def regenerate_message(
     tool_registry: ToolRegistry = Depends(get_tool_registry),
     agent_runtime: AgentRuntime = Depends(get_agent_runtime),
 ) -> EventSourceResponse:
+    if (request.headers.get("x-continuum-run-capability") or "").strip():
+        await require_bff_service_token(request)
     body: RegenerateIn = await _parse_strict_body(request, RegenerateIn, allow_empty=True)
     agent = await svc.get_agent(session, agent_id, owner_key=owner_key)
     thread = await svc.get_thread(session, agent.id, thread_id, owner_key=owner_key)
@@ -807,6 +812,7 @@ async def regenerate_message(
                     runtime=agent_runtime,
                     knowledge_only=not web_enabled,
                     principal=principal,
+                    run_capability=(request.headers.get("x-continuum-run-capability") or "").strip() or None,
                 )
             ) as events:
                 async for event in events:

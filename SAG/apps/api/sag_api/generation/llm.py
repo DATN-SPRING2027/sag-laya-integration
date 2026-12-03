@@ -30,6 +30,7 @@ from sag_api.core.litellm_policy import (
     omit_stream_options_scope,
     policy_settings_scope,
     should_downgrade_json_schema,
+    supports_interleaved_thinking,
 )
 from sag_api.core.logging import get_logger
 from sag_api.core.token_usage import extract_chat_usage, record_llm_usage
@@ -183,6 +184,7 @@ class LLMClient:
         max_tokens: int | None = None,
         model_override: str | None = None,
         extra_body_override: dict[str, Any] | None = None,
+        thinking_override: tuple[bool, int | None] | None = None,
     ) -> Any:
         from sag_api.core.model_providers import get_model_provider
 
@@ -225,6 +227,8 @@ class LLMClient:
             merged_extra = dict(self._settings.llm_extra_body or {})
             merged_extra.update(extra_body_override)
             request["extra_body"] = merged_extra
+        if thinking_override is not None:
+            request["_sag_thinking_override"] = thinking_override
         if self._settings.llm_base_url:
             request["api_base"] = self._settings.llm_base_url
         normalized = apply_litellm_completion_policy(self._settings, request)
@@ -291,16 +295,29 @@ class LLMClient:
         """
 
         self._ensure_configured()
-        serialized_messages = [message.to_model_dict() for message in request.messages]
+        keep_reasoning = supports_interleaved_thinking(self._settings.routed_llm_model)
+        serialized_messages = [
+            message.to_model_dict(include_reasoning=keep_reasoning)
+            for message in request.messages
+        ]
         tool_parts: dict[int, dict[str, str]] = {}
         finish_reason: str | None = None
         latest_raw_usage: Any = None
         collected_parts: list[str] = []
+        reasoning_parts: list[str] = []
         usage_recorded = False
         stream = None
         req_meta = getattr(request, "metadata", None) or {}
         req_temperature = req_meta.get("temperature")
         req_max_tokens = req_meta.get("max_tokens")
+        req_enable_thinking = req_meta.get("enable_thinking")
+        req_thinking_budget = req_meta.get("thinking_budget")
+        thinking_override: tuple[bool, int | None] | None = None
+        if req_enable_thinking is not None:
+            thinking_override = (
+                bool(req_enable_thinking),
+                int(req_thinking_budget) if req_thinking_budget is not None else None,
+            )
         try:
             stream = await self._create_completion(
                 serialized_messages,
@@ -309,53 +326,73 @@ class LLMClient:
                 stream=True,
                 temperature=(float(req_temperature) if req_temperature is not None else None),
                 max_tokens=(int(req_max_tokens) if req_max_tokens is not None else None),
+                thinking_override=thinking_override,
             )
             async for chunk in stream:
                 cancellation.raise_if_cancelled()
+                choices = _attr(chunk, "choices", []) or []
+                if choices:
+                    choice = choices[0]
+                    finish_reason = _attr(choice, "finish_reason") or finish_reason
+                    delta = _attr(choice, "delta", {})
+                    reasoning_tok = _attr(delta, "reasoning_content")
+                    if reasoning_tok:
+                        reasoning_str = str(reasoning_tok)
+                        reasoning_parts.append(reasoning_str)
+                        yield ModelChunk(reasoning_delta=reasoning_str)
+                    token = _attr(delta, "content")
+                    if token:
+                        collected_parts.append(token)
+                        yield ModelChunk(text_delta=token)
+                    for fallback_index, tool_delta in enumerate(_attr(delta, "tool_calls") or []):
+                        index = _attr(tool_delta, "index")
+                        index = fallback_index if index is None else int(index)
+                        part = tool_parts.setdefault(
+                            index, {"id": "", "name": "", "arguments": ""}
+                        )
+                        tool_id = _attr(tool_delta, "id")
+                        if tool_id:
+                            part["id"] += str(tool_id)
+                        function = _attr(tool_delta, "function")
+                        if function is not None:
+                            name = _attr(function, "name")
+                            arguments = _attr(function, "arguments")
+                            if name:
+                                part["name"] += str(name)
+                            if arguments:
+                                part["arguments"] += (
+                                    arguments
+                                    if isinstance(arguments, str)
+                                    else json.dumps(arguments, ensure_ascii=False)
+                                )
                 raw_usage = _attr(chunk, "usage")
                 if raw_usage is not None:
                     latest_raw_usage = raw_usage
                     prompt_details = _attr(raw_usage, "prompt_tokens_details")
                     completion_details = _attr(raw_usage, "completion_tokens_details")
+                    raw_reasoning_tokens = int(
+                        _attr(completion_details, "reasoning_tokens", 0) or 0
+                    )
+                    if raw_reasoning_tokens == 0 and reasoning_parts:
+                        from sag_api.core.token_usage import estimate_tokens
+
+                        raw_reasoning_tokens = estimate_tokens("".join(reasoning_parts))
                     yield ModelChunk(
                         usage=Usage(
                             input_tokens=int(_attr(raw_usage, "prompt_tokens", 0) or 0),
                             output_tokens=int(_attr(raw_usage, "completion_tokens", 0) or 0),
                             cached_tokens=int(_attr(prompt_details, "cached_tokens", 0) or 0),
-                            reasoning_tokens=int(_attr(completion_details, "reasoning_tokens", 0) or 0),
+                            reasoning_tokens=raw_reasoning_tokens,
                         )
                     )
-                choices = _attr(chunk, "choices", []) or []
-                if not choices:
-                    continue
-                choice = choices[0]
-                finish_reason = _attr(choice, "finish_reason") or finish_reason
-                delta = _attr(choice, "delta", {})
-                token = _attr(delta, "content")
-                if token:
-                    collected_parts.append(token)
-                    yield ModelChunk(text_delta=token)
-                for fallback_index, tool_delta in enumerate(_attr(delta, "tool_calls") or []):
-                    index = _attr(tool_delta, "index")
-                    index = fallback_index if index is None else int(index)
-                    part = tool_parts.setdefault(index, {"id": "", "name": "", "arguments": ""})
-                    tool_id = _attr(tool_delta, "id")
-                    if tool_id:
-                        part["id"] += str(tool_id)
-                    function = _attr(tool_delta, "function")
-                    if function is not None:
-                        name = _attr(function, "name")
-                        arguments = _attr(function, "arguments")
-                        if name:
-                            part["name"] += str(name)
-                        if arguments:
-                            part["arguments"] += (
-                                arguments if isinstance(arguments, str) else json.dumps(arguments, ensure_ascii=False)
-                            )
 
-            if latest_raw_usage is not None or collected_parts or tool_parts:
-                tool_completion_text = "".join(collected_parts) + "".join(
-                    p.get("name", "") + p.get("arguments", "") for p in tool_parts.values()
+            if latest_raw_usage is not None or collected_parts or reasoning_parts or tool_parts:
+                tool_completion_text = (
+                    "".join(reasoning_parts)
+                    + "".join(collected_parts)
+                    + "".join(
+                        p.get("name", "") + p.get("arguments", "") for p in tool_parts.values()
+                    )
                 )
                 record_llm_usage(
                     model=self._settings.llm_model,
@@ -395,9 +432,15 @@ class LLMClient:
             log.warning("LLM 轮次流式调用失败：%s: %s", type(e).__name__, sanitize_llm_error_message(e))
             raise _classify_llm_error(e, stage=ErrorStage.GENERATE) from e
         finally:
-            if not usage_recorded and (latest_raw_usage is not None or collected_parts or tool_parts):
-                tool_completion_text = "".join(collected_parts) + "".join(
-                    p.get("name", "") + p.get("arguments", "") for p in tool_parts.values()
+            if not usage_recorded and (
+                latest_raw_usage is not None or collected_parts or reasoning_parts or tool_parts
+            ):
+                tool_completion_text = (
+                    "".join(reasoning_parts)
+                    + "".join(collected_parts)
+                    + "".join(
+                        p.get("name", "") + p.get("arguments", "") for p in tool_parts.values()
+                    )
                 )
                 record_llm_usage(
                     model=self._settings.llm_model,

@@ -1,0 +1,612 @@
+"""Operational CodeMode tools: `execute_code` and `search_tools` with staged writes & [R#] evidence."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from typing import Any
+
+from sag_api.tools.base import Tool, ToolContext, ToolMeta, ToolResult
+from sag_api.tools.operational_catalog import (
+    OPERATIONAL_TOOL_DENYLIST,
+    OperationalCatalog,
+)
+from sag_api.tools.operational_ipc import OperationalIpcClient, OperationalIpcError
+from sag_api.tools.sandbox import SandboxRunner, redact_secrets
+
+_MAX_RAW_EVIDENCE_SUMMARY_CHARS = 3000
+
+_DEGRADED_IPC_CODES = frozenset(
+    {
+        "IPC_UNAVAILABLE",
+        "IPC_CONNECT_TIMEOUT",
+        "IPC_TIMEOUT",
+        "IPC_DISCONNECTED",
+        "IPC_CLOSED",
+        "IPC_UNSUPPORTED_TRANSPORT",
+        "IPC_INTERNAL_ERROR",
+        "IPC_PROTOCOL_ERROR",
+        "CAPABILITY_INVALID",
+        "CAPABILITY_EXPIRED",
+        "CAPABILITY_REVOKED",
+        "CAPABILITY_AUTH_REVOKED",
+        "CAPABILITY_IDENTITY_MISMATCH",
+    }
+)
+
+# Interrogative, read-only, or negated framings that MUST NEVER auto-commit writes.
+_READ_OR_NEGATED_QUERY_RE = re.compile(
+    r"(?:"
+    r"^\s*(?:ai\s+(?:là|đã|tạo|viết)|xem|cho\s+(?:tôi|mình)\s+xem|liệt\s+kê|tìm|kiểm\s+tra|"
+    r"lịch\s+sử|quy\s+trình|tóm\s+tắt|thống\s+kê|có\s+(?:bao\s+nhiêu|mấy|thêm|những)|"
+    r"show|list|who|what|when|where|why|how\s+many|view|get|check|find|summarize)\b"
+    r"|\b(?:đừng|không\s+(?:được\s+)?(?:tạo|thêm|lưu|viết|bình\s+luận|comment|create|add|save|post)|"
+    r"do\s+not|don't|never\s+(?:create|add|save|post|comment))\b"
+    r"|\?\s*$"
+    r")",
+    re.IGNORECASE,
+)
+
+# Passive / read-only modifiers that precede a verb when asking about existing state.
+_PASSIVE_PREFIX_RE = re.compile(
+    r"(?:đã|được|bị|chờ|đang\s+chờ|mới|vừa|chưa|người|lịch\s+sử|quy\s+trình|các|những|was|were|been|pending|recently|newly|last|latest)\s+$",
+    re.IGNORECASE,
+)
+
+# Tool-scoped imperative write intent patterns for the 4 allowlisted safe_write tools.
+_SAFE_WRITE_INTENT_BY_TOOL: dict[str, re.Pattern[str]] = {
+    "continuum_create_task": re.compile(
+        r"(?<!\w)(?:tạo|thêm|lập|create|add)\s+(?:giúp\s+(?:tôi|mình)\s+)?(?:một\s+|1\s+|a\s+|an\s+)?(?:new\s+)?(?:task|công\s+việc|nhiệm\s+vụ|bug|story|subtask)\b",
+        re.IGNORECASE,
+    ),
+    "continuum_add_task_comment": re.compile(
+        r"(?<!\w)(?:thêm\s+bình\s+luận|bình\s+luận|ghi\s+chú\s+bình\s+luận|nhận\s+xét|add\s+(?:a\s+)?comment|post\s+(?:a\s+)?comment|comment\s+on)\b",
+        re.IGNORECASE,
+    ),
+    "continuum_create_work_note": re.compile(
+        r"(?<!\w)(?:tạo|viết|ghi|lưu|create|add|write)\s+(?:giúp\s+(?:tôi|mình)\s+)?(?:một\s+|1\s+)?(?:work\s*note|ghi\s+chú\s+công\s+việc|nhật\s+ký\s+công\s+việc)\b",
+        re.IGNORECASE,
+    ),
+    "continuum_save_work_report_draft": re.compile(
+        r"(?<!\w)(?:lưu|tạo|viết|save|draft)\s+(?:giúp\s+(?:tôi|mình)\s+)?(?:nháp\s+)?(?:báo\s+cáo|work\s*report)\b",
+        re.IGNORECASE,
+    ),
+}
+
+_ANY_SAFE_WRITE_INTENT_RE = re.compile(
+    "|".join(f"(?:{p.pattern})" for p in _SAFE_WRITE_INTENT_BY_TOOL.values()),
+    re.IGNORECASE,
+)
+
+
+def has_explicit_write_intent(user_query: str, tool_name: str | None = None) -> bool:
+    """Return True only if the literal user message explicitly asks to perform the target safe write.
+
+    Rejects interrogative/read-only framing, negations, passive past participles, and
+    cross-tool verb mismatches so indirect prompt injection cannot trigger auto-commit.
+    """
+    text = (user_query or "").strip()
+    if not text:
+        return False
+    if _READ_OR_NEGATED_QUERY_RE.search(text):
+        return False
+    pattern = (
+        _SAFE_WRITE_INTENT_BY_TOOL.get(tool_name)
+        if tool_name is not None
+        else _ANY_SAFE_WRITE_INTENT_RE
+    )
+    if pattern is None:
+        return False
+    for match in pattern.finditer(text):
+        prefix = text[max(0, match.start() - 24) : match.start()]
+        if _PASSIVE_PREFIX_RE.search(prefix):
+            continue
+        return True
+    return False
+
+
+def _truncate_json(value: Any, max_chars: int = _MAX_RAW_EVIDENCE_SUMMARY_CHARS) -> str:
+    try:
+        rendered = json.dumps(value, ensure_ascii=False, default=str)
+    except Exception:  # noqa: BLE001
+        rendered = str(value)
+    rendered = redact_secrets(rendered)
+    if len(rendered) <= max_chars:
+        return rendered
+    return rendered[: max_chars - 16] + "... [truncated]"
+
+
+def _build_proposal_summary(staged_writes: list[dict[str, Any]]) -> str:
+    parts = []
+    for item in staged_writes:
+        name = item["name"]
+        args = item["args"]
+        title = args.get("title") or args.get("toStatus") or args.get("action") or args.get("body") or ""
+        snippet = str(title)[:60]
+        parts.append(f"{name}({snippet})" if snippet else name)
+    return "; ".join(parts)[:300]
+
+
+class ExecuteCodeTool(Tool):
+    """Run sandboxed Python against Continuum operational tools via `await call_tool(name, args)`."""
+
+    def __init__(
+        self,
+        *,
+        catalog: OperationalCatalog,
+        ipc_client: OperationalIpcClient,
+        sandbox_runner: SandboxRunner,
+    ) -> None:
+        self._catalog = catalog
+        self._ipc = ipc_client
+        self._sandbox = sandbox_runner
+        compact_index = catalog.render_compact_index()
+        self.meta = ToolMeta(
+            name="execute_code",
+            description=(
+                "Run isolated Python (Monty sandbox) against live Continuum operational tools via "
+                "`await call_tool(name, args)` (supports `asyncio.gather` and keyword args). "
+                "Use for live project/task/sprint/member/work-note/document/report/handover/notification "
+                "queries and staged writes. Filter/aggregate in Python and end with a concise expression "
+                "(do NOT use top-level `return`). Every read registers an operational citation `[R#]`.\n"
+                "Available tools ([R]=read, [W:safe]=staged safe write, [W:confirm]=staged confirm write):\n"
+                + compact_index
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "description": (
+                            "Python snippet using `await call_tool(name, args)`. End with a final "
+                            "dict/list expression (no top-level `return`)."
+                        ),
+                    }
+                },
+                "required": ["code"],
+            },
+        )
+
+    async def invoke(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        ctx.operational_tool_called = True
+        code = str(args.get("code") or "").strip()
+        if not code:
+            return ToolResult(
+                content=json.dumps(
+                    {"status": "validation_error", "error": "Parameter 'code' must be non-empty."},
+                    ensure_ascii=False,
+                )
+            )
+        if not ctx.run_capability:
+            ctx.operational_degraded = True
+            ctx.operational_degraded_reason = "missing_run_capability"
+            return ToolResult(
+                content=json.dumps(
+                    {
+                        "status": "degraded",
+                        "error_code": "MISSING_RUN_CAPABILITY",
+                        "message": "Operational run capability is missing for this turn; cannot access live operational data.",
+                    },
+                    ensure_ascii=False,
+                )
+            )
+
+        cap = ctx.run_capability
+        local_staged: list[dict[str, Any]] = []
+        local_refs: list[str] = []
+        ipc_errors: list[OperationalIpcError] = []
+        # Track unfollowed pagination tokens (non-intrusive: NEVER mutates tool payloads).
+        pending_next_after: dict[tuple[str, str], tuple[str, int]] = {}
+        pending_next_cursor: dict[tuple[str, str], tuple[str, int]] = {}
+        pending_page_trunc: dict[tuple[str, int], tuple[int, int, int | None]] = {}
+
+        async def call_tool(
+            name: str, tool_args: dict[str, Any] | None = None, **kwargs: Any
+        ) -> Any:
+            tool_name = str(name or "").strip()
+            if tool_name in OPERATIONAL_TOOL_DENYLIST:
+                raise ValueError(f"Tool '{tool_name}' is denied on the operational plane.")
+            spec = self._catalog.get(tool_name)
+            if spec is None:
+                raise ValueError(
+                    f"Tool '{tool_name}' is not available. Call search_tools to inspect available operational tools."
+                )
+
+            merged: dict[str, Any] = dict(tool_args) if isinstance(tool_args, dict) else {}
+            if kwargs:
+                merged.update(kwargs)
+
+            props = spec.input_schema.get("properties") or {}
+            if (
+                ctx.operational_project_id
+                and "projectId" in props
+                and not merged.get("projectId")
+            ):
+                merged["projectId"] = ctx.operational_project_id
+
+            policy = self._catalog.effective_write_policy(tool_name, merged)
+            if policy == "read":
+                try:
+                    data = await self._ipc.call_read(
+                        cap=cap, name=tool_name, args=merged, depth=0
+                    )
+                except OperationalIpcError as exc:
+                    ipc_errors.append(exc)
+                    raise RuntimeError(f"[{exc.code}] {exc.message}") from exc
+
+                # Clear any prior pagination token that this call explicitly followed.
+                req_after = merged.get("afterId")
+                if isinstance(req_after, str) and req_after:
+                    pending_next_after.pop((tool_name, req_after), None)
+                req_cursor = merged.get("cursor")
+                if isinstance(req_cursor, str) and req_cursor:
+                    pending_next_cursor.pop((tool_name, req_cursor), None)
+                req_page = merged.get("page")
+                if isinstance(req_page, int) and req_page > 1:
+                    pending_page_trunc.pop((tool_name, req_page - 1), None)
+
+                # Record unfollowed continuation tokens without touching returned payload.
+                if isinstance(data, Mapping):
+                    items_list = data.get("items") if isinstance(data.get("items"), list) else (
+                        data.get("data") if isinstance(data.get("data"), list) else None
+                    )
+                    returned_n = len(items_list) if items_list is not None else 0
+                    next_after = data.get("nextAfterId")
+                    if isinstance(next_after, str) and next_after.strip():
+                        pending_next_after[(tool_name, next_after.strip())] = (
+                            next_after.strip(),
+                            returned_n,
+                        )
+                    next_cur = data.get("nextCursor")
+                    if isinstance(next_cur, str) and next_cur.strip():
+                        pending_next_cursor[(tool_name, next_cur.strip())] = (
+                            next_cur.strip(),
+                            returned_n,
+                        )
+                    pag = data.get("pagination")
+                    if isinstance(pag, Mapping):
+                        cur_p = pag.get("page")
+                        tot_p = pag.get("totalPages")
+                        tot_i = pag.get("totalItems")
+                        if (
+                            isinstance(cur_p, int)
+                            and isinstance(tot_p, int)
+                            and cur_p < tot_p
+                        ):
+                            pending_page_trunc[(tool_name, cur_p)] = (
+                                cur_p,
+                                tot_p,
+                                tot_i if isinstance(tot_i, int) else None,
+                            )
+
+                ref = f"R{ctx.next_operational_evidence_index}"
+                ctx.next_operational_evidence_index += 1
+                ctx.operational_evidence[ref] = {
+                    "ref": ref,
+                    "tool": tool_name,
+                    "args": merged,
+                    "fetched_at": datetime.now(UTC).isoformat(),
+                    "raw": data,
+                    "summary": _truncate_json(data),
+                }
+                local_refs.append(ref)
+                return data
+
+            # Write tools are ALWAYS staged until the script exits cleanly.
+            stage_ref = f"w{len(local_staged) + 1}"
+            staged_item = {
+                "ref": stage_ref,
+                "name": tool_name,
+                "args": merged,
+                "policy": policy,
+            }
+            local_staged.append(staged_item)
+            return {
+                "staged": True,
+                "ref": stage_ref,
+                "tool": tool_name,
+                "policy": policy,
+                "args": merged,
+            }
+
+        outcome = await self._sandbox.run(
+            code,
+            host_functions={"call_tool": call_tool},
+            type_check=True,
+            type_check_stubs=self._catalog.render_type_check_stubs(),
+        )
+
+        # Check for backend transport/auth degradation regardless of sandbox status.
+        for exc in ipc_errors:
+            if exc.code in _DEGRADED_IPC_CODES:
+                ctx.operational_degraded = True
+                ctx.operational_degraded_reason = exc.code
+                break
+
+        if outcome.status != "ok":
+            # Staged writes are discarded automatically when script fails.
+            payload: dict[str, Any] = {
+                "status": outcome.status,
+                "error_type": outcome.error_type,
+                "error_message": outcome.error_message,
+                "elapsed_ms": round(outcome.elapsed_ms, 2),
+                "staged_writes_discarded": len(local_staged),
+            }
+            if local_refs:
+                payload["evidence_refs"] = [f"[{r}]" for r in local_refs]
+            if outcome.stdout:
+                payload["stdout"] = outcome.stdout
+            return ToolResult(content=json.dumps(payload, ensure_ascii=False), data=payload)
+
+        # Attach the verified sandbox output to every [R#] evidence record created in this run
+        # so deterministic numeric auditing can verify Python-computed aggregates (e.g. counts).
+        for ref in local_refs:
+            if ref in ctx.operational_evidence:
+                ctx.operational_evidence[ref]["sandbox_output"] = outcome.output
+
+        # Script succeeded cleanly. Resolve any staged writes strictly per Section 3.3 policy.
+        write_resolution: dict[str, Any] | None = None
+        if local_staged:
+            # P0 #4: Enforce run-wide write gate (never let multi-call execute_code bypass >=2 writes
+            # confirmation or overwrite an already-open pending proposal).
+            if ctx.pending_proposal is not None or len(ctx.committed_writes) > 0:
+                return ToolResult(
+                    content=json.dumps(
+                        {
+                            "status": "write_gate_blocked",
+                            "writes_executed": 0,
+                            "message": (
+                                "A write or pending proposal has already been registered in this turn. "
+                                "Do not split multiple writes across separate execute_code calls; wait for user confirmation."
+                            ),
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+
+            had_untrusted_reads = bool(ctx.operational_evidence) or bool(ctx.search_context_called)
+            ctx.staged_writes.extend(local_staged)
+            write_payloads = [{"name": w["name"], "args": w["args"]} for w in local_staged]
+            try:
+                preflight = await self._ipc.preflight_writes(
+                    cap=cap, writes=write_payloads, depth=0
+                )
+            except OperationalIpcError as exc:
+                if exc.code in _DEGRADED_IPC_CODES:
+                    ctx.operational_degraded = True
+                    ctx.operational_degraded_reason = exc.code
+                return ToolResult(
+                    content=json.dumps(
+                        {
+                            "status": "preflight_error",
+                            "error_code": exc.code,
+                            "error_message": exc.message,
+                            "writes_executed": 0,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+
+            preflight_items = preflight.get("items") if isinstance(preflight, dict) else None
+            preflight_ok = (
+                bool(preflight.get("ok", True))
+                and bool(preflight.get("preflight_ok", True))
+                and (
+                    not isinstance(preflight_items, list)
+                    or all(bool(item.get("ok", False)) for item in preflight_items if isinstance(item, dict))
+                )
+            )
+            if not preflight_ok:
+                return ToolResult(
+                    content=json.dumps(
+                        {
+                            "status": "preflight_failed",
+                            "preflight": preflight,
+                            "writes_executed": 0,
+                            "message": "Write preflight validation failed; zero records were modified.",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+
+            # Auto-commit ONLY when ALL conditions hold run-wide:
+            # 1) Exactly 1 write staged in this call AND in the entire run
+            # 2) Zero prior commits or open proposals in this run
+            # 3) Zero untrusted operational/document data fetched before staging (prompt-injection defense)
+            # 4) Allowlisted safe_write policy AND explicit tool-matched user intent
+            can_auto_commit = (
+                len(local_staged) == 1
+                and len(ctx.staged_writes) == 1
+                and len(ctx.committed_writes) == 0
+                and ctx.pending_proposal is None
+                and not had_untrusted_reads
+                and local_staged[0]["policy"] == "safe_write"
+                and has_explicit_write_intent(ctx.user_query, local_staged[0]["name"])
+            )
+            summary = _build_proposal_summary(local_staged)
+            try:
+                proposal_resp = await self._ipc.create_proposal(
+                    cap=cap,
+                    writes=write_payloads,
+                    thread_id=ctx.thread_id or "ephemeral",
+                    summary=summary,
+                    depth=0,
+                )
+                proposal_id = str(proposal_resp.get("proposal_id") or "").strip()
+                expires_at = str(proposal_resp.get("expires_at") or "").strip()
+                if not proposal_id:
+                    return ToolResult(
+                        content=json.dumps(
+                            {
+                                "status": "write_ipc_error",
+                                "error_code": "IPC_PROTOCOL_ERROR",
+                                "error_message": "Backend returned empty proposal_id.",
+                                "writes_executed": 0,
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+
+                if can_auto_commit:
+                    commit_resp = await self._ipc.commit_proposal(
+                        cap=cap,
+                        proposal_id=proposal_id,
+                        depth=0,
+                    )
+                    commit_results = commit_resp.get("results") or []
+                    all_succeeded = isinstance(commit_results, list) and bool(commit_results) and all(
+                        isinstance(r, dict) and bool(r.get("ok")) for r in commit_results
+                    )
+                    if all_succeeded:
+                        ctx.committed_writes.append(
+                            {
+                                "proposal_id": proposal_id,
+                                "write": local_staged[0],
+                                "result": commit_resp,
+                            }
+                        )
+                    ref = f"R{ctx.next_operational_evidence_index}"
+                    ctx.next_operational_evidence_index += 1
+                    ctx.operational_evidence[ref] = {
+                        "ref": ref,
+                        "tool": local_staged[0]["name"],
+                        "args": local_staged[0]["args"],
+                        "fetched_at": datetime.now(UTC).isoformat(),
+                        "raw": commit_resp,
+                        "sandbox_output": commit_resp,
+                        "summary": _truncate_json(commit_resp),
+                    }
+                    local_refs.append(ref)
+                    write_resolution = {
+                        "mode": "auto_committed" if all_succeeded else "commit_failed",
+                        "proposal_id": proposal_id,
+                        "results": commit_results,
+                        "evidence_ref": f"[{ref}]",
+                    }
+                else:
+                    ctx.pending_proposal_id = proposal_id
+                    ctx.pending_proposal = {
+                        "proposal_id": proposal_id,
+                        "expires_at": expires_at,
+                        "summary": summary,
+                        "writes": write_payloads,
+                        "preflight": preflight_items or [],
+                    }
+                    write_resolution = {
+                        "mode": "awaiting_user_confirmation",
+                        "proposal_id": proposal_id,
+                        "expires_at": expires_at,
+                        "writes_executed": 0,
+                        "summary": summary,
+                        "preflight": preflight_items or [],
+                        "instruction": (
+                            "Zero writes have been executed. Present the exact staged action(s) to the user "
+                            "and ask them to reply with an explicit confirmation (e.g. 'xác nhận' or 'đồng ý') "
+                            "to execute."
+                        ),
+                    }
+            except OperationalIpcError as exc:
+                if exc.code in _DEGRADED_IPC_CODES:
+                    ctx.operational_degraded = True
+                    ctx.operational_degraded_reason = exc.code
+                return ToolResult(
+                    content=json.dumps(
+                        {
+                            "status": "write_ipc_error",
+                            "error_code": exc.code,
+                            "error_message": exc.message,
+                            "writes_executed": 0,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+
+        response_payload: dict[str, Any] = {
+            "status": "ok",
+            "result": outcome.output,
+            "elapsed_ms": round(outcome.elapsed_ms, 2),
+        }
+        if outcome.stdout:
+            response_payload["stdout"] = outcome.stdout
+        if local_refs:
+            response_payload["evidence_refs"] = [f"[{r}]" for r in local_refs]
+            response_payload["citation_instruction"] = (
+                f"Cite operational figures/facts from this run using {', '.join(f'[{r}]' for r in local_refs)}."
+            )
+        if write_resolution is not None:
+            response_payload["write_resolution"] = write_resolution
+
+        pagination_warnings: list[str] = []
+        for (tname, _tok), (tok, count_n) in pending_next_after.items():
+            pagination_warnings.append(
+                f"{tname} returned a partial page ({count_n} items, nextAfterId={tok!r} not fetched). "
+                "Do NOT report this partial count as a full-project total; paginate with afterId=res['nextAfterId'] or use summary totals."
+            )
+        for (tname, _tok), (tok, count_n) in pending_next_cursor.items():
+            pagination_warnings.append(
+                f"{tname} returned a partial page ({count_n} items, nextCursor={tok!r} not fetched). "
+                "Do NOT report this partial count as a full-project total; paginate with cursor=res['nextCursor']."
+            )
+        for (tname, _page), (cur_p, tot_p, tot_i) in pending_page_trunc.items():
+            tot_hint = f", totalItems={tot_i}" if tot_i is not None else ""
+            pagination_warnings.append(
+                f"{tname} returned page {cur_p}/{tot_p}{tot_hint}. "
+                "Paginate with page=page+1 or use pagination['totalItems'] before claiming full counts."
+            )
+        if pagination_warnings:
+            response_payload["pagination_warnings"] = pagination_warnings[:6]
+
+        citations_meta = [
+            {
+                "ref": r,
+                "provenance": "operational_live",
+                "tool": ctx.operational_evidence[r]["tool"],
+                "fetched_at": ctx.operational_evidence[r]["fetched_at"],
+            }
+            for r in local_refs
+            if r in ctx.operational_evidence
+        ]
+        return ToolResult(
+            content=json.dumps(response_payload, ensure_ascii=False, default=str),
+            citations=[],
+            data={"operational_citations": citations_meta, **response_payload},
+        )
+
+
+class SearchToolsTool(Tool):
+    """Discover exact parameter schemas & return-shape hints for Continuum operational tools."""
+
+    def __init__(self, *, catalog: OperationalCatalog) -> None:
+        self._catalog = catalog
+        self.meta = ToolMeta(
+            name="search_tools",
+            description=(
+                "Search Continuum operational tools by Vietnamese or English keywords and return "
+                "full typed parameter signatures and return-shape hints for up to 5 matching tools."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Keywords or tool name fragment (e.g. 'task overdue', 'bàn giao', 'work note').",
+                    }
+                },
+                "required": ["query"],
+            },
+        )
+
+    async def invoke(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        query = str(args.get("query") or "").strip()
+        matches = self._catalog.search(query, limit=5)
+        if not matches:
+            return ToolResult(
+                content=f"No operational tools matched query {query!r}. Review the compact index in execute_code."
+            )
+        lines = [self._catalog.render_tool_signature(spec) for spec in matches]
+        return ToolResult(
+            content="Matched operational tools:\n" + "\n".join(lines),
+            data={"matched_tools": [m.name for m in matches]},
+        )

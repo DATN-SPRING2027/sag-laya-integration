@@ -444,6 +444,18 @@ async def _verify_evidence_document_provenance(
         ):
             continue
 
+        if (
+            item.get("provenance") == "operational_live"
+            and isinstance(item.get("ref"), str)
+            and item["ref"].upper().startswith("R")
+            and item["ref"][1:].isdigit()
+            and not src_id
+            and not doc_id
+            and not ver_id
+            and not chunk_id
+        ):
+            continue
+
         if src_id and src_id not in authorized_source_ids:
             return False
 

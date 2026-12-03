@@ -7,7 +7,7 @@ knowledge tools on factual queries when project sources exist.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -18,9 +18,16 @@ CognitiveTier = Literal["tier0_instant", "tier1_fast_grounded", "tier2_deep_ooda
 
 _COMPLEX_QUERY_RE = re.compile(
     r"(?:\bso\s+sánh\b|\bkhác\s+nhau\b|\bđối\s+chiếu\b|\bmâu\s+thuẫn\b|\bngoại\s+lệ\b|"
-    r"\btrừ\s+trường\s+hợp\b|\bthay\s+đổi\b.*\bnhư\s+thế\s+nào\b|\bvì\s+sao\b.*\bchuyển\b|"
-    r"\bcompare\b|\bcontrast\b|\bcontradict|\bexception\b|\bdiffers?\s+from\b)",
+    r"\btrừ\s+trường\s+hợp\b|\bthay\s+đổi\b.*\bnhư\s+thế\s+nào\b|\bthay\s+thế\s+bản\s+cũ\b|"
+    r"\bvì\s+sao\b|\btại\s+sao\b|\bnguyên\s+nhân\b|\bdo\s+đâu\b|"
+    r"\bảnh\s+hưởng\b|\btác\s+động\b|\bliên\s+đới\b|\bkéo\s+theo\b|"
+    r"\bcompare\b|\bcontrast\b|\bcontradict|\bexception\b|\bdiffers?\s+from\b|"
+    r"\broot\s+cause\b|\bdownstream\b|\bimpact\s+(?:on|of|to)\b)",
     re.IGNORECASE,
+)
+
+_BRIDGE_EVIDENCE_ROLES = frozenset(
+    {"IMPACT_DOWNSTREAM", "CAUSAL_UPSTREAM", "LINEAGE_SUPERSEDED"}
 )
 
 
@@ -32,6 +39,7 @@ class CognitiveExecutionPlan:
     enable_bounded_thinking: bool
     prefer_catalog_tool: bool
     allow_auto_escalate: bool
+    operational_plane: bool = False
 
 
 def select_cognitive_plan(
@@ -41,6 +49,7 @@ def select_cognitive_plan(
     has_sources: bool,
     knowledge_only: bool,
     session_grounded: bool,
+    operational_available: bool = False,
 ) -> CognitiveExecutionPlan:
     """Select the optimal compute tier from UnifiedRouteDecision + structural signals."""
     rd = route_decision or {}
@@ -51,7 +60,6 @@ def select_cognitive_plan(
     answer_shape = str(rd.get("answer_shape") or "fact_answer").lower()
     hint = str(rd.get("retrieval_mode_hint") or "auto").lower()
     raw_reasons = tuple(str(r) for r in (rd.get("reason_codes") or ()) if str(r))
-    degraded = bool(rd.get("degraded", False))
     try:
         confidence = float(rd.get("confidence", 0.0) or 0.0)
     except (TypeError, ValueError):
@@ -72,6 +80,19 @@ def select_cognitive_plan(
         or (bool(rd.get("is_chitchat")) and confidence >= CHAT_HIGH_CONFIDENCE)
     )
     is_time_only = needs_time and not needs_retrieval
+
+    # Operational lane: application queries route to Tier 1 Fast Grounded with Operational Plane
+    # when a live run capability + catalog are available (preserving the 3 SSE wire tier enums).
+    if question_scope == "application" and operational_available and not is_chat and not is_math_or_transform and not is_time_only:
+        return CognitiveExecutionPlan(
+            tier="tier1_fast_grounded",
+            reason_codes=(*raw_reasons, "TIER1_OPERATIONAL_PLANE"),
+            max_ooda_iterations=1,
+            enable_bounded_thinking=False,
+            prefer_catalog_tool=False,
+            allow_auto_escalate=False,
+            operational_plane=True,
+        )
 
     # Tier 0: Instant conversational, transform, time-only, pure application-refusal (no doc/session memory),
     # or pure-general no-retrieval. Never drop queries requiring project_documents/session memory into Tier 0.
@@ -99,6 +120,7 @@ def select_cognitive_plan(
             enable_bounded_thinking=False,
             prefer_catalog_tool=False,
             allow_auto_escalate=False,
+            operational_plane=False,
         )
 
     prefer_catalog = answer_shape in {"document_list", "exhaustive_count"}
@@ -110,9 +132,10 @@ def select_cognitive_plan(
             enable_bounded_thinking=False,
             prefer_catalog_tool=True,
             allow_auto_escalate=False,
+            operational_plane=operational_available,
         )
 
-    # Tier 2: Deep Host-Orchestrated OODA for multi-hop, comparison, lineage, or complex reasoning
+    # Tier 2: Deep Interleaved Reasoning for multi-hop, entity-relational, comparison, lineage, or causal/impact cues
     deep_reasons: list[str] = []
     if hint in {"multi_hop", "entity_relational", "temporal"}:
         deep_reasons.append(f"HINT_{hint.upper()}")
@@ -122,13 +145,13 @@ def select_cognitive_plan(
         deep_reasons.append("TEMPORAL_LINEAGE")
     if "SYSTEMONE_COMPLEX_REASONING" in raw_reasons:
         deep_reasons.append("COMPLEX_REASONING")
-    if not deep_reasons and (degraded or confidence < 0.78) and _COMPLEX_QUERY_RE.search(query or ""):
+    if _COMPLEX_QUERY_RE.search(query or ""):
         deep_reasons.append("STRUCTURAL_COMPLEX_CUE")
 
     can_run_deep = has_sources and not session_grounded
     if can_run_deep and deep_reasons:
         max_iters = max(1, int(getattr(settings, "cognitive_max_ooda_iterations", 2)))
-        thinking_budget = int(getattr(settings, "cognitive_thinking_budget", 0))
+        thinking_budget = int(getattr(settings, "cognitive_thinking_budget", 512))
         return CognitiveExecutionPlan(
             tier="tier2_deep_ooda",
             reason_codes=(*raw_reasons, *deep_reasons),
@@ -136,6 +159,7 @@ def select_cognitive_plan(
             enable_bounded_thinking=(thinking_budget > 0),
             prefer_catalog_tool=False,
             allow_auto_escalate=False,
+            operational_plane=operational_available,
         )
 
     return CognitiveExecutionPlan(
@@ -144,5 +168,79 @@ def select_cognitive_plan(
         max_ooda_iterations=1,
         enable_bounded_thinking=False,
         prefer_catalog_tool=False,
-        allow_auto_escalate=(has_sources and knowledge_only and not session_grounded),
+        allow_auto_escalate=(has_sources and not session_grounded),
+        operational_plane=operational_available,
     )
+
+
+def evaluate_gear2_escalation(
+    *,
+    sections: Sequence[Any],
+    stats: Mapping[str, Any] | None = None,
+    evidence_status: str = "sufficient",
+    missing_exact_anchors: Sequence[str] = (),
+) -> tuple[bool, tuple[str, ...]]:
+    """0ms deterministic SAG v2 escalation check from Gear 1 to Gear 2."""
+    reasons: list[str] = []
+    sec_list = list(sections or ())
+    status_norm = str(evidence_status or "").strip().lower()
+    if not sec_list or status_norm in {"empty", "weak", "insufficient"}:
+        reasons.append("WEAK_OR_EMPTY_EVIDENCE")
+
+    has_active_conflict = any(
+        str(getattr(s, "conflict_status", "") or "").strip().upper() == "ACTIVE_CONFLICT"
+        for s in sec_list
+    )
+    top_hit_superseded = bool(
+        sec_list
+        and (
+            bool(getattr(sec_list[0], "is_superseded", False))
+            or str(getattr(sec_list[0], "conflict_status", "") or "").strip().upper()
+            == "SUPERSEDED_BY_UNIT"
+        )
+    )
+    if has_active_conflict or top_hit_superseded:
+        reasons.append("CONFLICT_OR_MULTI_AUTHORITY")
+
+    raw_stats = stats or {}
+    routing = raw_stats.get("routing") if isinstance(raw_stats, Mapping) else None
+    prop_v2 = routing.get("propagation_v2") if isinstance(routing, Mapping) else None
+    trig_reason = (
+        str(prop_v2.get("triggered_reason") or "").strip().lower()
+        if isinstance(prop_v2, Mapping)
+        else ""
+    )
+    gap_threshold = float(getattr(settings, "search_propagation_coverage_gap_threshold", 0.28))
+    gap_ratio = (
+        float(prop_v2.get("coverage_gap_ratio") or 0.0)
+        if isinstance(prop_v2, Mapping)
+        else 0.0
+    )
+    has_prop_gap = bool(
+        isinstance(prop_v2, Mapping)
+        and (
+            prop_v2.get("has_coverage_gap")
+            or prop_v2.get("coverage_gap")
+            or trig_reason == "coverage_gap"
+            or (
+                trig_reason not in {"", "coverage_sufficient", "seed_below_ood_floor"}
+                and gap_ratio >= gap_threshold
+            )
+        )
+    )
+    if missing_exact_anchors or has_prop_gap or bool(raw_stats.get("coverage_gap")):
+        reasons.append("COVERAGE_GAP")
+
+    top_window = sec_list[:4]
+    has_causal_bridge = any(
+        str(getattr(s, "evidence_role", "") or "").strip().upper() in _BRIDGE_EVIDENCE_ROLES
+        for s in top_window
+    )
+    has_entity_gap_bridge = trig_reason in {"coverage_gap", "explicit_intent"} and any(
+        str(getattr(s, "evidence_role", "") or "").strip().upper() == "ENTITY_BRIDGE"
+        for s in top_window
+    )
+    if has_causal_bridge or has_entity_gap_bridge:
+        reasons.append("MULTI_HOP_BRIDGE")
+
+    return (bool(reasons), tuple(reasons))
