@@ -405,15 +405,17 @@ class OperationalIpcClient:
         cap: str,
         proposal_id: str,
         depth: int = 0,
+        writes_override: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        return await self._request(
-            {
-                "op": "proposals.commit",
-                "cap": cap,
-                "depth": depth,
-                "proposal_id": proposal_id,
-            }
-        )
+        payload: dict[str, Any] = {
+            "op": "proposals.commit",
+            "cap": cap,
+            "depth": depth,
+            "proposal_id": proposal_id,
+        }
+        if writes_override is not None:
+            payload["writes_override"] = writes_override
+        return await self._request(payload)
 
     async def close(self) -> None:
         self._closed = True

@@ -13088,6 +13088,22 @@
               }
             ],
             "title": "Expires At"
+          },
+          "patched_writes": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array",
+                "maxItems": 20
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Patched Writes"
           }
         },
         "additionalProperties": false,

@@ -165,8 +165,17 @@ async def resolve_pending_proposal_turn(
             error_message="Không thể kết nối máy chủ vận hành để thực thi đề xuất.",
         )
 
+    raw_patched = pending.get("patched_writes")
+    writes_override = (
+        [dict(w) for w in raw_patched if isinstance(w, Mapping)]
+        if isinstance(raw_patched, list) and raw_patched
+        else None
+    )
     try:
-        resp = await ipc_client.commit_proposal(cap=cap, proposal_id=proposal_id, depth=0)
+        commit_kwargs: dict[str, Any] = {"cap": cap, "proposal_id": proposal_id, "depth": 0}
+        if writes_override is not None:
+            commit_kwargs["writes_override"] = writes_override
+        resp = await ipc_client.commit_proposal(**commit_kwargs)
     except OperationalIpcError as exc:
         if exc.code in {"PROPOSAL_EXPIRED", "PROPOSAL_NOT_FOUND"}:
             return ProposalTurnDecision(

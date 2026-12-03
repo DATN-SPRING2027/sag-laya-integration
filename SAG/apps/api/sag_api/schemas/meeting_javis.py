@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -22,6 +22,7 @@ class PendingProposalIn(BaseModel):
     proposal_id: str = Field(..., min_length=1, max_length=128)
     summary: str = Field(default="", max_length=500)
     expires_at: str | None = Field(default=None, max_length=64)
+    patched_writes: list[dict[str, Any]] | None = Field(default=None, max_length=20)
 
 
 class MeetingJavisAskRequest(BaseModel):

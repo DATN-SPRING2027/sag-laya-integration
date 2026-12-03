@@ -246,3 +246,93 @@ async def test_stateless_voice_pending_proposal_cancel_and_scene_note(
     note = agent_service.build_meeting_voice_scene_note()
     assert "[R1]" in note and "2–4 câu" in note
     assert json.loads(json.dumps(payload))["answer_status"] == "answered"
+
+
+@pytest.mark.asyncio
+async def test_voice_channel_forces_draft_staging_for_create_task_and_supports_patched_writes() -> None:
+    """OU.1: Voice turns stage continuum_create_task as an editable Draft instead of auto-committing."""
+    from sag_api.services.proposal_confirmation import resolve_pending_proposal_turn
+    from sag_api.tools.base import ToolContext
+    from sag_api.tools.codemode import ExecuteCodeTool
+    from sag_api.tools.operational_catalog import OperationalCatalog
+    from sag_api.tools.sandbox import SandboxOutcome
+
+    catalog = OperationalCatalog.from_payload(
+        {
+            "hash": "h1",
+            "tools": [
+                {
+                    "name": "continuum_create_task",
+                    "summary": "Create task",
+                    "description": "Create task",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"projectId": {"type": "string"}, "title": {"type": "string"}},
+                        "required": ["projectId", "title"],
+                    },
+                    "read_only": False,
+                    "destructive": False,
+                    "write_policy": "safe_write",
+                    "required_scope": "READ_WRITE",
+                    "output_hint": "{id, key, title}",
+                }
+            ],
+        }
+    )
+    ipc = AsyncMock()
+    ipc.preflight_writes.return_value = {
+        "ok": True,
+        "preflight_ok": True,
+        "items": [{"name": "continuum_create_task", "ok": True, "preview": {"tool": "continuum_create_task"}}],
+    }
+    ipc.create_proposal.return_value = {
+        "ok": True,
+        "proposal_id": "prop-draft-1",
+        "expires_at": (datetime.now(UTC) + timedelta(minutes=10)).isoformat(),
+    }
+
+    class _FakeSandbox:
+        async def run(self, _code: str, *, host_functions: dict[str, Any], **_kw: Any) -> SandboxOutcome:
+            out = await host_functions["call_tool"](
+                "continuum_create_task",
+                {"projectId": VALID_PROJECT_ID, "title": "Sửa lỗi viên bay"},
+            )
+            return SandboxOutcome(status="ok", output=out, stdout="", elapsed_ms=1.2)
+
+    tool = ExecuteCodeTool(catalog=catalog, ipc_client=ipc, sandbox_runner=_FakeSandbox())  # type: ignore[arg-type]
+    ctx = ToolContext(
+        engine_manager=SimpleNamespace(),  # type: ignore[arg-type]
+        run_capability="rcap_voice_1",
+        user_query="tạo task sửa lỗi viên bay",
+        operational_project_id=VALID_PROJECT_ID,
+        channel_profile="meeting_voice",
+    )
+    res = await tool.invoke({"code": "await call_tool(...)"}, ctx)
+    parsed = json.loads(res.content)
+    assert parsed["write_resolution"]["mode"] == "awaiting_user_confirmation"
+    assert ctx.pending_proposal is not None
+    assert ctx.pending_proposal["writes"][0]["args"]["title"] == "Sửa lỗi viên bay"
+    ipc.commit_proposal.assert_not_called()
+
+    # Now confirm with inline UI patched_writes fixing ASR typo "viên bay" -> "VNPAY"!
+    ipc.commit_proposal.return_value = {
+        "ok": True,
+        "proposal_id": "prop-draft-1",
+        "already_committed": False,
+        "results": [{"name": "continuum_create_task", "ok": True, "data": {"id": "t9", "key": "BE-118", "title": "Sửa lỗi VNPAY"}}],
+    }
+    patched = [{"name": "continuum_create_task", "args": {"projectId": VALID_PROJECT_ID, "title": "Sửa lỗi VNPAY", "priority": "HIGH"}}]
+    decision = await resolve_pending_proposal_turn(
+        user_query="xác nhận",
+        pending={**ctx.pending_proposal, "patched_writes": patched},
+        cap="rcap_voice_1",
+        ipc_client=ipc,
+    )
+    assert decision.action == "committed"
+    ipc.commit_proposal.assert_awaited_once_with(
+        cap="rcap_voice_1",
+        proposal_id="prop-draft-1",
+        depth=0,
+        writes_override=patched,
+    )
+

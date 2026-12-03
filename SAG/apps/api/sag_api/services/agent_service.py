@@ -2514,6 +2514,11 @@ async def generate_stream(
                     "status": prop_decision.action,
                     "summary": prop_decision.summary,
                     "already_committed": prop_decision.already_committed,
+                    **(
+                        {"results": list(prop_decision.results)}
+                        if prop_decision.results is not None
+                        else {}
+                    ),
                 }
             )
             if prop_decision.action in {"expired", "cancelled", "failed"}:
@@ -2661,6 +2666,7 @@ async def generate_stream(
         thread_id=thread_id,
         user_query=plan.query,
         operational_project_id=operational_project_id,
+        channel_profile=getattr(plan, "channel_profile", None),
     )
     if committed_proposal_evidence is not None:
         host_context.operational_evidence["R1"] = committed_proposal_evidence
@@ -3225,6 +3231,15 @@ async def generate_stream(
                                 "proposal_id": host_context.pending_proposal.get("proposal_id"),
                                 "expires_at": host_context.pending_proposal.get("expires_at"),
                                 "summary": host_context.pending_proposal.get("summary"),
+                                "writes": list(host_context.pending_proposal.get("writes") or []),
+                                "preflight": list(host_context.pending_proposal.get("preflight") or []),
+                            }
+                        )
+                    if host_context.committed_writes:
+                        trace.append(
+                            {
+                                "kind": "operational_write_receipt",
+                                "writes": list(host_context.committed_writes),
                             }
                         )
 
@@ -3895,6 +3910,7 @@ async def generate_stream(
                         "reply_to_message_id": plan.user_message_id,
                         "regenerated_from_message_id": getattr(plan, "regenerated_from_message_id", None),
                         "citations": canonical_citations,
+                        "session_citations": used_session_citations,
                         "steps": list(trace),
                         "answer_status": answer_status,
                         "no_answer_reason": no_answer_reason,

@@ -83,6 +83,7 @@ class ToolContext:
     operational_tool_called: bool = False
     operational_degraded: bool = False
     operational_degraded_reason: str | None = None
+    channel_profile: str | None = None
 
 
 @dataclass

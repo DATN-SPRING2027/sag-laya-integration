@@ -275,6 +275,11 @@ async def ask_meeting_javis(
             "proposal_id": body.pending_proposal.proposal_id,
             "summary": body.pending_proposal.summary,
             "expires_at": body.pending_proposal.expires_at,
+            **(
+                {"patched_writes": body.pending_proposal.patched_writes}
+                if body.pending_proposal.patched_writes
+                else {}
+            ),
         }
 
     async def event_gen():

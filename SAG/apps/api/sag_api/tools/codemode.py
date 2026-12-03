@@ -416,6 +416,14 @@ class ExecuteCodeTool(Tool):
             # 2) Zero prior commits or open proposals in this run
             # 3) Zero untrusted operational/document data fetched before staging (prompt-injection defense)
             # 4) Allowlisted safe_write policy AND explicit tool-matched user intent
+            is_meeting_voice = getattr(ctx, "channel_profile", None) == "meeting_voice"
+            voice_allows_auto_commit = (
+                not is_meeting_voice
+                or (
+                    local_staged[0]["name"] == "continuum_save_work_report_draft"
+                    and local_staged[0]["args"].get("submit") is not True
+                )
+            )
             can_auto_commit = (
                 len(local_staged) == 1
                 and len(ctx.staged_writes) == 1
@@ -423,6 +431,7 @@ class ExecuteCodeTool(Tool):
                 and ctx.pending_proposal is None
                 and not had_untrusted_reads
                 and local_staged[0]["policy"] == "safe_write"
+                and voice_allows_auto_commit
                 and has_explicit_write_intent(ctx.user_query, local_staged[0]["name"])
             )
             summary = _build_proposal_summary(local_staged)
