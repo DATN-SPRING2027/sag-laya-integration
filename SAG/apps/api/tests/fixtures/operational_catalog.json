@@ -1,0 +1,1786 @@
+{
+  "hash": "9e3474107abee2e2",
+  "tools": [
+    {
+      "name": "continuum_get_context",
+      "summary": "Return the authenticated Continuum actor, active organization ID, roles, and MCP API key…",
+      "description": "Return the authenticated Continuum actor, active organization ID, roles, and MCP API key scope grant.",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "read_only": true,
+      "destructive": false,
+      "write_policy": "read",
+      "required_scope": "READ_ONLY",
+      "output_hint": "{actor: {id, email, name, organizationId, roles}, mcpGrant, server}"
+    },
+    {
+      "name": "continuum_list_projects",
+      "summary": "List projects visible to the authenticated user in the current organization (filtered to…",
+      "description": "List projects visible to the authenticated user in the current organization (filtered to allowedProjectIds if scoped).",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "page": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 1
+          },
+          "pageSize": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 20
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ACTIVE",
+              "ARCHIVED"
+            ]
+          },
+          "q": {
+            "type": "string",
+            "maxLength": 120,
+            "description": "Optional search term matching project name or code."
+          }
+        },
+        "additionalProperties": false
+      },
+      "read_only": true,
+      "destructive": false,
+      "write_policy": "read",
+      "required_scope": "READ_ONLY",
+      "output_hint": "{data: [{id, name, code, status, visibility, activeMemberCount, effectiveLeaderCount}], pagination: {page, pageSize, totalItems, totalPages}}"
+    },
+    {
+      "name": "continuum_get_project",
+      "summary": "Fetch detailed metadata for a single Continuum project",
+      "description": "Fetch detailed metadata for a single Continuum project.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          }
+        },
+        "required": [
+          "projectId"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": true,
+      "destructive": false,
+      "write_policy": "read",
+      "required_scope": "READ_ONLY",
+      "output_hint": "{id, name, code, description, status, visibility, activeMemberCount, leaders: [{userId, fullName, email}], memberPreviews}"
+    },
+    {
+      "name": "continuum_list_project_members",
+      "summary": "List project members and designated project leaders for an accessible project",
+      "description": "List project members and designated project leaders for an accessible project.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 1
+          },
+          "pageSize": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 50
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ACTIVE",
+              "INACTIVE"
+            ],
+            "default": "ACTIVE"
+          },
+          "search": {
+            "type": "string",
+            "maxLength": 120
+          }
+        },
+        "required": [
+          "projectId"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": true,
+      "destructive": false,
+      "write_policy": "read",
+      "required_scope": "READ_ONLY",
+      "output_hint": "{projectId, leaders: [{userId, fullName, email, role, status}], members: [{id, userId, status, joinedAt, user: {id, fullName, email}}], pagination: {page, pageSize, totalItems, totalPages}}"
+    },
+    {
+      "name": "continuum_update_project",
+      "summary": "Update project name, description, or visibility (PRIVATE/PUBLIC)",
+      "description": "Update project name, description, or visibility (PRIVATE/PUBLIC). Requires FULL_OPERATIONS scope and live project.update / project.visibility.manage permissions.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 2000
+          },
+          "visibility": {
+            "type": "string",
+            "enum": [
+              "PRIVATE",
+              "PUBLIC"
+            ]
+          }
+        },
+        "required": [
+          "projectId"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": false,
+      "destructive": false,
+      "write_policy": "confirm",
+      "required_scope": "FULL_OPERATIONS",
+      "output_hint": "{staged: True, ref: str, tool: str, policy: str, args: dict}"
+    },
+    {
+      "name": "continuum_manage_project_members",
+      "summary": "Discover member/leader candidates or add/remove members and assign/change/revoke project…",
+      "description": "Discover member/leader candidates or add/remove members and assign/change/revoke project leaders. Requires FULL_OPERATIONS scope and live project access permissions.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "LIST_CANDIDATES",
+              "LIST_LEADER_CANDIDATES",
+              "ADD_MEMBER",
+              "REMOVE_MEMBER",
+              "ASSIGN_LEADER",
+              "CHANGE_LEADER",
+              "REVOKE_LEADER"
+            ]
+          },
+          "userId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "MEMBER",
+              "TEAM_LEADER"
+            ]
+          },
+          "membershipId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "previousUserId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "nextUserId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "search": {
+            "type": "string",
+            "maxLength": 254
+          }
+        },
+        "required": [
+          "projectId",
+          "action"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": false,
+      "destructive": false,
+      "write_policy": "confirm",
+      "required_scope": "FULL_OPERATIONS",
+      "output_hint": "LIST_CANDIDATES|LIST_LEADER_CANDIDATES (search by email) -> {data: [{userId, fullName, email}]}; writes -> {staged, ref, tool, policy, args}"
+    },
+    {
+      "name": "continuum_list_tasks",
+      "summary": "List tasks in a project with optional filters for status, priority, type, assignee, sprin…",
+      "description": "List tasks in a project with optional filters for status, priority, type, assignee, sprint, parent task, due dates, and text search.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 50
+          },
+          "afterId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "cursor": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "status": {
+            "type": "string",
+            "description": "Single or comma-separated statuses: TODO, IN_PROGRESS, IN_REVIEW, BLOCKED, DONE, CANCELLED."
+          },
+          "priority": {
+            "type": "string",
+            "description": "Single or comma-separated priorities: LOW, MEDIUM, HIGH."
+          },
+          "type": {
+            "type": "string",
+            "description": "Single or comma-separated types: TASK, BUG, STORY."
+          },
+          "assigneeId": {
+            "type": "string",
+            "pattern": "^(?:me|none|unassigned|[a-fA-F0-9]{24})$",
+            "description": "24-hex user ID, \"me\", \"none\", or \"unassigned\"."
+          },
+          "parentId": {
+            "type": "string",
+            "description": "24-hex parent task ID or \"none\" for top-level tasks."
+          },
+          "sprintId": {
+            "type": "string",
+            "pattern": "^(?:none|backlog|[a-fA-F0-9]{24})$",
+            "description": "24-hex sprint ID, \"none\", or \"backlog\"."
+          },
+          "dueFrom": {
+            "type": "string",
+            "description": "ISO-8601 date-time lower bound."
+          },
+          "dueTo": {
+            "type": "string",
+            "description": "ISO-8601 date-time upper bound."
+          },
+          "q": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 100
+          }
+        },
+        "required": [
+          "projectId"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": true,
+      "destructive": false,
+      "write_policy": "read",
+      "required_scope": "READ_ONLY",
+      "output_hint": "{items: [{id, key, title, status(TODO|IN_PROGRESS|IN_REVIEW|BLOCKED|DONE|CANCELLED), priority, type, assigneeId, sprintId, dueDate}], nextAfterId: str|None, nextCursor: str|None}"
+    },
+    {
+      "name": "continuum_get_task",
+      "summary": "Retrieve full details, checklist steps, ETag, and optional comments/history for a single…",
+      "description": "Retrieve full details, checklist steps, ETag, and optional comments/history for a single task.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "taskId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "includeComments": {
+            "type": "boolean",
+            "default": false
+          },
+          "includeHistory": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "required": [
+          "projectId",
+          "taskId"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": true,
+      "destructive": false,
+      "write_policy": "read",
+      "required_scope": "READ_ONLY",
+      "output_hint": "{id, key, title, description, type, status, priority, assigneeId, sprintId, dueDate, labels, steps, subtaskCounts, version, etag?, comments?: {items, nextAfterId}, history?: {data, pagination}}"
+    },
+    {
+      "name": "continuum_get_project_task_summary",
+      "summary": "Get aggregated task counts by status, priority, overdue state, and assignee workload for…",
+      "description": "Get aggregated task counts by status, priority, overdue state, and assignee workload for a project.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          }
+        },
+        "required": [
+          "projectId"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": true,
+      "destructive": false,
+      "write_policy": "read",
+      "required_scope": "READ_ONLY",
+      "output_hint": "{asOf, total, overdue, unassignedOpen, dueNext7Days, completedLast7Days, createdLast7Days, byStatus: [{key(TODO|IN_PROGRESS|IN_REVIEW|BLOCKED|DONE|CANCELLED), count}], byPriority: [{key, count}], byType: [{key, count}], byAssignee: [{key, count}], openByAssignee: [{key, count}]}"
+    },
+    {
+      "name": "continuum_list_sprints",
+      "summary": "List sprints and sprint task counters for a project",
+      "description": "List sprints and sprint task counters for a project.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "PLANNED",
+              "ACTIVE",
+              "COMPLETED"
+            ]
+          }
+        },
+        "required": [
+          "projectId"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": true,
+      "destructive": false,
+      "write_policy": "read",
+      "required_scope": "READ_ONLY",
+      "output_hint": "{items: [{id, name, status(PLANNED|ACTIVE|COMPLETED), startDate, endDate, counts: {totalTasks, doneTasks, inProgressTasks, todoTasks}}]}"
+    },
+    {
+      "name": "continuum_create_task",
+      "summary": "Create a new task, bug, story, or subtask inside a Continuum project",
+      "description": "Create a new task, bug, story, or subtask inside a Continuum project.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 20000
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "TASK",
+              "BUG",
+              "STORY"
+            ],
+            "default": "TASK"
+          },
+          "priority": {
+            "type": "string",
+            "enum": [
+              "LOW",
+              "MEDIUM",
+              "HIGH"
+            ],
+            "default": "MEDIUM"
+          },
+          "assigneeId": {
+            "oneOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-fA-F0-9]{24}$",
+                "description": "24-character hexadecimal Continuum identifier."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "parentId": {
+            "oneOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-fA-F0-9]{24}$",
+                "description": "24-character hexadecimal Continuum identifier."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sprintId": {
+            "oneOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-fA-F0-9]{24}$",
+                "description": "24-character hexadecimal Continuum identifier."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "dueDate": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "startDate": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "labels": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 40
+            }
+          },
+          "steps": {
+            "type": "array",
+            "maxItems": 50,
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "maxLength": 64
+                },
+                "text": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 500
+                },
+                "done": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "text",
+                "done"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "idempotencyKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "projectId",
+          "title"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": false,
+      "destructive": false,
+      "write_policy": "safe_write",
+      "required_scope": "READ_WRITE",
+      "output_hint": "{staged: True, ref: str, tool: str, policy: str, args: dict}"
+    },
+    {
+      "name": "continuum_update_task",
+      "summary": "Update mutable task fields (title, description, priority, assigneeId, sprintId, dates, la…",
+      "description": "Update mutable task fields (title, description, priority, assigneeId, sprintId, dates, labels, steps). Automatically resolves current ETag when ifMatch is omitted.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "taskId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "ifMatch": {
+            "type": "string",
+            "description": "Optional strong ETag (\"task:<id>:<version>\"). Fetched automatically when omitted."
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 20000
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "TASK",
+              "BUG",
+              "STORY"
+            ]
+          },
+          "priority": {
+            "type": "string",
+            "enum": [
+              "LOW",
+              "MEDIUM",
+              "HIGH"
+            ]
+          },
+          "assigneeId": {
+            "oneOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-fA-F0-9]{24}$",
+                "description": "24-character hexadecimal Continuum identifier."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "parentId": {
+            "oneOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-fA-F0-9]{24}$",
+                "description": "24-character hexadecimal Continuum identifier."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sprintId": {
+            "oneOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-fA-F0-9]{24}$",
+                "description": "24-character hexadecimal Continuum identifier."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "dueDate": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "startDate": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "labels": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 40
+            }
+          },
+          "steps": {
+            "type": "array",
+            "maxItems": 50,
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "maxLength": 64
+                },
+                "text": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 500
+                },
+                "done": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "text",
+                "done"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "projectId",
+          "taskId"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": false,
+      "destructive": false,
+      "write_policy": "confirm",
+      "required_scope": "READ_WRITE",
+      "output_hint": "{staged: True, ref: str, tool: str, policy: str, args: dict}"
+    },
+    {
+      "name": "continuum_transition_task",
+      "summary": "Transition a task to a new workflow status (TODO, IN_PROGRESS, IN_REVIEW, BLOCKED, DONE,…",
+      "description": "Transition a task to a new workflow status (TODO, IN_PROGRESS, IN_REVIEW, BLOCKED, DONE, CANCELLED). Automatically resolves ETag if ifMatch is omitted.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "taskId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "toStatus": {
+            "type": "string",
+            "enum": [
+              "TODO",
+              "IN_PROGRESS",
+              "IN_REVIEW",
+              "BLOCKED",
+              "DONE",
+              "CANCELLED"
+            ]
+          },
+          "fromStatus": {
+            "type": "string",
+            "enum": [
+              "TODO",
+              "IN_PROGRESS",
+              "IN_REVIEW",
+              "BLOCKED",
+              "DONE",
+              "CANCELLED"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 500,
+            "description": "Required (min 5 chars) when transitioning to BLOCKED or CANCELLED or reopening from DONE."
+          },
+          "ifMatch": {
+            "type": "string"
+          },
+          "idempotencyKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "projectId",
+          "taskId",
+          "toStatus"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": false,
+      "destructive": false,
+      "write_policy": "confirm",
+      "required_scope": "READ_WRITE",
+      "output_hint": "{staged: True, ref: str, tool: str, policy: str, args: dict}"
+    },
+    {
+      "name": "continuum_add_task_comment",
+      "summary": "Post a comment on a project task",
+      "description": "Post a comment on a project task.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "taskId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "body": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 5000
+          },
+          "idempotencyKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "projectId",
+          "taskId",
+          "body"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": false,
+      "destructive": false,
+      "write_policy": "safe_write",
+      "required_scope": "READ_WRITE",
+      "output_hint": "{staged: True, ref: str, tool: str, policy: str, args: dict}"
+    },
+    {
+      "name": "continuum_list_work_notes",
+      "summary": "List structured engineering work notes across a project or specific task",
+      "description": "List structured engineering work notes across a project or specific task.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "taskId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "authorId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "reviewStatus": {
+            "type": "string",
+            "enum": [
+              "PENDING_REVIEW",
+              "APPROVED",
+              "CHANGES_REQUESTED",
+              "REJECTED"
+            ]
+          },
+          "search": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "sort": {
+            "type": "string",
+            "enum": [
+              "recent",
+              "oldest"
+            ],
+            "default": "recent"
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 1
+          },
+          "pageSize": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 20
+          }
+        },
+        "required": [
+          "projectId"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": true,
+      "destructive": false,
+      "write_policy": "read",
+      "required_scope": "READ_ONLY",
+      "output_hint": "{data: [{id, taskId, taskKey, taskTitle, authorId, authorName, title, reviewStatus(PENDING_REVIEW|APPROVED|CHANGES_REQUESTED|REJECTED), contentMarkdown?, accomplishments, approach, reason, createdAt}], pagination: {page, pageSize, totalItems, totalPages}}"
+    },
+    {
+      "name": "continuum_get_work_note",
+      "summary": "Fetch a single task work note and its SAG sync/review state",
+      "description": "Fetch a single task work note and its SAG sync/review state.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "noteId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "taskId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          }
+        },
+        "required": [
+          "projectId",
+          "noteId"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": true,
+      "destructive": false,
+      "write_policy": "read",
+      "required_scope": "READ_ONLY",
+      "output_hint": "{id, taskId, taskKey, authorId, authorName, title, reviewStatus(PENDING_REVIEW|APPROVED|CHANGES_REQUESTED|REJECTED), contentMarkdown?, accomplishments, approach, reason, reviewComment?}"
+    },
+    {
+      "name": "continuum_create_work_note",
+      "summary": "Capture a structured task work note (accomplishments, approach, engineering rationale) li…",
+      "description": "Capture a structured task work note (accomplishments, approach, engineering rationale) linked to a task.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "taskId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "accomplishments": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 10000
+          },
+          "approach": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 10000
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 10000
+          },
+          "autoApprove": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "projectId",
+          "taskId",
+          "title",
+          "accomplishments",
+          "approach",
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": false,
+      "destructive": false,
+      "write_policy": "safe_write",
+      "required_scope": "READ_WRITE",
+      "output_hint": "{staged: True, ref: str, tool: str, policy: str, args: dict}"
+    },
+    {
+      "name": "continuum_review_work_note",
+      "summary": "Approve, request changes on, or reject a submitted task work note (APPROVE auto-queues SA…",
+      "description": "Approve, request changes on, or reject a submitted task work note (APPROVE auto-queues SAG sync). Requires FULL_OPERATIONS scope and reviewer permission.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "noteId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "APPROVE",
+              "REQUEST_CHANGES",
+              "REJECT"
+            ]
+          },
+          "comment": {
+            "type": "string",
+            "maxLength": 2000,
+            "description": "Optional for APPROVE; required when action is REQUEST_CHANGES or REJECT."
+          }
+        },
+        "required": [
+          "projectId",
+          "noteId",
+          "action"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": false,
+      "destructive": false,
+      "write_policy": "confirm",
+      "required_scope": "FULL_OPERATIONS",
+      "output_hint": "{staged: True, ref: str, tool: str, policy: str, args: dict}"
+    },
+    {
+      "name": "continuum_list_documents",
+      "summary": "List project documents and their governance/knowledge status",
+      "description": "List project documents and their governance/knowledge status.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 1
+          },
+          "pageSize": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 20
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "DRAFT",
+              "PENDING_REVIEW",
+              "APPROVED",
+              "CHANGES_REQUESTED",
+              "REJECTED",
+              "ARCHIVED"
+            ]
+          }
+        },
+        "required": [
+          "projectId"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": true,
+      "destructive": false,
+      "write_policy": "read",
+      "required_scope": "READ_ONLY",
+      "output_hint": "{data: [{id, title, type, version, status(DRAFT|PENDING_REVIEW|APPROVED|CHANGES_REQUESTED|REJECTED|ARCHIVED), updatedAt}], pagination: {page, pageSize, totalItems, totalPages}}"
+    },
+    {
+      "name": "continuum_get_document",
+      "summary": "Fetch full details, Markdown content, file metadata, review history, and live SAG knowled…",
+      "description": "Fetch full details, Markdown content, file metadata, review history, and live SAG knowledge status for a single project document.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "documentId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "includeKnowledgeStatus": {
+            "type": "boolean",
+            "default": true
+          }
+        },
+        "required": [
+          "projectId",
+          "documentId"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": true,
+      "destructive": false,
+      "write_policy": "read",
+      "required_scope": "READ_ONLY",
+      "output_hint": "{id, title, type, version, status(DRAFT|PENDING_REVIEW|APPROVED|CHANGES_REQUESTED|REJECTED|ARCHIVED), content, knowledgeStatus?: {status, searchReady, knowledgeReady, progress}}"
+    },
+    {
+      "name": "continuum_create_document",
+      "summary": "Create a Markdown/text project document (and optionally submit it for review)",
+      "description": "Create a Markdown/text project document (and optionally submit it for review). Requires FULL_OPERATIONS scope.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 2000
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "MVP",
+              "DATABASE_DESIGN",
+              "RSR",
+              "ARCHITECTURE",
+              "API_SPECIFICATION",
+              "RESEARCH",
+              "REQUIREMENT",
+              "DESIGN",
+              "TECHNICAL_SPECIFICATION",
+              "OTHER"
+            ]
+          },
+          "content": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100000
+          },
+          "submitForReview": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "required": [
+          "projectId",
+          "title",
+          "type",
+          "content"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": false,
+      "destructive": false,
+      "write_policy": "confirm",
+      "required_scope": "FULL_OPERATIONS",
+      "output_hint": "{staged: True, ref: str, tool: str, policy: str, args: dict}"
+    },
+    {
+      "name": "continuum_review_document",
+      "summary": "Govern a project document across its full lifecycle: UPDATE_DRAFT, SUBMIT, COMMENT, APPRO…",
+      "description": "Govern a project document across its full lifecycle: UPDATE_DRAFT, SUBMIT, COMMENT, APPROVE, REQUEST_CHANGES, REJECT, ARCHIVE, SYNC_KNOWLEDGE, or KNOWLEDGE_CONTROL (PAUSE/RESUME/REPROCESS/REVOKE in SAG). Requires FULL_OPERATIONS scope.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "documentId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "UPDATE_DRAFT",
+              "SUBMIT",
+              "COMMENT",
+              "APPROVE",
+              "REQUEST_CHANGES",
+              "REJECT",
+              "ARCHIVE",
+              "SYNC_KNOWLEDGE",
+              "KNOWLEDGE_CONTROL"
+            ]
+          },
+          "comment": {
+            "type": "string",
+            "maxLength": 2000,
+            "description": "Required for COMMENT, REQUEST_CHANGES, REJECT; optional for APPROVE."
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 2000
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "MVP",
+              "DATABASE_DESIGN",
+              "RSR",
+              "ARCHITECTURE",
+              "API_SPECIFICATION",
+              "RESEARCH",
+              "REQUIREMENT",
+              "DESIGN",
+              "TECHNICAL_SPECIFICATION",
+              "OTHER"
+            ]
+          },
+          "content": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100000
+          },
+          "knowledgeAction": {
+            "type": "string",
+            "enum": [
+              "PAUSE",
+              "RESUME",
+              "REPROCESS",
+              "REVOKE"
+            ]
+          }
+        },
+        "required": [
+          "projectId",
+          "documentId",
+          "action"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": false,
+      "destructive": false,
+      "write_policy": "confirm",
+      "required_scope": "FULL_OPERATIONS",
+      "output_hint": "{staged: True, ref: str, tool: str, policy: str, args: dict}"
+    },
+    {
+      "name": "continuum_list_work_reports",
+      "summary": "List periodic member or leader work reports in a project",
+      "description": "List periodic member or leader work reports in a project.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 1
+          },
+          "pageSize": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 20
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "DRAFT",
+              "PENDING_REVIEW",
+              "APPROVED",
+              "CHANGES_REQUESTED",
+              "REJECTED",
+              "OVERDUE"
+            ]
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "MEMBER",
+              "LEADER"
+            ],
+            "default": "MEMBER"
+          }
+        },
+        "required": [
+          "projectId"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": true,
+      "destructive": false,
+      "write_policy": "read",
+      "required_scope": "READ_ONLY",
+      "output_hint": "{data: [{id, memberId, memberName, reportScope, frequency, status(DRAFT|PENDING_REVIEW|APPROVED|CHANGES_REQUESTED|REJECTED|OVERDUE), periodStart, periodEnd, dueAt, contentMarkdown?, accomplishments, blockers, nextSteps}], scope, summary, currentPeriod, roster, pagination: {page, pageSize, totalItems, totalPages}}"
+    },
+    {
+      "name": "continuum_save_work_report_draft",
+      "summary": "Save the current or specified work report draft (READ_WRITE), and optionally submit it fo…",
+      "description": "Save the current or specified work report draft (READ_WRITE), and optionally submit it for review when submit=true (requires FULL_OPERATIONS).",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "reportId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "MEMBER",
+              "LEADER"
+            ],
+            "default": "MEMBER"
+          },
+          "accomplishments": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 10000
+          },
+          "approach": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 10000
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 10000
+          },
+          "blockers": {
+            "type": "string",
+            "maxLength": 5000
+          },
+          "nextSteps": {
+            "type": "string",
+            "maxLength": 5000
+          },
+          "documentIds": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+              "type": "string",
+              "pattern": "^[a-fA-F0-9]{24}$",
+              "description": "24-character hexadecimal Continuum identifier."
+            }
+          },
+          "submit": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true, immediately submits the saved draft for review (requires FULL_OPERATIONS scope)."
+          }
+        },
+        "required": [
+          "projectId",
+          "accomplishments",
+          "approach",
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": false,
+      "destructive": false,
+      "write_policy": "safe_write",
+      "required_scope": "READ_WRITE",
+      "output_hint": "{staged: True, ref: str, tool: str, policy: str, args: dict}"
+    },
+    {
+      "name": "continuum_review_work_report",
+      "summary": "Approve, request changes on, or reject a submitted periodic work report",
+      "description": "Approve, request changes on, or reject a submitted periodic work report. Requires FULL_OPERATIONS scope and live leader/manager review authority.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "reportId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "APPROVE",
+              "REQUEST_CHANGES",
+              "REJECT"
+            ]
+          },
+          "comment": {
+            "type": "string",
+            "maxLength": 2000,
+            "description": "Optional for APPROVE; required when action is REQUEST_CHANGES or REJECT."
+          }
+        },
+        "required": [
+          "projectId",
+          "reportId",
+          "action"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": false,
+      "destructive": false,
+      "write_policy": "confirm",
+      "required_scope": "FULL_OPERATIONS",
+      "output_hint": "{staged: True, ref: str, tool: str, policy: str, args: dict}"
+    },
+    {
+      "name": "continuum_list_handovers",
+      "summary": "List knowledge handover packages in a project",
+      "description": "List knowledge handover packages in a project.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "participantRole": {
+            "type": "string",
+            "enum": [
+              "DEPARTING",
+              "SUCCESSOR"
+            ]
+          },
+          "cursor": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 20
+          }
+        },
+        "required": [
+          "projectId"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": true,
+      "destructive": false,
+      "write_policy": "read",
+      "required_scope": "READ_ONLY",
+      "output_hint": "{data: [{id, title, status(OPEN|COMPLETED|CANCELLED), departingUserId, assignedLeaderId, successorUserId, overdue, targetCompletionDate}], nextCursor: str|None}"
+    },
+    {
+      "name": "continuum_get_handover",
+      "summary": "Fetch full details, published revision items, readiness status, capabilities, and ETag of…",
+      "description": "Fetch full details, published revision items, readiness status, capabilities, and ETag of a handover package.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "handoverId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          }
+        },
+        "required": [
+          "projectId",
+          "handoverId"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": true,
+      "destructive": false,
+      "write_policy": "read",
+      "required_scope": "READ_ONLY",
+      "output_hint": "{handover: {id, title, status(OPEN|COMPLETED|CANCELLED), departingUserId, assignedLeaderId, successorUserId, overdue, targetCompletionDate}, publishedRevision: {id, number, items}|None, capabilities, requiredPendingCount, canComplete, participantView?, taskTransfer?, etag?}"
+    },
+    {
+      "name": "continuum_preview_departing_handover",
+      "summary": "Preview unfinished tasks and eligible knowledge sources (work notes, documents, reports)…",
+      "description": "Preview unfinished tasks and eligible knowledge sources (work notes, documents, reports) of a departing project member.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "departingUserId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "handoverId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          }
+        },
+        "required": [
+          "projectId",
+          "departingUserId"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": true,
+      "destructive": false,
+      "write_policy": "read",
+      "required_scope": "READ_ONLY",
+      "output_hint": "{departingUserId, projectId, relatedProjects, tasks: [{id, key, title, status, priority, assigneeId}], sources: [{kind, id, version, title, summary}]}"
+    },
+    {
+      "name": "continuum_create_and_bundle_handover",
+      "summary": "Create a project knowledge handover package (with teamId=null) and optionally auto-bundle…",
+      "description": "Create a project knowledge handover package (with teamId=null) and optionally auto-bundle & publish tasks and knowledge sources.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "departingUserId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "assignedLeaderId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "successorUserId": {
+            "oneOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-fA-F0-9]{24}$",
+                "description": "24-character hexadecimal Continuum identifier."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "targetCompletionDate": {
+            "type": "string",
+            "description": "ISO-8601 target completion date-time."
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "taskIds": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "type": "string",
+              "pattern": "^[a-fA-F0-9]{24}$",
+              "description": "24-character hexadecimal Continuum identifier."
+            }
+          },
+          "selectedSources": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "TASK_NOTE",
+                    "PROJECT_DOCUMENT",
+                    "WORK_REPORT",
+                    "KNOWLEDGE_OBJECT"
+                  ]
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200
+                },
+                "version": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200
+                }
+              },
+              "required": [
+                "kind",
+                "id",
+                "version"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "publishImmediately": {
+            "type": "boolean",
+            "default": false
+          },
+          "idempotencyKey": {
+            "type": "string",
+            "maxLength": 64
+          }
+        },
+        "required": [
+          "projectId",
+          "departingUserId",
+          "assignedLeaderId",
+          "targetCompletionDate",
+          "title"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": false,
+      "destructive": false,
+      "write_policy": "confirm",
+      "required_scope": "FULL_OPERATIONS",
+      "output_hint": "{staged: True, ref: str, tool: str, policy: str, args: dict}"
+    },
+    {
+      "name": "continuum_act_on_handover",
+      "summary": "Execute a lifecycle operation on an existing handover (AUTO_BUNDLE, QUICK_TRANSFER_TASKS,…",
+      "description": "Execute a lifecycle operation on an existing handover (AUTO_BUNDLE, QUICK_TRANSFER_TASKS, QUICK_ACCEPT, COMPLETE, CANCEL). Automatically resolves ETag when ifMatch is omitted.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "handoverId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "AUTO_BUNDLE",
+              "QUICK_TRANSFER_TASKS",
+              "QUICK_ACCEPT",
+              "COMPLETE",
+              "CANCEL"
+            ]
+          },
+          "ifMatch": {
+            "type": "string"
+          },
+          "idempotencyKey": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "taskIds": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "type": "string",
+              "pattern": "^[a-fA-F0-9]{24}$",
+              "description": "24-character hexadecimal Continuum identifier."
+            }
+          },
+          "selectedSources": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "TASK_NOTE",
+                    "PROJECT_DOCUMENT",
+                    "WORK_REPORT",
+                    "KNOWLEDGE_OBJECT"
+                  ]
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200
+                },
+                "version": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200
+                }
+              },
+              "required": [
+                "kind",
+                "id",
+                "version"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "note": {
+            "type": "string",
+            "maxLength": 2000
+          },
+          "reviewNote": {
+            "type": "string",
+            "maxLength": 2000
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 2000
+          },
+          "revisionId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "assignmentVersion": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "projectId",
+          "handoverId",
+          "action"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": false,
+      "destructive": true,
+      "write_policy": "confirm",
+      "required_scope": "FULL_OPERATIONS",
+      "output_hint": "{staged: True, ref: str, tool: str, policy: str, args: dict}"
+    },
+    {
+      "name": "continuum_notifications",
+      "summary": "List notifications or unread count (READ_ONLY), or mark notifications as read (MARK_READ…",
+      "description": "List notifications or unread count (READ_ONLY), or mark notifications as read (MARK_READ / MARK_ALL_READ requires READ_WRITE).",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "LIST",
+              "UNREAD_COUNT",
+              "MARK_READ",
+              "MARK_ALL_READ"
+            ]
+          },
+          "notificationId": {
+            "type": "string",
+            "pattern": "^[a-fA-F0-9]{24}$",
+            "description": "24-character hexadecimal Continuum identifier."
+          },
+          "unreadOnly": {
+            "type": "boolean"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50
+          },
+          "cursor": {
+            "type": "string",
+            "maxLength": 256
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "additionalProperties": false
+      },
+      "read_only": false,
+      "destructive": false,
+      "write_policy": "confirm",
+      "required_scope": "READ_ONLY",
+      "output_hint": "LIST -> {items, nextCursor, unreadCount}; UNREAD_COUNT -> {count}; MARK_READ -> {staged, ref, tool, policy, args}"
+    }
+  ]
+}

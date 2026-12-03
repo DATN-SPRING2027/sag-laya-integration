@@ -37,6 +37,8 @@ dependencies = [
     "tiktoken>=0.7",
     "beautifulsoup4>=4.12",
     "markdownify>=0.13",
+    "pydantic-monty==1.7.0",
+    "msgpack>=1.1,<2",
 ]
 
 [project.optional-dependencies]

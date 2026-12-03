@@ -241,11 +241,33 @@ class Settings(BaseSettings):
     llm_extra_body: dict | None = None
     # ── Cognitive Brain (OODA + Hierarchical Tools + Surgical Repair) ───────
     cognitive_max_ooda_iterations: int = Field(default=2, ge=1, le=4)
-    # Default 0 (live smoke showed enable_thinking=True adds ~22s on Qwen3-8B; opt-in via env)
-    cognitive_thinking_budget: int = Field(default=0, ge=0, le=4096)
+    cognitive_gear2_max_turns: int = Field(default=4, ge=1, le=8)
+    # Bounded interleaved thinking budget for Gear 2 turns on Qwen3.5-35B-A3B (0 disables thinking)
+    cognitive_thinking_budget: int = Field(default=512, ge=0, le=4096)
     cognitive_stream_verified_mode: Literal[
         "buffered_with_progress", "progressive_then_verify"
-    ] = "buffered_with_progress"
+    ] = "progressive_then_verify"
+    cognitive_deterministic_audit_gate_enabled: bool = True
+
+    # ── Operational CodeMode Plane (pydantic-monty + local MsgPack IPC) ────
+    operational_plane_enabled: bool = False
+    operational_ipc_transport: Literal["uds", "tcp_loopback"] = "uds"
+    operational_ipc_socket_path: str = "/run/continuum/ops.sock"
+    operational_ipc_host: str = "127.0.0.1"
+    operational_ipc_port: int = Field(default=18940, ge=1, le=65535)
+    operational_ipc_timeout_seconds: float = Field(default=5.0, ge=0.5, le=60.0)
+    operational_ipc_max_frame_bytes: int = Field(default=1_048_576, ge=4096, le=4_194_304)
+    operational_ipc_batch_window_ms: float = Field(default=1.0, ge=0.0, le=50.0)
+    codemode_max_memory_mb: int = Field(default=32, ge=4, le=256)
+    codemode_max_feed_seconds: float = Field(default=2.0, ge=0.2, le=30.0)
+    codemode_max_suspensions: int = Field(default=20, ge=1, le=100)
+    codemode_max_recursion_depth: int = Field(default=64, ge=8, le=256)
+    codemode_max_output_bytes: int = Field(default=16_384, ge=512, le=131_072)
+    codemode_pool_min_processes: int = Field(default=1, ge=1, le=8)
+    codemode_pool_max_processes: int = Field(default=4, ge=1, le=16)
+    codemode_pool_pre_warm: int = Field(default=2, ge=0, le=8)
+    codemode_pool_max_checkouts_per_worker: int = Field(default=1, ge=1, le=100)
+    codemode_request_timeout_seconds: float = Field(default=30.0, ge=1.0, le=120.0)
     llm_effective_context_window: int | None = Field(default=None, ge=2048, le=2_000_000)
     # Optional role-specific model overrides (default None = reuse llm_model at zero extra cost)
     llm_reasoner_model: str | None = None
@@ -703,6 +725,25 @@ class Settings(BaseSettings):
         if self.decision_provider == "llm":
             return self.llm_api_key
         return None
+
+    @model_validator(mode="after")
+    def _validate_operational_ipc_config(self) -> Settings:
+        if not self.operational_plane_enabled:
+            return self
+        if self.operational_ipc_transport == "uds":
+            if not (self.operational_ipc_socket_path or "").strip():
+                raise ValueError("SAG_OPERATIONAL_IPC_SOCKET_PATH is required when transport=uds")
+        elif self.operational_ipc_transport == "tcp_loopback":
+            if self.environment == "prod":
+                raise ValueError(
+                    "SAG_OPERATIONAL_IPC_TRANSPORT=tcp_loopback is forbidden in prod; use uds"
+                )
+            host = (self.operational_ipc_host or "").strip()
+            if host not in {"127.0.0.1", "localhost", "::1"}:
+                raise ValueError(
+                    f"SAG_OPERATIONAL_IPC_HOST must be a loopback address, got {host!r}"
+                )
+        return self
 
     @property
     def mineru_configured(self) -> bool:
