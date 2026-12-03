@@ -417,6 +417,22 @@ class OperationalIpcClient:
             payload["writes_override"] = writes_override
         return await self._request(payload)
 
+    async def cancel_proposal(
+        self,
+        *,
+        cap: str,
+        proposal_id: str,
+        depth: int = 0,
+    ) -> dict[str, Any]:
+        return await self._request(
+            {
+                "op": "proposals.cancel",
+                "cap": cap,
+                "depth": depth,
+                "proposal_id": proposal_id,
+            }
+        )
+
     async def close(self) -> None:
         self._closed = True
         for timer in list(self._batch_timers.values()):

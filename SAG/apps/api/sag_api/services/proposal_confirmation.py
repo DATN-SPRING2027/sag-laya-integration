@@ -148,6 +148,30 @@ async def resolve_pending_proposal_turn(
     intent = classify_confirmation_reply(user_query)
 
     if intent == "cancel":
+        if cap and ipc_client is not None and proposal_id:
+            cancel_fn = getattr(ipc_client, "cancel_proposal", None)
+            if callable(cancel_fn):
+                try:
+                    await cancel_fn(cap=cap, proposal_id=proposal_id, depth=0)
+                except OperationalIpcError as exc:
+                    if exc.code in {"PROPOSAL_EXPIRED", "PROPOSAL_NOT_FOUND", "PROPOSAL_CANCELLED"}:
+                        pass
+                    elif exc.code == "PROPOSAL_ALREADY_COMMITTED":
+                        return ProposalTurnDecision(
+                            action="failed",
+                            proposal_id=proposal_id,
+                            summary=summary,
+                            error_code=exc.code,
+                            error_message=exc.message,
+                        )
+                    else:
+                        return ProposalTurnDecision(
+                            action="failed",
+                            proposal_id=proposal_id,
+                            summary=summary,
+                            error_code=exc.code,
+                            error_message=exc.message,
+                        )
         return ProposalTurnDecision(action="cancelled", proposal_id=proposal_id, summary=summary)
     if intent == "other":
         return ProposalTurnDecision(action="superseded", proposal_id=proposal_id, summary=summary)
@@ -177,6 +201,14 @@ async def resolve_pending_proposal_turn(
             commit_kwargs["writes_override"] = writes_override
         resp = await ipc_client.commit_proposal(**commit_kwargs)
     except OperationalIpcError as exc:
+        if exc.code == "PROPOSAL_CANCELLED":
+            return ProposalTurnDecision(
+                action="cancelled",
+                proposal_id=proposal_id,
+                summary=summary,
+                error_code=exc.code,
+                error_message=exc.message,
+            )
         if exc.code in {"PROPOSAL_EXPIRED", "PROPOSAL_NOT_FOUND"}:
             return ProposalTurnDecision(
                 action="expired",

@@ -813,6 +813,7 @@ async def regenerate_message(
                     knowledge_only=not web_enabled,
                     principal=principal,
                     run_capability=(request.headers.get("x-continuum-run-capability") or "").strip() or None,
+                    allow_operational_writes=False,
                 )
             ) as events:
                 async for event in events:

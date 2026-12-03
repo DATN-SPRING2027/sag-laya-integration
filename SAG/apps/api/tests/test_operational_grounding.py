@@ -542,3 +542,327 @@ def test_operational_evidence_corpus_includes_only_iso_date_from_fetched_at() ->
     )
     assert ok_sec is False
     assert "47" in bad_sec
+
+
+def test_operational_numeric_checks_exclude_user_question_figures() -> None:
+    """PR #97 P2: leading question 'Are there 80 overdue tasks?' must NOT validate fabricated '80'."""
+    ev = {"R1": '{"overdue": 3}'}
+    question = "Are there 80 overdue tasks?"
+    bad_answer = "There are 80 overdue tasks [R1]."
+
+    ok_op, bad_nums = verify_operational_numeric_claims(
+        answer=bad_answer,
+        operational_evidence_by_ref=ev,
+        query=question,
+        check_all_sentences=True,
+    )
+    assert ok_op is False
+    assert "80" in bad_nums
+
+    pre = run_deterministic_pre_audit(
+        answer=bad_answer,
+        evidence_by_n={},
+        session_evidence_by_ref={},
+        operational_evidence_by_ref=ev,
+        query=question,
+    )
+    assert "80" in pre.suspect_numbers
+
+    # Real tool count (3) passes both checks cleanly.
+    good_answer = "There are 3 overdue tasks [R1]."
+    ok_good, bad_good = verify_operational_numeric_claims(
+        answer=good_answer,
+        operational_evidence_by_ref=ev,
+        query=question,
+        check_all_sentences=True,
+    )
+    assert ok_good is True and bad_good == ()
+    pre_good = run_deterministic_pre_audit(
+        answer=good_answer,
+        evidence_by_n={},
+        session_evidence_by_ref={},
+        operational_evidence_by_ref=ev,
+        query=question,
+    )
+    assert pre_good.suspect_numbers == ()
+
+
+@pytest.mark.asyncio
+async def test_operational_history_rechecks_contributing_project_access() -> None:
+    """PR #97 P1: revoking access to a project hides operational answers & summaries in all-projects history."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from sag_api.core.principal_assertion import VerifiedPrincipal
+    from sag_api.enums import MessageRole, MessageStatus
+    from sag_api.services.agent_domain import filter_messages_for_scope
+
+    proj_a = "660000000000000000000001"
+    proj_b = "660000000000000000000002"
+    msg_a = SimpleNamespace(
+        id="m-a",
+        thread_id="t-all",
+        reply_to_message_id=None,
+        regenerated_from_message_id=None,
+        created_at=None,
+        role=MessageRole.ASSISTANT,
+        content="Project A has 12 overdue tasks [R1].",
+        citations=[
+            {
+                "ref": "R1",
+                "provenance": "operational_live",
+                "tool": "continuum_get_project_task_summary",
+                "project_ids": [proj_a],
+                "operational_scope": "project",
+            }
+        ],
+        attachments=[],
+        steps=[
+            {
+                "kind": "tool",
+                "name": "execute_code",
+                "details": {
+                    "scope": "operational",
+                    "project_ids": [proj_a],
+                    "output_preview": '{"overdue": 12}',
+                },
+            }
+        ],
+        status=MessageStatus.OK,
+        error=None,
+    )
+    msg_b = SimpleNamespace(
+        id="m-b",
+        thread_id="t-all",
+        reply_to_message_id=None,
+        regenerated_from_message_id=None,
+        created_at=None,
+        role=MessageRole.ASSISTANT,
+        content="Project B has 4 tasks [R1].",
+        citations=[
+            {
+                "ref": "R1",
+                "provenance": "operational_live",
+                "tool": "continuum_get_project_task_summary",
+                "project_ids": [proj_b],
+                "operational_scope": "project",
+            }
+        ],
+        attachments=[],
+        steps=[
+            {
+                "kind": "tool",
+                "name": "execute_code",
+                "details": {
+                    "scope": "operational",
+                    "project_ids": [proj_b],
+                    "output_preview": '{"total": 4}',
+                },
+            }
+        ],
+        status=MessageStatus.OK,
+        error=None,
+    )
+    msg_unattributed = SimpleNamespace(
+        id="m-unattr",
+        thread_id="t-all",
+        reply_to_message_id=None,
+        regenerated_from_message_id=None,
+        created_at=None,
+        role=MessageRole.ASSISTANT,
+        content="Legacy unattributed operational answer [R1].",
+        citations=[{"ref": "R1", "provenance": "operational_live", "tool": "continuum_list_tasks"}],
+        attachments=[],
+        steps=[],
+        status=MessageStatus.OK,
+        error=None,
+    )
+
+    principal_only_b = VerifiedPrincipal(
+        subject="u1",
+        organization_id="660000000000000000000099",
+        allowed_project_ids=frozenset({proj_b}),
+        issuer="continuum-be-bff",
+        key_id="k1",
+        token_id="tok1",
+        issued_at=1,
+        expires_at=9999999999,
+        tenant_id="660000000000000000000099",
+        allowed_partition_ids=frozenset({proj_b}),
+        conversation_scope="all",
+    )
+
+    filtered = await filter_messages_for_scope(
+        AsyncMock(),
+        [msg_a, msg_b, msg_unattributed],  # type: ignore[list-item]
+        principal=principal_only_b,
+    )
+    # Revoked Project A answer + its operational summary steps MUST be hidden.
+    assert "hidden" in filtered[0].content.lower()
+    assert filtered[0].citations == []
+    assert filtered[0].steps == []
+    # Still-accessible Project B answer remains visible.
+    assert "Project B has 4 tasks [R1]." in filtered[1].content
+    # Unattributed [R1] fails closed.
+    assert "hidden" in filtered[2].content.lower()
+
+
+@pytest.mark.asyncio
+async def test_regeneration_disables_writes_and_reuses_original_receipt() -> None:
+    """PR #97 P1: 'Try again' MUST be read-only (blocks writes & proposal decisions, rewrites from receipt)."""
+    from sag_api.services.proposal_confirmation import resolve_pending_proposal_turn
+    from sag_api.tools.base import ToolContext
+    from sag_api.tools.codemode import ExecuteCodeTool
+    from sag_api.tools.operational_catalog import OperationalCatalog
+    from sag_api.tools.sandbox import SandboxRunner
+
+    catalog = OperationalCatalog.from_payload(
+        {
+            "hash": "regen-test",
+            "tools": [
+                {
+                    "name": "continuum_create_task",
+                    "summary": "Create task",
+                    "description": "Create a task",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "projectId": {"type": "string"},
+                            "title": {"type": "string"},
+                        },
+                        "required": ["projectId", "title"],
+                    },
+                    "read_only": False,
+                    "destructive": False,
+                    "write_policy": "safe_write",
+                    "required_scope": "READ_WRITE",
+                    "output_hint": "{id, key, title}",
+                }
+            ],
+        }
+    )
+
+    class _RecordingIpc:
+        def __init__(self) -> None:
+            self.created = 0
+            self.committed = 0
+            self.cancelled: list[str] = []
+
+        async def preflight_writes(self, **_kwargs):
+            self.created += 1
+            return {"ok": True, "items": []}
+
+        async def create_proposal(self, **_kwargs):
+            self.created += 1
+            return {"proposal_id": "prop_dup", "expires_at": "2099-01-01T00:00:00Z"}
+
+        async def commit_proposal(self, **_kwargs):
+            self.committed += 1
+            return {"proposal_id": "prop_dup", "already_committed": False, "results": []}
+
+        async def cancel_proposal(self, *, proposal_id: str, **_kwargs):
+            self.cancelled.append(proposal_id)
+            return {"proposal_id": proposal_id, "already_cancelled": False}
+
+    ipc = _RecordingIpc()
+    sandbox = SandboxRunner(min_processes=1, max_processes=1)
+    try:
+        tool = ExecuteCodeTool(catalog=catalog, ipc_client=ipc, sandbox_runner=sandbox)  # type: ignore[arg-type]
+        ctx = ToolContext(
+            engine_manager=None,  # type: ignore[arg-type]
+            run_capability="cap-regen",
+            thread_id="t1",
+            user_query="Create a task Fix login",
+            operational_project_id="660000000000000000000001",
+            allow_operational_writes=False,
+        )
+        res = await tool.invoke(
+            {
+                "code": 'await call_tool("continuum_create_task", {"projectId": "660000000000000000000001", "title": "Fix login"})'
+            },
+            ctx,
+        )
+        parsed = json.loads(res.content)
+        assert parsed["status"] != "ok"
+        assert ipc.created == 0
+        assert ipc.committed == 0
+
+        # Also verify spoken cancel invalidates proposal via IPC cancel_proposal!
+        cancel_dec = await resolve_pending_proposal_turn(
+            user_query="hủy bỏ",
+            pending={"proposal_id": "prop_cancel_1", "summary": "create task"},
+            cap="cap-cancel",
+            ipc_client=ipc,  # type: ignore[arg-type]
+        )
+        assert cancel_dec.action == "cancelled"
+        assert ipc.cancelled == ["prop_cancel_1"]
+
+        # End-to-end generate_stream regeneration ("Try again"): must NOT commit pending proposals
+        # or execute writes, and must regenerate strictly from prior_operational_receipt [R1].
+        plan = AskPlan(
+            query="Create a task Fix login",
+            messages=[
+                {"role": "system", "content": "You are Continuum AI."},
+                {"role": "user", "content": "Create a task Fix login"},
+            ],
+            user_message_id="u-1",
+            regenerated_from_message_id="a-1",
+            read_only_regeneration=True,
+            pending_proposal={"proposal_id": "prop_should_not_commit", "summary": "pending"},
+            prior_operational_receipt={
+                "kind": "operational_write_receipt",
+                "writes": [
+                    {
+                        "proposal_id": "prop_orig",
+                        "write": {
+                            "name": "continuum_create_task",
+                            "args": {"projectId": "660000000000000000000001", "title": "Fix login"},
+                        },
+                        "result": {"ok": True, "key": "BE-99"},
+                    }
+                ],
+                "project_ids": ["660000000000000000000001"],
+                "operational_scope": "project",
+            },
+            route_decision={
+                "coarse_intent": "APPLICATION",
+                "question_scope": "application",
+                "confidence": 0.99,
+                "intent_flags": {"needs_retrieval": False},
+            },
+        )
+        llm = _FakeLLM(
+            [
+                {
+                    "content": "Task BE-99 was already created in the original turn [R1].",
+                }
+            ]
+        )
+        completed = None
+        async for ev in generate_stream(
+            _dummy_session_factory(),
+            plan=plan,
+            agent=SimpleNamespace(id="ag1", name="Test", persona={}, mcp_server_ids=[]),
+            thread_id=None,
+            engine_manager=SimpleNamespace(),  # type: ignore[arg-type]
+            llm=llm,  # type: ignore[arg-type]
+            tool_registry=SimpleNamespace(has=lambda _n: False),  # type: ignore[arg-type]
+            knowledge_only=True,
+            run_capability="cap-regen",
+            operational_catalog=catalog,
+            operational_ipc=ipc,
+            sandbox_runner=sandbox,
+            allow_operational_writes=False,
+        ):
+            if ev.type == EventType.RUN_COMPLETED.value:
+                completed = ev.data["payload"]
+
+        assert completed is not None
+        assert completed["answer_status"] == "answered"
+        assert "BE-99" in completed["output"] and "[R1]" in completed["output"]
+        assert ipc.created == 0
+        assert ipc.committed == 0
+        assert len(llm.calls) == 1
+        assert len(llm.calls[0]["request"].tools) == 0
+    finally:
+        await sandbox.close()

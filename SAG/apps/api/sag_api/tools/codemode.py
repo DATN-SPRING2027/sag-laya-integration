@@ -17,6 +17,45 @@ from sag_api.tools.operational_ipc import OperationalIpcClient, OperationalIpcEr
 from sag_api.tools.sandbox import SandboxRunner, redact_secrets
 
 _MAX_RAW_EVIDENCE_SUMMARY_CHARS = 3000
+_HEX24_ID_RE = re.compile(r"^[a-fA-F0-9]{24}$")
+_ACTOR_PERSONAL_TOOLS = frozenset({"continuum_get_context", "continuum_notifications"})
+
+
+def _collect_hex24(value: Any, out: set[str]) -> None:
+    if isinstance(value, str):
+        candidate = value.strip().lower()
+        if _HEX24_ID_RE.fullmatch(candidate):
+            out.add(candidate)
+
+
+def _extract_operational_project_ids(
+    tool_name: str,
+    args: Mapping[str, Any],
+    raw: Any,
+    default_project_id: str | None = None,
+) -> list[str]:
+    """Collect every Continuum projectId that contributed to an operational tool call."""
+    found: set[str] = set()
+    _collect_hex24(args.get("projectId"), found)
+    if tool_name not in _ACTOR_PERSONAL_TOOLS:
+        _collect_hex24(default_project_id, found)
+    if isinstance(raw, Mapping):
+        _collect_hex24(raw.get("projectId"), found)
+        if tool_name == "continuum_get_project":
+            _collect_hex24(raw.get("id"), found)
+        for container_key in ("data", "items", "relatedProjects", "results"):
+            seq = raw.get(container_key)
+            if isinstance(seq, list):
+                for item in seq:
+                    if not isinstance(item, Mapping):
+                        continue
+                    _collect_hex24(item.get("projectId"), found)
+                    if tool_name == "continuum_list_projects":
+                        _collect_hex24(item.get("id"), found)
+                    nested = item.get("data")
+                    if isinstance(nested, Mapping):
+                        _collect_hex24(nested.get("projectId"), found)
+    return sorted(found)
 
 _DEGRADED_IPC_CODES = frozenset(
     {
@@ -196,6 +235,8 @@ class ExecuteCodeTool(Tool):
         cap = ctx.run_capability
         local_staged: list[dict[str, Any]] = []
         local_refs: list[str] = []
+        local_project_ids: set[str] = set()
+        local_tool_names: set[str] = set()
         ipc_errors: list[OperationalIpcError] = []
         # Track unfollowed pagination tokens (non-intrusive: NEVER mutates tool payloads).
         pending_next_after: dict[tuple[str, str], tuple[str, int]] = {}
@@ -227,6 +268,11 @@ class ExecuteCodeTool(Tool):
                 merged["projectId"] = ctx.operational_project_id
 
             policy = self._catalog.effective_write_policy(tool_name, merged)
+            local_tool_names.add(tool_name)
+            if policy != "read" and not getattr(ctx, "allow_operational_writes", True):
+                raise PermissionError(
+                    f"Tool '{tool_name}' is a write operation and is disabled in read-only regeneration mode."
+                )
             if policy == "read":
                 try:
                     data = await self._ipc.call_read(
@@ -283,6 +329,15 @@ class ExecuteCodeTool(Tool):
 
                 ref = f"R{ctx.next_operational_evidence_index}"
                 ctx.next_operational_evidence_index += 1
+                pids = _extract_operational_project_ids(
+                    tool_name, merged, data, ctx.operational_project_id
+                )
+                local_project_ids.update(pids)
+                op_scope = (
+                    "actor_personal"
+                    if not pids and tool_name in _ACTOR_PERSONAL_TOOLS
+                    else "project"
+                )
                 ctx.operational_evidence[ref] = {
                     "ref": ref,
                     "tool": tool_name,
@@ -290,6 +345,8 @@ class ExecuteCodeTool(Tool):
                     "fetched_at": datetime.now(UTC).isoformat(),
                     "raw": data,
                     "summary": _truncate_json(data),
+                    "project_ids": pids,
+                    "operational_scope": op_scope,
                 }
                 local_refs.append(ref)
                 return data
@@ -458,6 +515,14 @@ class ExecuteCodeTool(Tool):
                         )
                     )
 
+                write_project_ids: set[str] = set()
+                for w in local_staged:
+                    write_project_ids.update(
+                        _extract_operational_project_ids(
+                            w["name"], w["args"], None, ctx.operational_project_id
+                        )
+                    )
+                local_project_ids.update(write_project_ids)
                 if can_auto_commit:
                     commit_resp = await self._ipc.commit_proposal(
                         cap=cap,
@@ -468,12 +533,31 @@ class ExecuteCodeTool(Tool):
                     all_succeeded = isinstance(commit_results, list) and bool(commit_results) and all(
                         isinstance(r, dict) and bool(r.get("ok")) for r in commit_results
                     )
+                    commit_pids = sorted(
+                        write_project_ids
+                        | set(
+                            _extract_operational_project_ids(
+                                local_staged[0]["name"],
+                                local_staged[0]["args"],
+                                commit_resp,
+                                ctx.operational_project_id,
+                            )
+                        )
+                    )
+                    local_project_ids.update(commit_pids)
+                    op_scope = (
+                        "actor_personal"
+                        if not commit_pids and local_staged[0]["name"] in _ACTOR_PERSONAL_TOOLS
+                        else "project"
+                    )
                     if all_succeeded:
                         ctx.committed_writes.append(
                             {
                                 "proposal_id": proposal_id,
                                 "write": local_staged[0],
                                 "result": commit_resp,
+                                "project_ids": commit_pids,
+                                "operational_scope": op_scope,
                             }
                         )
                     ref = f"R{ctx.next_operational_evidence_index}"
@@ -486,6 +570,8 @@ class ExecuteCodeTool(Tool):
                         "raw": commit_resp,
                         "sandbox_output": commit_resp,
                         "summary": _truncate_json(commit_resp),
+                        "project_ids": commit_pids,
+                        "operational_scope": op_scope,
                     }
                     local_refs.append(ref)
                     write_resolution = {
@@ -495,6 +581,13 @@ class ExecuteCodeTool(Tool):
                         "evidence_ref": f"[{ref}]",
                     }
                 else:
+                    prop_pids = sorted(write_project_ids)
+                    prop_scope = (
+                        "actor_personal"
+                        if not prop_pids
+                        and all(w["name"] in _ACTOR_PERSONAL_TOOLS for w in local_staged)
+                        else "project"
+                    )
                     ctx.pending_proposal_id = proposal_id
                     ctx.pending_proposal = {
                         "proposal_id": proposal_id,
@@ -502,6 +595,8 @@ class ExecuteCodeTool(Tool):
                         "summary": summary,
                         "writes": write_payloads,
                         "preflight": preflight_items or [],
+                        "project_ids": prop_pids,
+                        "operational_scope": prop_scope,
                     }
                     write_resolution = {
                         "mode": "awaiting_user_confirmation",
@@ -573,14 +668,28 @@ class ExecuteCodeTool(Tool):
                 "provenance": "operational_live",
                 "tool": ctx.operational_evidence[r]["tool"],
                 "fetched_at": ctx.operational_evidence[r]["fetched_at"],
+                "project_ids": list(ctx.operational_evidence[r].get("project_ids") or []),
+                "operational_scope": ctx.operational_evidence[r].get("operational_scope") or "project",
             }
             for r in local_refs
             if r in ctx.operational_evidence
         ]
+        call_scope = (
+            "actor_personal"
+            if not local_project_ids
+            and bool(local_tool_names)
+            and local_tool_names.issubset(_ACTOR_PERSONAL_TOOLS)
+            else "project"
+        )
         return ToolResult(
             content=json.dumps(response_payload, ensure_ascii=False, default=str),
             citations=[],
-            data={"operational_citations": citations_meta, **response_payload},
+            data={
+                "operational_citations": citations_meta,
+                "project_ids": sorted(local_project_ids),
+                "operational_scope": call_scope,
+                **response_payload,
+            },
         )
 
 

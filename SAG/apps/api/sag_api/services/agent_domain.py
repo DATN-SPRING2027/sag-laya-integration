@@ -961,6 +961,108 @@ def _message_source_ids(message: Message) -> set[str] | None:
     return source_ids
 
 
+def _message_operational_project_ids(message: Message) -> tuple[bool, set[str] | None]:
+    """Return `(has_operational_evidence, contributing_project_ids_or_none)`.
+
+    Fails closed (`(True, None)`) whenever an operational `[R#]` citation or operational
+    trace step lacks explicit `project_ids` (unless explicitly marked `actor_personal`),
+    preventing revoked-project operational data or summaries from leaking in all-projects
+    chat history.
+    """
+    has_operational = False
+    project_ids: set[str] = set()
+
+    def _collect_ids(raw_ids: Any) -> bool:
+        if not isinstance(raw_ids, list) or not raw_ids:
+            return False
+        added = 0
+        for item in raw_ids:
+            if not isinstance(item, str) or not item.strip():
+                return False
+            project_ids.add(item.strip().lower())
+            added += 1
+        return added > 0
+
+    citations = message.citations if message.citations is not None else []
+    if isinstance(citations, list):
+        for citation in citations:
+            if not isinstance(citation, dict):
+                continue
+            ref = citation.get("ref")
+            is_op_citation = (
+                citation.get("provenance") == "operational_live"
+                or (
+                    isinstance(ref, str)
+                    and ref.upper().startswith("R")
+                    and ref[1:].isdigit()
+                    and not citation.get("document_id")
+                    and not citation.get("chunk_id")
+                )
+            )
+            if not is_op_citation:
+                continue
+            has_operational = True
+            if _collect_ids(citation.get("project_ids")):
+                continue
+            single_pid = citation.get("project_id")
+            if isinstance(single_pid, str) and single_pid.strip():
+                project_ids.add(single_pid.strip().lower())
+                continue
+            if citation.get("operational_scope") == "actor_personal":
+                continue
+            return (True, None)
+
+    steps = getattr(message, "steps", None)
+    if isinstance(steps, list):
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            kind = step.get("kind")
+            details = step.get("details")
+            is_op_step = (
+                kind in {"operational_proposal", "operational_write_receipt"}
+                or (kind == "tool" and step.get("name") == "execute_code")
+                or (isinstance(details, dict) and details.get("scope") == "operational")
+            )
+            if not is_op_step:
+                continue
+            has_operational = True
+            attributed = _collect_ids(step.get("project_ids"))
+            if not attributed and isinstance(details, dict):
+                attributed = _collect_ids(details.get("project_ids"))
+            if not attributed and isinstance(step.get("writes"), list):
+                write_pids: list[str] = []
+                for item in step["writes"]:
+                    if not isinstance(item, dict):
+                        continue
+                    if isinstance(item.get("project_ids"), list):
+                        write_pids.extend(
+                            str(pid).strip().lower()
+                            for pid in item["project_ids"]
+                            if isinstance(pid, str) and pid.strip()
+                        )
+                    args_map = item.get("args")
+                    if not isinstance(args_map, dict) and isinstance(item.get("write"), dict):
+                        args_map = item["write"].get("args")
+                    if isinstance(args_map, dict) and isinstance(args_map.get("projectId"), str):
+                        pid = args_map["projectId"].strip().lower()
+                        if pid:
+                            write_pids.append(pid)
+                if write_pids:
+                    project_ids.update(write_pids)
+                    attributed = True
+            if attributed:
+                continue
+            op_scope = step.get("operational_scope") or (
+                details.get("operational_scope") if isinstance(details, dict) else None
+            )
+            if op_scope == "actor_personal":
+                continue
+            return (True, None)
+
+    return (has_operational, project_ids)
+
+
 def _message_has_verifiable_evidence(message: Message) -> bool:
     citations = message.citations if isinstance(message.citations, list) else []
     for citation in citations:
@@ -1020,12 +1122,23 @@ async def filter_messages_for_scope(
             ).all()
         )
     verified_message_ids: set[str] = set()
+    allowed_projects = {
+        str(pid).strip().lower()
+        for pid in (principal.allowed_project_ids or ())
+        if isinstance(pid, str) and pid.strip()
+    }
     visible: list[Message] = []
     for message, cited_source_ids in provenance:
         if message.role != MessageRole.ASSISTANT:
             visible.append(message)
             continue
         can_read = cited_source_ids is not None and cited_source_ids.issubset(authorized)
+        if can_read:
+            has_op_ev, op_project_ids = _message_operational_project_ids(message)
+            if has_op_ev and (
+                op_project_ids is None or not op_project_ids.issubset(allowed_projects)
+            ):
+                can_read = False
         if can_read and _message_has_verifiable_evidence(message):
             has_version_or_step_ref = any(
                 isinstance(c, dict) and (c.get("document_version_id") or c.get("chunk_id"))
@@ -1198,6 +1311,8 @@ class AskPlan:
     session_citations: list[dict[str, Any]] = field(default_factory=list)
     channel_profile: str | None = None
     pending_proposal: dict[str, Any] | None = None
+    read_only_regeneration: bool = False
+    prior_operational_receipt: dict[str, Any] | None = None
 
 
 async def _resolve_session_history(

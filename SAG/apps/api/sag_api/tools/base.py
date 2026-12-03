@@ -84,6 +84,7 @@ class ToolContext:
     operational_degraded: bool = False
     operational_degraded_reason: str | None = None
     channel_profile: str | None = None
+    allow_operational_writes: bool = True
 
 
 @dataclass

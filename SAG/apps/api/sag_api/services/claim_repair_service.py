@@ -174,8 +174,9 @@ def run_deterministic_pre_audit(
         combined_evidence_parts.extend(evidence_meta_by_n.values())
     combined_evidence_parts.extend(session_evidence_by_ref.values())
     combined_evidence_parts.extend(op_map.values())
-    if query:
-        combined_evidence_parts.append(query)
+    # Never include user-supplied `query` figures in the evidence corpus; otherwise a
+    # leading question like "Are there 80 overdue tasks?" would validate a fabricated "80".
+    del query
     combined_evidence = "\n".join(combined_evidence_parts)
     evidence_compact = re.sub(r"\s+", "", combined_evidence)
 
@@ -184,14 +185,33 @@ def run_deterministic_pre_audit(
     suspect: list[str] = []
     if combined_evidence.strip():
         seen_num: set[str] = set()
-        for m in _SIGNIFICANT_NUM_RE.finditer(text_no_cites):
-            raw_num = m.group(0).strip()
-            if raw_num in seen_num:
-                continue
-            seen_num.add(raw_num)
-            variants = _normalize_number_variants(raw_num)
-            if not any(v in combined_evidence or v in evidence_compact for v in variants):
-                suspect.append(raw_num)
+        if op_map:
+            text_for_op_nums = _LIST_ENUM_PREFIX_RE.sub("", text_no_cites)
+            for m in _ALL_NUM_TOKEN_RE.finditer(text_for_op_nums):
+                full_tok = m.group(0).strip()
+                if not full_tok or full_tok in seen_num:
+                    continue
+                seen_num.add(full_tok)
+                has_pct = full_tok.endswith("%")
+                raw_num = full_tok.rstrip("%").strip()
+                if not raw_num:
+                    continue
+                if _number_matches_passage_boundary(raw_num, has_pct, combined_evidence):
+                    continue
+                if has_pct and _pct_derived_from_corpus(raw_num, combined_evidence):
+                    continue
+                if raw_num in {"0", "0.0", "0.00"} and _SPARSE_COLLECTION_RE.search(combined_evidence):
+                    continue
+                suspect.append(full_tok)
+        else:
+            for m in _SIGNIFICANT_NUM_RE.finditer(text_no_cites):
+                raw_num = m.group(0).strip()
+                if raw_num in seen_num:
+                    continue
+                seen_num.add(raw_num)
+                variants = _normalize_number_variants(raw_num)
+                if not any(v in combined_evidence or v in evidence_compact for v in variants):
+                    suspect.append(raw_num)
 
     sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split((answer or "").strip()) if s.strip()]
     absence_count = 0
@@ -299,11 +319,11 @@ def verify_operational_numeric_claims(
     all_cited_refs = [r for r in _extract_bracket_refs(answer or "", "R") if r in op_map]
     if not all_cited_refs:
         return (False, ("missing_operational_citations",))
-    # Verify figures against all real operational evidence fetched in this run (tools inside one
-    # execute_code script return a merged sandbox dict, so a sentence citing [R1] may summarize
-    # real fields fetched by [R2]/[R3] in the same execution). Fabricated numbers not present in
-    # any fetched operational record are still strictly rejected.
-    union_corpus = "\n".join([*op_map.values(), query or ""])
+    # Verify figures strictly against real operational evidence fetched in this run (never
+    # include user-supplied `query` figures, so leading questions like "Are there 80 overdue
+    # tasks?" cannot validate a hallucinated "80" when tool results say 3).
+    del query
+    union_corpus = "\n".join(op_map.values())
 
     sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split((answer or "").strip()) if s.strip()]
     unmatched: list[str] = []

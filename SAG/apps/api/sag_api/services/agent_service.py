@@ -808,6 +808,12 @@ def _finalize_operational_citations(
                 "tool": str(rec.get("tool") or ""),
                 "fetched_at": str(rec.get("fetched_at") or ""),
                 "summary": str(rec.get("summary") or ""),
+                "project_ids": [
+                    str(pid).strip().lower()
+                    for pid in (rec.get("project_ids") or [])
+                    if isinstance(pid, str) and pid.strip()
+                ],
+                "operational_scope": str(rec.get("operational_scope") or "project"),
             }
 
     used_refs: list[str] = []
@@ -1592,6 +1598,18 @@ def _adapt_tool(
             ]
         elif host_tool.meta.name in _WEB_TOOLS:
             details["scope"] = "internet"
+        elif host_tool.meta.name == "execute_code":
+            details["scope"] = "operational"
+            op_pids = result.data.get("project_ids")
+            if isinstance(op_pids, list):
+                details["project_ids"] = [
+                    str(pid).strip().lower()
+                    for pid in op_pids
+                    if isinstance(pid, str) and pid.strip()
+                ]
+            op_scope = result.data.get("operational_scope")
+            if isinstance(op_scope, str) and op_scope:
+                details["operational_scope"] = op_scope
         if matches:
             details["matches"] = matches
         elif result.content:
@@ -2316,6 +2334,7 @@ async def generate_stream(
     operational_catalog: Any | None = None,
     operational_ipc: Any | None = None,
     sandbox_runner: Any | None = None,
+    allow_operational_writes: bool = True,
 ) -> AsyncIterator[AgentStreamEvent]:
     """Run one request and expose the SDK event contract to the host transport."""
 
@@ -2490,17 +2509,80 @@ async def generate_stream(
             or ("missing_run_capability" if not run_capability else "operational_plane_unavailable")
         )
 
+    # Read-only regeneration ("Try again") MUST NEVER execute operational writes or
+    # decide pending proposals; regenerate strictly from any prior operational receipt
+    # or read-only operational lookups.
+    is_read_only_regeneration = bool(
+        not allow_operational_writes
+        or getattr(plan, "read_only_regeneration", False)
+        or getattr(plan, "regenerated_from_message_id", None)
+    )
+    prior_receipt = getattr(plan, "prior_operational_receipt", None)
+
+    operational_project_id: str | None = None
+    if principal is not None and len(principal.allowed_project_ids) == 1:
+        operational_project_id = next(iter(principal.allowed_project_ids))
+
     # Host-side confirmation gate for pending operational proposals (NEVER model-invocable).
     committed_proposal_note: str | None = None
     committed_proposal_evidence: dict[str, Any] | None = None
+    if is_read_only_regeneration and isinstance(prior_receipt, Mapping):
+        receipt_pids = [
+            str(pid).strip().lower()
+            for pid in (prior_receipt.get("project_ids") or [])
+            if isinstance(pid, str) and pid.strip()
+        ]
+        if not receipt_pids and operational_project_id:
+            receipt_pids = [operational_project_id.lower()]
+        receipt_scope = str(prior_receipt.get("operational_scope") or "project")
+        receipt_summary = json.dumps(prior_receipt, ensure_ascii=False, default=str)[:2400]
+        committed_proposal_evidence = {
+            "ref": "R1",
+            "tool": str(prior_receipt.get("kind") or "operational_write_receipt"),
+            "args": {},
+            "fetched_at": datetime.now(UTC).isoformat(),
+            "raw": dict(prior_receipt),
+            "sandbox_output": dict(prior_receipt),
+            "summary": receipt_summary,
+            "project_ids": receipt_pids,
+            "operational_scope": receipt_scope,
+        }
+        committed_proposal_note = (
+            "Đây là lượt tạo lại câu trả lời ở chế độ CHỈ ĐỌC (Try again). "
+            "Thao tác vận hành gốc đã được ghi nhận trước đó và KHÔNG được thực thi lại. "
+            f"Biên nhận thao tác gốc [R1]: {receipt_summary}. "
+            "Hãy diễn đạt lại câu trả lời rõ ràng cho người dùng dựa hoàn toàn trên biên nhận [R1]; "
+            "không gọi công cụ và không tạo lại bản ghi mới."
+        )
+        trace.append(
+            {
+                "kind": str(prior_receipt.get("kind") or "operational_write_receipt"),
+                **{k: v for k, v in prior_receipt.items() if k != "kind"},
+                "project_ids": receipt_pids,
+                "operational_scope": receipt_scope,
+            }
+        )
+
     explicit_pending = getattr(plan, "pending_proposal", None)
-    if op_plane_wanted and (thread_id is not None or explicit_pending is not None):
+    if (
+        not is_read_only_regeneration
+        and op_plane_wanted
+        and (thread_id is not None or explicit_pending is not None)
+    ):
         pending_prop = (
             dict(explicit_pending)
             if isinstance(explicit_pending, Mapping) and explicit_pending.get("proposal_id")
             else (await find_latest_pending_proposal(session_factory, thread_id) if thread_id is not None else None)
         )
         if pending_prop is not None:
+            pending_pids = [
+                str(pid).strip().lower()
+                for pid in (pending_prop.get("project_ids") or [])
+                if isinstance(pid, str) and pid.strip()
+            ]
+            if not pending_pids and operational_project_id:
+                pending_pids = [operational_project_id.lower()]
+            pending_scope = str(pending_prop.get("operational_scope") or "project")
             prop_decision = await resolve_pending_proposal_turn(
                 user_query=plan.query,
                 pending=pending_prop,
@@ -2514,6 +2596,8 @@ async def generate_stream(
                     "status": prop_decision.action,
                     "summary": prop_decision.summary,
                     "already_committed": prop_decision.already_committed,
+                    "project_ids": pending_pids,
+                    "operational_scope": pending_scope,
                     **(
                         {"results": list(prop_decision.results)}
                         if prop_decision.results is not None
@@ -2610,6 +2694,8 @@ async def generate_stream(
                     "raw": commit_raw,
                     "sandbox_output": commit_raw,
                     "summary": json.dumps(commit_raw, ensure_ascii=False, default=str)[:2000],
+                    "project_ids": pending_pids,
+                    "operational_scope": pending_scope,
                 }
                 committed_proposal_note = (
                     "Host đã thực thi thành công đề xuất thao tác theo xác nhận tường minh của người dùng "
@@ -2650,9 +2736,6 @@ async def generate_stream(
     )
     if evidence_capture is not None:
         evidence_capture.record_source_scope(len(sources))
-    operational_project_id: str | None = None
-    if principal is not None and len(principal.allowed_project_ids) == 1:
-        operational_project_id = next(iter(principal.allowed_project_ids))
 
     host_context = HostToolContext(
         engine_manager=engine_manager,
@@ -2667,6 +2750,7 @@ async def generate_stream(
         user_query=plan.query,
         operational_project_id=operational_project_id,
         channel_profile=getattr(plan, "channel_profile", None),
+        allow_operational_writes=not is_read_only_regeneration,
     )
     if committed_proposal_evidence is not None:
         host_context.operational_evidence["R1"] = committed_proposal_evidence
@@ -3224,6 +3308,9 @@ async def generate_stream(
                             overall_degraded_reason or host_context.operational_degraded_reason or "operational_degraded"
                         )
                     if host_context.pending_proposal is not None:
+                        prop_pids = list(host_context.pending_proposal.get("project_ids") or [])
+                        if not prop_pids and operational_project_id:
+                            prop_pids = [operational_project_id.lower()]
                         trace.append(
                             {
                                 "kind": "operational_proposal",
@@ -3233,13 +3320,36 @@ async def generate_stream(
                                 "summary": host_context.pending_proposal.get("summary"),
                                 "writes": list(host_context.pending_proposal.get("writes") or []),
                                 "preflight": list(host_context.pending_proposal.get("preflight") or []),
+                                "project_ids": prop_pids,
+                                "operational_scope": host_context.pending_proposal.get("operational_scope") or "project",
                             }
                         )
                     if host_context.committed_writes:
+                        commit_pids = sorted(
+                            {
+                                str(pid).strip().lower()
+                                for cw in host_context.committed_writes
+                                for pid in (cw.get("project_ids") or [])
+                                if isinstance(pid, str) and pid.strip()
+                            }
+                        )
+                        if not commit_pids and operational_project_id:
+                            commit_pids = [operational_project_id.lower()]
+                        commit_scope = (
+                            "actor_personal"
+                            if not commit_pids
+                            and all(
+                                cw.get("operational_scope") == "actor_personal"
+                                for cw in host_context.committed_writes
+                            )
+                            else "project"
+                        )
                         trace.append(
                             {
                                 "kind": "operational_write_receipt",
                                 "writes": list(host_context.committed_writes),
+                                "project_ids": commit_pids,
+                                "operational_scope": commit_scope,
                             }
                         )
 
@@ -3390,10 +3500,16 @@ async def generate_stream(
                     ):
                         if committed_proposal_evidence is not None:
                             cr = committed_proposal_evidence["raw"]
-                            canonical_answer = (
-                                f"Đã thực thi đề xuất thao tác ({cr['succeeded_count']}/{cr['write_count']} "
-                                f"thao tác thành công, mã đề xuất `{cr['proposal_id']}`) [R1]."
-                            )
+                            if "succeeded_count" in cr and "write_count" in cr:
+                                canonical_answer = (
+                                    f"Đã thực thi đề xuất thao tác ({cr['succeeded_count']}/{cr['write_count']} "
+                                    f"thao tác thành công, mã đề xuất `{cr.get('proposal_id', '')}`) [R1]."
+                                )
+                            else:
+                                canonical_answer = (
+                                    "Thao tác vận hành gốc đã được ghi nhận trước đó và không thực thi lại "
+                                    "khi tạo lại câu trả lời [R1]."
+                                )
                             canonical_answer, used_operational_citations, has_operational_claim = (
                                 _finalize_operational_citations(
                                     canonical_answer, host_context.operational_evidence
@@ -3611,10 +3727,16 @@ async def generate_stream(
                                 }
                             elif committed_proposal_evidence is not None:
                                 cr = committed_proposal_evidence["raw"]
-                                canonical_answer = (
-                                    f"Đã thực thi đề xuất thao tác ({cr['succeeded_count']}/{cr['write_count']} "
-                                    f"thao tác thành công, mã đề xuất `{cr['proposal_id']}`) [R1]."
-                                )
+                                if "succeeded_count" in cr and "write_count" in cr:
+                                    canonical_answer = (
+                                        f"Đã thực thi đề xuất thao tác ({cr['succeeded_count']}/{cr['write_count']} "
+                                        f"thao tác thành công, mã đề xuất `{cr.get('proposal_id', '')}`) [R1]."
+                                    )
+                                else:
+                                    canonical_answer = (
+                                        "Thao tác vận hành gốc đã được ghi nhận trước đó và không thực thi lại "
+                                        "khi tạo lại câu trả lời [R1]."
+                                    )
                                 canonical_answer, used_operational_citations, _ = (
                                     _finalize_operational_citations(
                                         canonical_answer, host_context.operational_evidence
