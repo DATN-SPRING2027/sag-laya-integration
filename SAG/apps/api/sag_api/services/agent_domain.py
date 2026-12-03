@@ -1196,6 +1196,8 @@ class AskPlan:
     session_audit_trace: dict[str, Any] | None = None
     route_decision: dict[str, Any] | None = None
     session_citations: list[dict[str, Any]] = field(default_factory=list)
+    channel_profile: str | None = None
+    pending_proposal: dict[str, Any] | None = None
 
 
 async def _resolve_session_history(

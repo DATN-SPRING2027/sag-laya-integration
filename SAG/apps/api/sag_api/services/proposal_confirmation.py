@@ -28,24 +28,30 @@ ProposalTurnAction = Literal["committed", "expired", "cancelled", "superseded", 
 
 _MAX_CONFIRMATION_REPLY_CHARS = 64
 
+_SPOKEN_PARTICLE_PREFIX = r"(?:(?:ừm?|ờ|à|vâng|dạ|rồi)\s*,?\s*)*"
+
 _CONFIRM_EXACT_RE = re.compile(
-    r"^(?:"
+    r"^"
+    + _SPOKEN_PARTICLE_PREFIX
+    + r"(?:"
     r"xác\s+nhận|đồng\s+ý|chốt|duyệt|làm\s+đi|thực\s+hiện(?:\s+đi)?|tiếp\s+tục(?:\s+đi)?|"
     r"ok(?:ay|e)?(?:\s+(?:làm\s+đi|thực\s+hiện|đồng\s+ý|xác\s+nhận|nhé|nha|ạ))?|"
     r"đồng\s+ý\s*,?\s*(?:làm\s+đi|thực\s+hiện|xác\s+nhận)|"
     r"xác\s+nhận\s*,?\s*(?:làm\s+đi|thực\s+hiện|đồng\s+ý)|"
     r"confirm(?:ed)?|yes(?:\s*,?\s*(?:please|confirm|proceed|go\s+ahead|do\s+it))?|"
     r"proceed|go\s+ahead|do\s+it|approve(?:d)?"
-    r")(?:\s+(?:nhé|nha|ạ|đi|giúp\s+tôi|giúp\s+mình|please))?[\s!.,?]*$",
+    r")(?:\s+(?:nhé|nha|ạ|đi|đâu|giúp\s+tôi|giúp\s+mình|please))*[\s!.,?]*$",
     re.IGNORECASE,
 )
 
 _CANCEL_EXACT_RE = re.compile(
-    r"^(?:"
-    r"hủy|huỷ|hủy\s+bỏ|huỷ\s+bỏ|không(?:\s+đồng\s+ý|\s+làm|\s+thực\s+hiện)?|"
-    r"thôi(?:\s+bỏ\s+qua|\s+không\s+làm)?|bỏ\s+qua|dừng(?:\s+lại)?|"
+    r"^"
+    + _SPOKEN_PARTICLE_PREFIX
+    + r"(?:"
+    r"hủy|huỷ|hủy\s+bỏ|huỷ\s+bỏ|không(?:\s+đồng\s+ý|\s+làm(?:\s+đâu)?|\s+thực\s+hiện|\s*,?\s*(?:hủy|huỷ|bỏ\s+qua|thôi))?|"
+    r"thôi(?:\s*,?\s*(?:hủy|huỷ|hủy\s+bỏ|huỷ\s+bỏ|bỏ\s+qua|không\s+làm|dừng(?:\s+lại)?))?|bỏ\s+qua|dừng(?:\s+lại)?|"
     r"cancel|abort|no(?:\s*,?\s*(?:thanks|cancel|stop))?|stop|reject|never\s*mind"
-    r")(?:\s+(?:nhé|nha|ạ|đi|please))?[\s!.,?]*$",
+    r")(?:\s+(?:nhé|nha|ạ|đi|đâu|please))*[\s!.,?]*$",
     re.IGNORECASE,
 )
 

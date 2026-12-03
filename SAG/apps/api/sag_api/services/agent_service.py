@@ -223,6 +223,18 @@ async def _initial_tool_choice(
     return "auto"
 
 
+def build_meeting_voice_scene_note() -> str:
+    """Return spoken-Vietnamese output formatting constraint while keeping [R1]/[1]/[S1] intact."""
+    return (
+        "[Meeting Voice Channel — Chế độ Trả lời Giọng nói Phòng họp] "
+        "Bạn đang trả lời trực tiếp bằng giọng nói tiếng Việt tự nhiên trong cuộc họp dự án. "
+        "Trả lời ngắn gọn, đi thẳng vào kết luận trong 2–4 câu súc tích; KHÔNG vẽ bảng Markdown, "
+        "KHÔNG dùng danh sách gạch đầu dòng dài hay khối mã lệnh. "
+        "BẮT BUỘC vẫn giữ nguyên các ký hiệu trích dẫn bằng chứng `[R1]`, `[1]`, `[S1]` trong văn bản trả về "
+        "(bộ chuẩn hóa TTS ở tầng dưới sẽ tự động ẩn các nhãn ngoặc vuông này khi phát âm)."
+    )
+
+
 def _append_current_scene(
     messages: list[dict[str, Any]],
     notes: list[str],
@@ -2481,8 +2493,13 @@ async def generate_stream(
     # Host-side confirmation gate for pending operational proposals (NEVER model-invocable).
     committed_proposal_note: str | None = None
     committed_proposal_evidence: dict[str, Any] | None = None
-    if thread_id is not None and op_plane_wanted:
-        pending_prop = await find_latest_pending_proposal(session_factory, thread_id)
+    explicit_pending = getattr(plan, "pending_proposal", None)
+    if op_plane_wanted and (thread_id is not None or explicit_pending is not None):
+        pending_prop = (
+            dict(explicit_pending)
+            if isinstance(explicit_pending, Mapping) and explicit_pending.get("proposal_id")
+            else (await find_latest_pending_proposal(session_factory, thread_id) if thread_id is not None else None)
+        )
         if pending_prop is not None:
             prop_decision = await resolve_pending_proposal_turn(
                 user_query=plan.query,
@@ -2514,15 +2531,19 @@ async def generate_stream(
                         f"Không thể thực thi đề xuất thao tác ({prop_decision.error_code or 'ERROR'}): "
                         f"{prop_decision.error_message or 'lỗi kết nối hệ thống vận hành'}."
                     )
-                msg_id = await persist_answer(
-                    session_factory,
-                    thread_id,
-                    host_reply,
-                    [],
-                    steps=trace,
-                    prompt_preview=build_prompt_preview(list(plan.messages)),
-                    reply_to_message_id=plan.user_message_id,
-                    regenerated_from_message_id=getattr(plan, "regenerated_from_message_id", None),
+                msg_id = (
+                    await persist_answer(
+                        session_factory,
+                        thread_id,
+                        host_reply,
+                        [],
+                        steps=trace,
+                        prompt_preview=build_prompt_preview(list(plan.messages)),
+                        reply_to_message_id=plan.user_message_id,
+                        regenerated_from_message_id=getattr(plan, "regenerated_from_message_id", None),
+                    )
+                    if thread_id is not None
+                    else None
                 )
                 run_id = uuid4().hex
                 now_iso = datetime.now(UTC).isoformat()
@@ -2844,6 +2865,8 @@ async def generate_stream(
                     "hoặc quyết định đã trao đổi trong phiên chat, được phép trả lời trực tiếp "
                     "dựa trên bằng chứng phiên và giữ nhãn [S1], [S2]."
                 )
+            if getattr(plan, "channel_profile", None) == "meeting_voice":
+                scene_notes.append(build_meeting_voice_scene_note())
             run_messages = _append_current_scene(list(plan.messages), scene_notes)
             # Freeze the actual initial input before the runtime appends model
             # output and tool-result messages. This is the only content the UI
