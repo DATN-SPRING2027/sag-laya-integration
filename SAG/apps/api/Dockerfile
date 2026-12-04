@@ -1,5 +1,5 @@
 # ── builder ──────────────────────────────────────────────────────────────────
-FROM python:3.12-slim AS builder
+FROM python:3.15-slim AS builder
 
 WORKDIR /app
 ENV PYTHONUNBUFFERED=1 \
@@ -21,7 +21,7 @@ COPY sag_agent ./sag_agent
 RUN uv sync --frozen --no-dev --extra postgres
 
 # ── runtime (non-root, no build toolchain) ───────────────────────────────────
-FROM python:3.12-slim AS runtime
+FROM python:3.15-slim AS runtime
 
 WORKDIR /app
 ENV PYTHONUNBUFFERED=1 \
