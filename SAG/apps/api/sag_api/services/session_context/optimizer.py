@@ -5,15 +5,18 @@ and Submodular Context Budget Optimizer for SAG-ECCE.
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections.abc import Sequence
 from typing import Any
 
+from sag_api.core.config import settings
 from sag_api.generation.prompt import estimate_tokens
 from sag_api.services.session_context.extractor import (
     extract_content_terms,
     extract_structural_entities_and_sentences,
     normalize_entity_key,
+    normalize_session_text,
 )
 from sag_api.services.session_context.models import (
     AblationMode,
@@ -41,6 +44,25 @@ EPISTEMIC_TRUST_WEIGHT: dict[EpistemicStatus, float] = {
     "NEGATED": 0.35,
     "SUPERSEDED": 0.15,
 }
+
+
+_DISTINCT_NUMERIC_RE = re.compile(
+    r"\d+(?:[.,:/-]\d+)*(?:%|k|m|b|kb|mb|gb|tb|ms|s|vnd|vnđ|usd|eur)?",
+    flags=re.IGNORECASE,
+)
+
+
+def _extract_numeric_tokens(turns: Sequence[IndexedTurn]) -> set[str]:
+    nums: set[str] = set()
+    for t in turns:
+        normalized = normalize_session_text(t.content).casefold()
+        for match in _DISTINCT_NUMERIC_RE.findall(normalized):
+            nums.add(match)
+    return nums
+
+
+def _extract_entity_keys(turns: Sequence[IndexedTurn]) -> set[str]:
+    return {e.key for t in turns for e in t.entities}
 
 
 def _follow_superseding_chain(index: IncrementalSessionIndex, turn_id: str) -> str:
@@ -129,15 +151,21 @@ def _score_decision_state_view(
         if temporal_mode == "change_lineage":
             if turn.epistemic_status in {"CONFIRMED", "SUPERSEDED", "NEGATED", "OPEN_ISSUE"}:
                 val += 0.40
-        else:
+        elif temporal_mode == "current_effective":
             if turn.epistemic_status == "CONFIRMED" and turn.superseded_by_turn_id is None:
                 val += 0.45
             elif turn.epistemic_status == "OPEN_ISSUE" and turn.superseded_by_turn_id is None:
                 val += 0.20
             elif turn.epistemic_status in {"SUPERSEDED", "NEGATED"}:
                 val = 0.0
-            elif turn.epistemic_status in {"PROPOSED", "CONSIDERING"} and temporal_mode == "current_effective":
+            elif turn.epistemic_status in {"PROPOSED", "CONSIDERING"}:
                 val *= 0.65
+        else:
+            # past_point / atemporal: retain historical & rejected turns with epistemic status
+            if turn.epistemic_status == "CONFIRMED" and turn.superseded_by_turn_id is None:
+                val += 0.35
+            elif turn.epistemic_status in {"SUPERSEDED", "NEGATED", "PROPOSED", "CONSIDERING", "OPEN_ISSUE"}:
+                val += 0.25
 
         scores[turn.turn_id] = max(0.0, val)
     return scores
@@ -308,7 +336,7 @@ async def build_ecce_context_pack(
     route_decision: dict[str, Any] | None = None,
     allowed_turn_ids: set[str] | None = None,
     embedder: Any | None = None,
-    keep_recent_default: int = 8,
+    keep_recent_default: int | None = None,
     legacy_load_limit: int = 200,
 ) -> SessionContextPack:
     """Execute Multi-View Retrieval + Bounded Closure + Submodular Context Optimization."""
@@ -394,15 +422,11 @@ async def build_ecce_context_pack(
             audit_trace=trace,
         )
 
-    # Short session fast-path: if total tokens are tiny (<= min(320, budget // 3)) and <= keep_recent_default turns,
-    # pass verbatim with 0 overhead unless temporal superseding conflict exists.
+    # Short session fast-path (S08-001): pass the full visible thread verbatim whenever it fits
+    # inside budget_tokens and has no superseded conflict requiring epistemic filtering.
     has_superseded = any(t.epistemic_status == "SUPERSEDED" for t in visible_turns)
     total_all_tokens = sum(t.token_count for t in visible_turns)
-    if (
-        len(visible_turns) <= max(2, keep_recent_default // 2)
-        and total_all_tokens <= min(320, max(128, budget_tokens // 3))
-        and not has_superseded
-    ):
+    if total_all_tokens <= budget_tokens and not has_superseded:
         hist_msgs = [{"role": t.role, "content": t.content} for t in visible_turns]
         verbatim_citations = [_build_verbatim_session_citation("S1", visible_turns)]
         trace = ContextAuditTrace(
@@ -434,26 +458,42 @@ async def build_ecce_context_pack(
             audit_trace=trace,
         )
 
-    # Dynamic budget split between Retrieved Evidence and Recent Continuity Turns
-    recent_keep_n = 2 if memory_scope in {"session_history", "hybrid_both", "full_session_audit"} else 4
-    if ablation in {"V1_hybrid", "V2_graph_ppr", "V3_dual_hierarchy"}:
-        recent_keep_n = 2
+    # Dynamic budget split between Retrieved Evidence and Recent Continuity Turns (S08-001)
+    effective_keep_recent = max(
+        0,
+        int(
+            keep_recent_default
+            if keep_recent_default is not None
+            else getattr(settings, "history_keep_recent", 8)
+        ),
+    )
     recent_turns: list[IndexedTurn] = []
     recent_tokens = 0
-    recent_cap = max(64, int(budget_tokens * 0.20))
-    for t in reversed(visible_turns[-recent_keep_n:]):
-        if recent_tokens + t.token_count > recent_cap and recent_turns:
-            break
-        recent_turns.append(t)
-        recent_tokens += t.token_count
-    recent_turns.reverse()
+    recent_budget_ratio = float(getattr(settings, "session_context_recent_budget_ratio", 0.35))
+    recent_cap = max(64, int(budget_tokens * recent_budget_ratio))
+    if effective_keep_recent > 0:
+        recent_pool = [
+            t
+            for t in visible_turns
+            if not (
+                temporal_mode == "current_effective"
+                and ablation in {"V4_closure_temporal", "V5_ecce_full"}
+                and t.epistemic_status == "SUPERSEDED"
+            )
+        ]
+        for t in reversed(recent_pool[-effective_keep_recent:]):
+            if recent_tokens + t.token_count > recent_cap and recent_turns:
+                break
+            recent_turns.append(t)
+            recent_tokens += t.token_count
+        recent_turns.reverse()
     recent_id_set = {t.turn_id for t in recent_turns}
     envelope_overhead = 92
     evidence_budget = max(64, budget_tokens - recent_tokens - envelope_overhead)
 
     allowed_ids = {t.turn_id for t in visible_turns}
     query_embedder = None if index.embedding_mode == "deterministic-ngram-v1" else embedder
-    q_vecs = await embed_texts_with_main_cache([query], embedder=query_embedder)
+    q_vecs = await embed_texts_with_main_cache([query], embedder=query_embedder, is_query=True)
     q_vec = q_vecs[0]
     q_terms = extract_content_terms(query)
     struct_q_mentions, _ = extract_structural_entities_and_sentences("query", 0, query)
@@ -668,9 +708,7 @@ async def build_ecce_context_pack(
             + weights.get("hierarchy", 0.0) * hier_scores.get(tid, 0.0)
             + weights.get("state", 0.0) * state_norm.get(tid, 0.0)
         )
-        if turn.role == "user" and (turn.is_interrogative or turn.content.rstrip().endswith("?")):
-            score *= 0.20
-        if ablation in {"V4_closure_temporal", "V5_ecce_full"} and temporal_mode != "change_lineage":
+        if ablation in {"V4_closure_temporal", "V5_ecce_full"} and temporal_mode == "current_effective":
             if turn.epistemic_status == "SUPERSEDED":
                 score *= 0.25
             elif turn.epistemic_status == "NEGATED":
@@ -696,8 +734,8 @@ async def build_ecce_context_pack(
         turn = index.turns_by_id[tid]
 
         if enable_closure:
-            # 1. Superseding resolution
-            if turn.superseded_by_turn_id and temporal_mode != "change_lineage":
+            # 1. Superseding resolution (strictly current_effective only — S08-003)
+            if turn.superseded_by_turn_id and temporal_mode == "current_effective":
                 latest_id = _follow_superseding_chain(index, tid)
                 if latest_id in allowed_ids and latest_id != tid:
                     rejected.append(
@@ -747,7 +785,11 @@ async def build_ecce_context_pack(
             # Backward neighbor if current turn is short/anaphoric ("Chốt phương án 2 như anh Minh đề xuất")
             if turn.is_anaphoric_or_short and turn.ordinal > 0:
                 prev_t = index.turns[turn.ordinal - 1]
-                prev_ok = prev_t.epistemic_status != "SUPERSEDED" or prev_t.superseded_by_turn_id == tid
+                prev_ok = (
+                    temporal_mode != "current_effective"
+                    or prev_t.epistemic_status != "SUPERSEDED"
+                    or prev_t.superseded_by_turn_id == tid
+                )
                 if prev_t.episode_id == turn.episode_id and prev_t.turn_id in allowed_ids and prev_ok:
                     bundle.insert(0, prev_t.turn_id)
                     closure_reason = "anaphoric_prev_neighbor_closure"
@@ -755,7 +797,7 @@ async def build_ecce_context_pack(
             # Forward neighbor if next turn in same episode is an anaphoric confirmation/reply to this turn
             if turn.ordinal + 1 < len(index.turns):
                 next_t = index.turns[turn.ordinal + 1]
-                next_ok = next_t.epistemic_status != "SUPERSEDED" or temporal_mode == "change_lineage"
+                next_ok = temporal_mode != "current_effective" or next_t.epistemic_status != "SUPERSEDED"
                 if (
                     next_t.episode_id == turn.episode_id
                     and next_t.turn_id in allowed_ids
@@ -785,7 +827,7 @@ async def build_ecce_context_pack(
             if bridge_tid in existing_primaries or bridge_tid in recent_id_set or bridge_tid not in allowed_ids:
                 continue
             b_turn = index.turns_by_id[bridge_tid]
-            if b_turn.superseded_by_turn_id and temporal_mode != "change_lineage":
+            if b_turn.superseded_by_turn_id and temporal_mode == "current_effective":
                 continue
             existing_primaries.add(bridge_tid)
             candidate_bundles.append(
@@ -852,11 +894,19 @@ async def build_ecce_context_pack(
                 )
             )
     else:
-        # V5_ecce_full: Cost-Effective Lazy-Greedy Submodular Maximization
-        lambda_red = 0.45
-        mu_cov = 0.35
+        # V5_ecce_full: Cost-Effective Lazy-Greedy Submodular Maximization (configurable via Settings, S08-005)
+        lambda_red = float(getattr(settings, "session_context_submodular_lambda_red", 0.45))
+        mu_cov = float(getattr(settings, "session_context_submodular_mu_cov", 0.35))
+        red_sim_threshold = float(getattr(settings, "session_context_submodular_red_sim_threshold", 0.86))
+        min_marginal_first = float(getattr(settings, "session_context_submodular_min_marginal_first", 0.08))
+        min_marginal_new_cov = float(getattr(settings, "session_context_submodular_min_marginal_new_cov", 0.22))
+        min_marginal_no_new_cov = float(
+            getattr(settings, "session_context_submodular_min_marginal_no_new_cov", 0.28)
+        )
         alpha_cost = 0.55
         remaining = list(candidate_bundles)
+        selected_numeric_tokens: set[str] = set()
+        selected_entity_keys: set[str] = set()
 
         while remaining and len(selected_groups) < max_groups:
             best_idx = -1
@@ -886,18 +936,28 @@ async def build_ecce_context_pack(
                     )
                     continue
 
-                trust = (
-                    0.95
-                    if temporal_mode == "change_lineage"
-                    else EPISTEMIC_TRUST_WEIGHT.get(eff_status, 0.75)
-                )
+                if temporal_mode == "change_lineage":
+                    trust = 0.95
+                elif temporal_mode != "current_effective" and eff_status in {"SUPERSEDED", "NEGATED"}:
+                    trust = 0.85
+                else:
+                    trust = EPISTEMIC_TRUST_WEIGHT.get(eff_status, 0.75)
                 utility = raw_sc * (0.65 + 0.35 * trust)
                 red_sim = (
                     max(_group_similarity(grp_turns, prev_grp) for prev_grp in selected_turn_objs)
                     if selected_turn_objs
                     else 0.0
                 )
-                if red_sim >= 0.86 and temporal_mode != "change_lineage":
+                cand_nums = _extract_numeric_tokens(grp_turns)
+                cand_ents = _extract_entity_keys(grp_turns)
+                has_distinct_fact = bool(selected_turn_objs) and bool(
+                    (cand_nums - selected_numeric_tokens) or (cand_ents - selected_entity_keys)
+                )
+                if (
+                    red_sim >= red_sim_threshold
+                    and temporal_mode != "change_lineage"
+                    and not has_distinct_fact
+                ):
                     rejected.append(
                         RejectedCandidateTrace(
                             turn_id=prim_id,
@@ -916,9 +976,14 @@ async def build_ecce_context_pack(
                     cand_units |= q_ent_keys & {e.key for e in gt.entities}
                 new_cov = len(cand_units - covered_query_units) / total_query_units
 
-                marginal_val = utility - (lambda_red * red_sim) + (mu_cov * new_cov)
+                eff_red_sim = red_sim * 0.5 if has_distinct_fact else red_sim
+                marginal_val = utility - (lambda_red * eff_red_sim) + (mu_cov * new_cov)
                 # Diminishing-returns stop: once primary evidence is admitted, reject zero-new-coverage filler
-                min_marginal = 0.08 if not selected_groups else (0.22 if new_cov > 0.0 else 0.48)
+                min_marginal = (
+                    min_marginal_first
+                    if not selected_groups
+                    else (min_marginal_new_cov if (new_cov > 0.0 or has_distinct_fact) else min_marginal_no_new_cov)
+                )
                 if marginal_val < min_marginal:
                     rejected.append(
                         RejectedCandidateTrace(
@@ -954,6 +1019,8 @@ async def build_ecce_context_pack(
             admitted_turn_ids.update(new_ids)
             used_ev_tokens += tok_cost
             selected_turn_objs.append(grp_turns)
+            selected_numeric_tokens.update(_extract_numeric_tokens(grp_turns))
+            selected_entity_keys.update(_extract_entity_keys(grp_turns))
             for gt in grp_turns:
                 covered_query_units |= q_terms & gt.content_terms
                 covered_query_units |= q_ent_keys & {e.key for e in gt.entities}

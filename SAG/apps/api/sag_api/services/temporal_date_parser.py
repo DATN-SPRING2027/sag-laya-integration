@@ -134,10 +134,35 @@ _EN_MONTH_YEAR_RE = re.compile(
     rf"(?<![a-z0-9_-])({_EN_MONTH_PATTERN})\.?,? ({_YEAR_PATTERN})(?![a-z0-9_-])",
 )
 
+# Tier 3.5 — Half-Year, Early/Mid-Year, and Fiscal Year expressions
+_VN_HALF_YEAR_RE = re.compile(
+    rf"(?<![a-zà-ỹ0-9_])(?:nửa|nua) (đầu|dau|cuối|cuoi|sau)(?: (?:năm|nam))? ({_YEAR_PATTERN})(?![a-zà-ỹ0-9_/-])",
+)
+_EN_HALF_YEAR_FIRST_RE = re.compile(
+    rf"(?<![a-z0-9_/-])h([12])(?: ?[/.-] ?| ?)({_YEAR_PATTERN})(?![a-z0-9_/-])",
+)
+_EN_YEAR_HALF_RE = re.compile(
+    rf"(?<![a-z0-9_/-])({_YEAR_PATTERN})(?: ?[-/] ?| ?)h([12])(?![a-z0-9_/-])",
+)
+_EN_HALF_WORD_RE = re.compile(
+    rf"(?<![a-z0-9_])(first|1st|second|2nd) half(?: of)? ({_YEAR_PATTERN})(?![a-z0-9_/-])",
+)
+_EARLY_YEAR_RE = re.compile(
+    rf"(?<![a-zà-ỹ0-9_])((?:đầu|dau)(?: (?:năm|nam))?|early|(?:start|beginning) of(?: (?:the )?year)?) "
+    rf"({_YEAR_PATTERN})(?![a-zà-ỹ0-9_/-])",
+)
+_MID_YEAR_RE = re.compile(
+    rf"(?<![a-zà-ỹ0-9_])((?:giữa|giua)(?: (?:năm|nam))? |mid[ -])({_YEAR_PATTERN})(?![a-zà-ỹ0-9_/-])",
+)
+_FISCAL_YEAR_RE = re.compile(
+    rf"(?<![a-z0-9_/-])fy[ -]?({_YEAR_PATTERN})(?![a-z0-9_/-])",
+)
+
 # Tier 4 — Cued Year ONLY (never bare naked 4-digit numbers)
 _CUED_YEAR_RE = re.compile(
     rf"(?<![a-zà-ỹ0-9_])(năm|nam|in|of|during|year|as of|by|until|before|prior to|"
-    rf"trước|truoc|tính đến|tinh den|vào|vao|cuối|cuoi|đầu|dau) ({_YEAR_PATTERN})(?![a-zà-ỹ0-9_/-])",
+    rf"trước|truoc|tính đến|tinh den|vào|vao|cuối|cuoi|từ|tu|since|from|"
+    rf"giai đoạn|giai doan|end of|late) ({_YEAR_PATTERN})(?![a-zà-ỹ0-9_/-])",
 )
 _EXPLICIT_YEAR_CUES = frozenset({"năm", "nam", "year"})
 
@@ -222,6 +247,18 @@ def _quarter_bounds(year: int, quarter: int) -> tuple[datetime, datetime]:
     last_day = calendar.monthrange(year, end_month)[1]
     start = datetime(year, start_month, 1, 0, 0, 0, 0, tzinfo=UTC)
     end = datetime(year, end_month, last_day, 23, 59, 59, 999999, tzinfo=UTC)
+    return start, end
+
+
+def _half_year_bounds(year: int, half: int) -> tuple[datetime, datetime]:
+    if not (_MIN_YEAR <= year <= _MAX_YEAR) or half not in (1, 2):
+        raise ValueError("half-year out of range")
+    if half == 1:
+        start = datetime(year, 1, 1, 0, 0, 0, 0, tzinfo=UTC)
+        end = datetime(year, 6, 30, 23, 59, 59, 999999, tzinfo=UTC)
+    else:
+        start = datetime(year, 7, 1, 0, 0, 0, 0, tzinfo=UTC)
+        end = datetime(year, 12, 31, 23, 59, 59, 999999, tzinfo=UTC)
     return start, end
 
 
@@ -545,6 +582,88 @@ def extract_as_of_datetime(
             if month_num is None:
                 continue
             p_start, p_end = _month_bounds(int(m.group(2)), month_num)
+            return _resolve_boundary(lower_text, start, p_start, p_end)
+
+    # Tier 3.5 — Half-Year, Early/Mid-Year, and Fiscal Year expressions
+    if "nửa " in lower_text or "nua " in lower_text:
+        for m in _VN_HALF_YEAR_RE.finditer(lower_text):
+            start, end = m.span()
+            if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
+                continue
+            if _is_false_positive_match(lower_text, start, end, explicit_calendar_noun=True):
+                continue
+            half = 1 if m.group(1) in ("đầu", "dau") else 2
+            p_start, p_end = _half_year_bounds(int(m.group(2)), half)
+            return _resolve_boundary(lower_text, start, p_start, p_end)
+
+    if "h" in lower_text:
+        for m in _EN_HALF_YEAR_FIRST_RE.finditer(lower_text):
+            start, end = m.span()
+            if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
+                continue
+            if _is_false_positive_match(lower_text, start, end):
+                continue
+            p_start, p_end = _half_year_bounds(int(m.group(2)), int(m.group(1)))
+            return _resolve_boundary(lower_text, start, p_start, p_end)
+
+        for m in _EN_YEAR_HALF_RE.finditer(lower_text):
+            start, end = m.span()
+            if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
+                continue
+            if _is_false_positive_match(lower_text, start, end):
+                continue
+            p_start, p_end = _half_year_bounds(int(m.group(1)), int(m.group(2)))
+            return _resolve_boundary(lower_text, start, p_start, p_end)
+
+        if "half" in lower_text:
+            for m in _EN_HALF_WORD_RE.finditer(lower_text):
+                start, end = m.span()
+                if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
+                    continue
+                if _is_false_positive_match(lower_text, start, end):
+                    continue
+                half = 1 if m.group(1) in ("first", "1st") else 2
+                p_start, p_end = _half_year_bounds(int(m.group(2)), half)
+                return _resolve_boundary(lower_text, start, p_start, p_end)
+
+    if (
+        "đầu " in lower_text
+        or "dau " in lower_text
+        or "early " in lower_text
+        or "start of " in lower_text
+        or "beginning of " in lower_text
+    ):
+        for m in _EARLY_YEAR_RE.finditer(lower_text):
+            start, end = m.span()
+            if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
+                continue
+            cue = m.group(1)
+            is_cal_noun = any(w in cue for w in ("năm", "nam", "year"))
+            if _is_false_positive_match(lower_text, start, end, explicit_calendar_noun=is_cal_noun):
+                continue
+            p_start, p_end = _quarter_bounds(int(m.group(2)), 1)
+            return _resolve_boundary(lower_text, start, p_start, p_end)
+
+    if "giữa " in lower_text or "giua " in lower_text or "mid " in lower_text or "mid-" in lower_text:
+        for m in _MID_YEAR_RE.finditer(lower_text):
+            start, end = m.span()
+            if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
+                continue
+            cue = m.group(1)
+            is_cal_noun = "năm" in cue or "nam" in cue
+            if _is_false_positive_match(lower_text, start, end, explicit_calendar_noun=is_cal_noun):
+                continue
+            p_start, p_end = _month_bounds(int(m.group(2)), 6)
+            return _resolve_boundary(lower_text, start, p_start, p_end)
+
+    if "fy" in lower_text:
+        for m in _FISCAL_YEAR_RE.finditer(lower_text):
+            start, end = m.span()
+            if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
+                continue
+            if _is_false_positive_match(lower_text, start, end):
+                continue
+            p_start, p_end = _year_bounds(int(m.group(1)))
             return _resolve_boundary(lower_text, start, p_start, p_end)
 
     # Tier 4 — Cued Year ONLY

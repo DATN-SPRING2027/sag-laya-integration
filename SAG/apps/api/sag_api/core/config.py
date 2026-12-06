@@ -369,10 +369,16 @@ class Settings(BaseSettings):
     conflict_vector_top_k: int = Field(default=5, ge=1, le=20)
     conflict_vector_min_cosine: float = Field(default=0.72, ge=0.0, le=0.99)
     conflict_vector_max_cosine: float = Field(default=0.995, ge=0.5, le=1.0)
+    # Optional explicit cosine floor for SCOPED_EXCEPTION audit persistence;
+    # when None, falls back directly to conflict_vector_min_cosine (default 0.72).
+    conflict_scoped_exception_min_cosine: float | None = Field(default=None, ge=0.0, le=1.0)
     conflict_auto_supersede_min_confidence: float = Field(default=0.85, ge=0.5, le=1.0)
     conflict_max_pairs_per_version: int = Field(default=50, ge=1, le=500)
     conflict_classifier_batch_size: int = Field(default=8, ge=1, le=20)
     conflict_classifier_timeout_seconds: float = Field(default=20.0, ge=2.0, le=120.0)
+    conflict_classifier_max_text_chars: int = Field(default=1500, ge=200, le=10_000)
+    dedup_semantic_min_cosine: float = Field(default=0.90, ge=0.0, le=1.0)
+    knowledge_gap_question_max_tokens: int = Field(default=320, ge=32, le=2048)
 
     # ── 检索评测 ────────────────────────────────────────────────────────
     # LLM-as-judge 在评测端点/CLI 里默认开启；线上或不想烧 token 时可临时关闭。
@@ -398,6 +404,8 @@ class Settings(BaseSettings):
     universe_planet_radius_min: float = Field(default=42.0, ge=12.0, le=160.0)
     universe_planet_radius_max: float = Field(default=132.0, ge=48.0, le=360.0)
     universe_planet_radius_scale: float = Field(default=22.0, ge=2.0, le=80.0)
+    universe_tree_incremental_max_delta_ratio: float = Field(default=0.15, ge=0.0, le=1.0)
+    universe_tree_incremental_min_delta: int = Field(default=24, ge=1, le=10_000)
 
     # ── Agent 循环 ──────────────────────────────────────────────────────
     agent_max_steps: int = 6  # 工具调用最大轮数（多轮检索的上界）
@@ -436,6 +444,13 @@ class Settings(BaseSettings):
     session_context_qdrant_sync_enabled: bool = True
     session_context_max_messages: int = Field(default=5000, ge=50, le=50000)
     session_context_full_audit_max_batches: int = Field(default=6, ge=1, le=20)
+    session_context_recent_budget_ratio: float = Field(default=0.35, gt=0.05, le=0.80)
+    session_context_submodular_lambda_red: float = Field(default=0.45, ge=0.0, le=2.0)
+    session_context_submodular_mu_cov: float = Field(default=0.35, ge=0.0, le=2.0)
+    session_context_submodular_red_sim_threshold: float = Field(default=0.86, ge=0.5, le=1.0)
+    session_context_submodular_min_marginal_first: float = Field(default=0.08, ge=0.0, le=1.0)
+    session_context_submodular_min_marginal_new_cov: float = Field(default=0.22, ge=0.0, le=1.0)
+    session_context_submodular_min_marginal_no_new_cov: float = Field(default=0.28, ge=0.0, le=1.0)
     # Default disabled: A/B benchmarks prove Kev-4b adds +53.1% retrieval p50 and +31.4% tokens with 0% recall gain.
     decision_provider: Literal["siliconflow", "openai_compatible", "llm", "disabled"] = "disabled"
     decision_base_url: str | None = None

@@ -34,7 +34,10 @@ from sag_api.services.session_context.persistence import (
     resolve_persistence_scope,
     sync_session_index_to_storage,
 )
-from sag_api.services.session_context.substrate import SESSION_INDEX_CACHE
+from sag_api.services.session_context.substrate import (
+    SESSION_INDEX_CACHE,
+    format_query_for_embedding,
+)
 
 _ORIG_SYNC_STORAGE = sync_session_index_to_storage
 
@@ -59,13 +62,35 @@ def bump_project_session_revocation_epoch(project_id: str) -> int:
 class _ConfiguredHttpEmbedder:
     """Lightweight OpenAI/SiliconFlow-compatible HTTP embedder (0 local models)."""
 
-    def __init__(self, *, base_url: str, api_key: str, model: str, timeout: float = 5.0) -> None:
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        model: str,
+        timeout: float = 5.0,
+        dimensions: int | None = None,
+    ) -> None:
         self._endpoint = f"{base_url.rstrip('/')}/embeddings"
         self._api_key = api_key
         self._model = model
         self._timeout = timeout
+        self._dimensions = (
+            int(dimensions)
+            if isinstance(dimensions, int) and not isinstance(dimensions, bool) and dimensions > 0
+            else None
+        )
 
-    async def batch_generate(self, texts: list[str]) -> list[list[float]]:
+    @property
+    def dimensions(self) -> int | None:
+        if self._dimensions is not None:
+            return self._dimensions
+        raw = getattr(settings, "embedding_dimensions", None)
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+            return raw
+        return None
+
+    async def batch_generate(self, texts: list[str], *, is_query: bool = False) -> list[list[float]]:
         if not texts:
             return []
         from sag_api.core.http_client import get_pooled_http_client
@@ -74,10 +99,18 @@ class _ConfiguredHttpEmbedder:
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
         }
+        prepared_texts = (
+            [format_query_for_embedding(t, self) for t in texts]
+            if is_query
+            else texts
+        )
         payload: dict[str, Any] = {
             "model": self._model,
-            "input": texts,
+            "input": prepared_texts,
         }
+        eff_dims = self.dimensions
+        if eff_dims is not None:
+            payload["dimensions"] = eff_dims
         client = get_pooled_http_client("session_embedder", timeout=self._timeout)
         resp = await client.post(self._endpoint, headers=headers, json=payload, timeout=self._timeout)
         resp.raise_for_status()
@@ -101,7 +134,8 @@ def resolve_session_embedder(explicit_embedder: Any | None = None) -> Any | None
         base_url=base_url,
         api_key=api_key,
         model=model,
-        timeout=min(8.0, float(settings.embedding_timeout)),
+        timeout=float(settings.embedding_timeout),
+        dimensions=settings.embedding_dimensions,
     )
 
 

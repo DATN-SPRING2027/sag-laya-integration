@@ -48,11 +48,10 @@ _SINGLE_WORD_STOP_ENTITIES = frozenset(
     }
 )
 _TICKET_ID_RE = re.compile(r"^(pr|adr|rfc|issue|task|bug)\s*#?\s*(\d+)$")
+_VERSION_SUFFIX_RE = re.compile(r"^(.+?)\s+(v?\d+(?:\.\d+)*)$")
 
 _CANONICAL_TECH_SYNONYMS: dict[str, str] = {
     "postgres": "postgresql",
-    "postgresql 16": "postgresql",
-    "postgresql 18": "postgresql",
     "mongo": "mongodb",
     "k8s": "kubernetes",
     "nextjs": "next.js",
@@ -163,7 +162,15 @@ def normalize_entity_key(label: str) -> str:
     if cleaned.startswith("entity:"):
         cleaned = cleaned.removeprefix("entity:").strip()
     cleaned = _TICKET_ID_RE.sub(r"\1-\2", cleaned)
-    cleaned = _CANONICAL_TECH_SYNONYMS.get(cleaned, cleaned)
+    if cleaned in _CANONICAL_TECH_SYNONYMS:
+        cleaned = _CANONICAL_TECH_SYNONYMS[cleaned]
+    else:
+        ver_match = _VERSION_SUFFIX_RE.match(cleaned)
+        if ver_match:
+            base, version = ver_match.group(1), ver_match.group(2)
+            canonical_base = _CANONICAL_TECH_SYNONYMS.get(base)
+            if canonical_base is not None:
+                cleaned = f"{canonical_base} {version}"
     return f"entity:{cleaned}"
 
 
@@ -554,25 +561,37 @@ async def extract_turns_structured_batch(
                         "content": json.dumps({"turns": payload_turns}, ensure_ascii=False),
                     },
                 ]
+                timeout_seconds = max(1.0, float(getattr(settings, "llm_timeout_ms", 60_000)) / 1000.0)
                 try:
                     with token_usage_scope(component="session_extractor"):
                         try:
                             raw_resp = await asyncio.wait_for(
                                 llm.complete(messages, response_format=rf),
-                                timeout=20.0,
+                                timeout=timeout_seconds,
                             )
                         except Exception as inner_exc:
-                            status_code = getattr(inner_exc, "status_code", None)
+                            direct_status = getattr(inner_exc, "status_code", None)
+                            resp_obj = getattr(inner_exc, "response", None)
+                            raw_status = (
+                                direct_status
+                                if direct_status is not None
+                                else getattr(resp_obj, "status_code", None)
+                            )
+                            try:
+                                status_code = int(raw_status) if raw_status is not None else None
+                            except (TypeError, ValueError):
+                                status_code = None
+                            err_summary = str(inner_exc).casefold()
                             if (
                                 settings.llm_structured_output_mode == "auto"
                                 and rf is not None
                                 and rf.get("type") == "json_schema"
                                 and status_code in {400, 422}
-                                and "json_schema" in str(inner_exc).casefold()
+                                and ("json_schema" in err_summary or "response_format" in err_summary)
                             ):
                                 raw_resp = await asyncio.wait_for(
                                     llm.complete(messages, response_format={"type": "json_object"}),
-                                    timeout=20.0,
+                                    timeout=timeout_seconds,
                                 )
                             else:
                                 raise

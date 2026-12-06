@@ -984,7 +984,7 @@ async def test_embedding_signature_drift_recreates_qdrant_and_orphan_reconciler(
             .scalars()
             .all()
         )
-        assert sigs == {"http:BAAI/bge-m3"}
+        assert sigs == {"http:BAAI/bge-m3:d64"}
 
         # 3. Inject 2 orphan Qdrant points and run `reconcile_orphan_session_units`
         valid_count_before = len(qdrant.points[col_name])
@@ -1124,12 +1124,12 @@ async def test_http_model_a_to_http_model_b_drift_with_warm_cache_and_provenance
             .scalars()
             .all()
         )
-        assert sigs_b == {"http:provider/model-B"}
+        assert sigs_b == {"http:provider/model-B:d64"}
         assert qdrant.collections[col_name]["vectors"]["content_vector"]["size"] == 64
         assert len(qdrant.points[col_name]) == 5  # 2 TURN + 2 WINDOW + 1 EPISODE
         for pt in qdrant.points[col_name].values():
             assert len(pt["vector"]["content_vector"]) == 64
-            assert pt["payload"]["embedding_model_signature"] == "http:provider/model-B"
+            assert pt["payload"]["embedding_model_signature"] == "http:provider/model-B:d64"
 
         # 2b. Mismatched-dim Model B2 (`dim=32`) MUST NOT delete the shared 64-d project collection!
         model_b_32 = _CountingHttpModelEmbedder(model="provider/model-B-32", dim=32)
@@ -1178,7 +1178,7 @@ async def test_http_model_a_to_http_model_b_drift_with_warm_cache_and_provenance
             .scalars()
             .all()
         )
-        assert sigs_after_c == {"http:provider/model-B-32"}
+        assert sigs_after_c == {"http:provider/model-B-32:d32"}
         assert qdrant.collections[col_name]["vectors"]["content_vector"]["size"] == 64
 
         # Direct provenance & dimension guard check on `sync_session_index_to_storage`
@@ -1198,7 +1198,7 @@ async def test_http_model_a_to_http_model_b_drift_with_warm_cache_and_provenance
                     owner_key=owner_key,
                     security_partition_ids=("proj-http-ab",),
                 ),
-                embedding_sig="http:provider/model-B",
+                embedding_sig="http:provider/model-B:d64",
                 mode="rebuild",
                 embedder=model_b,
                 qdrant_client=q_client,
