@@ -11607,10 +11607,39 @@
             "type": "string",
             "enum": [
               "meeting_voice",
+              "meeting_private_text",
               "default"
             ],
             "title": "Channel Profile",
             "default": "meeting_voice"
+          },
+          "meeting_title": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Meeting Title"
+          },
+          "participants": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 50,
+            "title": "Participants"
+          },
+          "prior_turns": {
+            "items": {
+              "$ref": "#/components/schemas/MeetingPriorTurnIn"
+            },
+            "type": "array",
+            "maxItems": 12,
+            "title": "Prior Turns"
           },
           "rolling_context": {
             "items": {
@@ -11652,6 +11681,50 @@
           "query"
         ],
         "title": "MeetingJavisAskRequest"
+      },
+      "MeetingPriorTurnIn": {
+        "properties": {
+          "scope": {
+            "type": "string",
+            "enum": [
+              "ROOM",
+              "PRIVATE"
+            ],
+            "title": "Scope",
+            "default": "ROOM"
+          },
+          "speaker_name": {
+            "type": "string",
+            "maxLength": 120,
+            "title": "Speaker Name",
+            "default": "Participant"
+          },
+          "query": {
+            "type": "string",
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Query"
+          },
+          "answer": {
+            "type": "string",
+            "maxLength": 4000,
+            "minLength": 1,
+            "title": "Answer"
+          },
+          "ts_ms": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Ts Ms",
+            "default": 0
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "query",
+          "answer"
+        ],
+        "title": "MeetingPriorTurnIn"
       },
       "MessageItem": {
         "properties": {
