@@ -634,12 +634,23 @@ class AgentRuntime:
             else:
                 pending_ws.append(vis_text)
 
+        async def _emit_reasoning_delta(reason_text: str) -> None:
+            if not reason_text:
+                return
+            reasoning_parts.append(reason_text)
+            await self._emit(
+                handle,
+                EventType.REASONING_DELTA,
+                turn=turn,
+                payload={"role": "assistant", "delta": reason_text},
+            )
+
         async for chunk in agent.model.stream_turn(request, ctx.cancellation):
             ctx.cancellation.raise_if_cancelled()
             if chunk.usage is not None:
                 ctx.usage = ctx.usage.plus(chunk.usage)
             if chunk.reasoning_delta:
-                reasoning_parts.append(chunk.reasoning_delta)
+                await _emit_reasoning_delta(chunk.reasoning_delta)
             if chunk.text_delta:
                 think_buf += chunk.text_delta
                 while think_buf:
@@ -647,7 +658,7 @@ class AgentRuntime:
                     if in_inline_think:
                         end_idx = lower_buf.find("</think>")
                         if end_idx != -1:
-                            reasoning_parts.append(think_buf[:end_idx])
+                            await _emit_reasoning_delta(think_buf[:end_idx])
                             think_buf = think_buf[end_idx + 8 :]
                             in_inline_think = False
                             continue
@@ -658,7 +669,7 @@ class AgentRuntime:
                                 keep = k
                                 break
                         if keep < len(think_buf):
-                            reasoning_parts.append(think_buf[: len(think_buf) - keep])
+                            await _emit_reasoning_delta(think_buf[: len(think_buf) - keep])
                             think_buf = think_buf[len(think_buf) - keep :]
                         break
                     start_idx = lower_buf.find("<think>")
@@ -682,16 +693,17 @@ class AgentRuntime:
 
         if think_buf:
             if in_inline_think:
-                reasoning_parts.append(think_buf)
+                await _emit_reasoning_delta(think_buf)
             else:
                 await _emit_visible_text(think_buf)
 
         duration_ms = int((time.perf_counter() - started) * 1000)
+        full_reasoning = "".join(reasoning_parts).strip()
         assistant = AgentMessage(
             role="assistant",
             content="".join(content),
             tool_calls=tuple(calls.values()),
-            reasoning_content=("".join(reasoning_parts) or None),
+            reasoning_content=(full_reasoning or None),
         )
         ctx.messages.append(assistant)
         await self._emit(
@@ -702,6 +714,7 @@ class AgentRuntime:
                 "message": assistant.to_model_dict(include_reasoning=False),
                 "duration_ms": duration_ms,
                 "has_tool_calls": bool(assistant.tool_calls),
+                **({"thought": full_reasoning} if full_reasoning else {}),
             },
         )
         return assistant, duration_ms

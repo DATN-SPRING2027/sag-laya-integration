@@ -372,3 +372,237 @@ async def test_execute_code_emits_non_intrusive_pagination_warnings_and_clears_w
     assert payload_b["status"] == "ok"
     assert payload_b["result"]["total"] == 2
     assert "pagination_warnings" not in payload_b
+
+
+async def test_execute_code_auto_imports_asyncio_core_signatures_and_room_privacy_guard(
+    catalog: OperationalCatalog, sandbox: SandboxRunner
+) -> None:
+    # 1. Abstract zero-keyword question still receives core workspace tool signatures
+    planned_specs = catalog.select_planning_signatures(
+        "Dự án hiện tại đang làm gì?", project_scoped=True
+    )
+    planned_names = {s.name for s in planned_specs}
+    assert "continuum_get_project" in planned_names
+    assert "continuum_get_project_task_summary" in planned_names
+    assert "continuum_list_tasks" in planned_names
+    assert "continuum_list_project_members" in planned_names
+
+    # 2. `await asyncio.gather(...)` WITHOUT explicit `import asyncio` AND generator `next((...), 0)` both pass Monty type_check=True
+    ipc = _make_ipc_mock()
+    tool = ExecuteCodeTool(catalog=catalog, ipc_client=ipc, sandbox_runner=sandbox)
+    ctx_gather = _make_ctx("Tổng quan dự án")
+    res_gather = await tool.invoke(
+        {
+            "code": (
+                "summary, tasks = await asyncio.gather(\n"
+                '    call_tool("continuum_get_project_task_summary"),\n'
+                '    call_tool("continuum_list_tasks"),\n'
+                ")\n"
+                'first_done = next((t["title"] for t in tasks["items"] if t["status"] == "DONE"), None)\n'
+                '{"total": summary["total"], "fetched": len(tasks["items"]), "first_done": first_done}'
+            )
+        },
+        ctx_gather,
+    )
+    parsed_gather = json.loads(res_gather.content)
+    assert parsed_gather["status"] == "ok"
+    assert parsed_gather["result"] == {"total": 50, "fetched": 50, "first_done": "Task 3"}
+    assert "R1" in ctx_gather.operational_evidence and "R2" in ctx_gather.operational_evidence
+
+    # 3. Host-level ROOM privacy firewall blocks actor-personal `continuum_notifications` in `meeting_voice`,
+    #    while allowing it in `meeting_private_text`!
+    ctx_room = _make_ctx("Kiểm tra thông báo chưa đọc")
+    ctx_room.channel_profile = "meeting_voice"
+    res_room = await tool.invoke(
+        {"code": 'await call_tool("continuum_notifications", {"action": "UNREAD_COUNT"})'},
+        ctx_room,
+    )
+    parsed_room = json.loads(res_room.content)
+    assert parsed_room["status"] != "ok"
+    assert "room" in parsed_room.get("error_message", "").lower() or "private" in parsed_room.get("error_message", "").lower()
+
+    ctx_priv = _make_ctx("Kiểm tra thông báo chưa đọc")
+    ctx_priv.channel_profile = "meeting_private_text"
+    ipc.call_read.side_effect = None
+    ipc.call_read.return_value = {"count": 3}
+    res_priv = await tool.invoke(
+        {"code": 'await call_tool("continuum_notifications", {"action": "UNREAD_COUNT"})'},
+        ctx_priv,
+    )
+    parsed_priv = json.loads(res_priv.content)
+    assert parsed_priv["status"] == "ok"
+    assert parsed_priv["result"] == {"count": 3}
+
+
+@pytest.mark.asyncio
+async def test_codemode_error_paths_preserve_project_ids_and_acl_visibility(
+    catalog: OperationalCatalog, sandbox: SandboxRunner
+) -> None:
+    """A runtime_error after reading project data must preserve project_ids in ToolResult.data,
+    and a pre-call syntax_error marks operational_scope='no_data', so self-healed messages
+    are never hidden by filter_messages_for_scope."""
+    from types import SimpleNamespace
+
+    from sag_api.core.principal_assertion import VerifiedPrincipal
+    from sag_api.enums import MessageRole, MessageStatus
+    from sag_api.services.agent_domain import filter_messages_for_scope
+
+    project_id = "660000000000000000000001"
+    ipc = _make_ipc_mock()
+    ipc.call_read.side_effect = None
+    ipc.call_read.return_value = {
+        "total": 3,
+        "byStatus": [{"key": "IN_PROGRESS", "count": 1}],
+    }
+    tool = ExecuteCodeTool(catalog=catalog, ipc_client=ipc, sandbox_runner=sandbox)
+
+    # 1. Runtime error AFTER reading project data keeps project_ids + operational_scope='project'
+    ctx_err = _make_ctx("Phân tích tiến độ dự án")
+    res_rt = await tool.invoke(
+        {
+            "code": (
+                f'summary = await call_tool("continuum_get_project_task_summary", {{"projectId": "{project_id}"}})\n'
+                'summary.get("byStatus", {}).get("IN_PROGRESS", 0)'
+            )
+        },
+        ctx_err,
+    )
+    assert json.loads(res_rt.content)["status"] == "runtime_error"
+    assert res_rt.data["project_ids"] == [project_id]
+    assert res_rt.data["operational_scope"] == "project"
+
+    # 2. Syntax error BEFORE any tool call records operational_scope='no_data'
+    ctx_syn = _make_ctx("Phân tích tiến độ dự án")
+    res_syn = await tool.invoke({"code": "def broken(:\n  pass"}, ctx_syn)
+    assert json.loads(res_syn.content)["status"] in {"syntax_error", "typing_error"}
+    assert res_syn.data["operational_scope"] == "no_data"
+
+    # 3. filter_messages_for_scope keeps a self-healed message visible when Turn 1 errored
+    #    with proper project_ids (or no_data) and Turn 2 succeeded!
+    healed_msg = SimpleNamespace(
+        id="msg-healed",
+        thread_id="t-1",
+        reply_to_message_id=None,
+        regenerated_from_message_id=None,
+        created_at=None,
+        role=MessageRole.ASSISTANT,
+        content="Tiến độ dự án chậm do 2/3 task quá hạn [R2].",
+        citations=[
+            {
+                "ref": "R2",
+                "provenance": "operational_live",
+                "tool": "continuum_get_project_task_summary",
+                "project_ids": [project_id],
+                "operational_scope": "project",
+            }
+        ],
+        attachments=[],
+        steps=[
+            {
+                "kind": "tool",
+                "name": "execute_code",
+                "count": 1,
+                "error": "AttributeError: 'list' object has no attribute 'get'",
+                "details": {
+                    "scope": "operational",
+                    "project_ids": res_rt.data["project_ids"],
+                    "operational_scope": res_rt.data["operational_scope"],
+                    "error": "AttributeError: 'list' object has no attribute 'get'",
+                },
+            },
+            {
+                "kind": "tool",
+                "name": "execute_code",
+                "count": 0,
+                "error": "SyntaxError",
+                "details": {
+                    "scope": "operational",
+                    "operational_scope": "no_data",
+                    "error": "SyntaxError",
+                },
+            },
+            {
+                "kind": "tool",
+                "name": "execute_code",
+                "count": 1,
+                "details": {
+                    "scope": "operational",
+                    "project_ids": [project_id],
+                    "operational_scope": "project",
+                },
+            },
+        ],
+        status=MessageStatus.OK,
+        error=None,
+    )
+    principal = VerifiedPrincipal(
+        subject="u1",
+        organization_id="660000000000000000000099",
+        allowed_project_ids=frozenset({project_id}),
+        issuer="continuum-be-bff",
+        key_id="k1",
+        token_id="tok1",
+        issued_at=1,
+        expires_at=9999999999,
+        tenant_id="660000000000000000000099",
+        allowed_partition_ids=frozenset({project_id}),
+        conversation_scope="project",
+    )
+    visible = await filter_messages_for_scope(AsyncMock(), [healed_msg], principal=principal)
+    assert len(visible) == 1
+    assert visible[0].content == healed_msg.content
+    assert len(visible[0].steps) == 3
+
+    # 4. Catalog signature explicitly documents byStatus list shape to avoid Turn 1 AttributeError
+    sig = catalog.render_tool_signature(catalog.get("continuum_get_project_task_summary"))
+    assert "byStatus" in sig and "lists of {key, count}" in sig
+
+
+@pytest.mark.asyncio
+async def test_codemode_auto_invokes_dangling_main_strips_tools_import_and_returns_final_assign(
+    catalog: OperationalCatalog, sandbox: SandboxRunner
+) -> None:
+    """When the LLM writes `from tools import call_tool` + `async def main(): ...` without calling
+    `await main()`, or ends with `result = await ...`, Monty normalization executes it cleanly
+    instead of silently returning `result: null` with 0 tool calls."""
+    project_id = "660000000000000000000001"
+    ipc = _make_ipc_mock()
+    tool = ExecuteCodeTool(catalog=catalog, ipc_client=ipc, sandbox_runner=sandbox)
+
+    # Case 1: `from tools import call_tool` + dangling `async def main(): ...`
+    ctx1 = _make_ctx("Phân tích tiến độ dự án")
+    res1 = await tool.invoke(
+        {
+            "code": (
+                "import asyncio\n"
+                "from tools import call_tool\n\n"
+                "async def main():\n"
+                f'    summary = await call_tool("continuum_get_project_task_summary", {{"projectId": "{project_id}"}})\n'
+                '    return {"total": summary["total"]}\n'
+            )
+        },
+        ctx1,
+    )
+    body1 = json.loads(res1.content)
+    assert body1["status"] == "ok"
+    assert body1["result"] == {"total": 50}
+    assert res1.data["operational_count"] == 1
+    assert res1.data["project_ids"] == [project_id]
+
+    # Case 2: dangling final assignment `result = ...`
+    ctx2 = _make_ctx("Phân tích tiến độ dự án")
+    res2 = await tool.invoke(
+        {
+            "code": (
+                f'summary = await call_tool("continuum_get_project_task_summary", {{"projectId": "{project_id}"}})\n'
+                'result = {"overdue": summary["overdueCount"]}\n'
+            )
+        },
+        ctx2,
+    )
+    body2 = json.loads(res2.content)
+    assert body2["status"] == "ok"
+    assert body2["result"] == {"overdue": 2}
+
+
+

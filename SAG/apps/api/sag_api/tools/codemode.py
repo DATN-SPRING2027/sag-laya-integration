@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
@@ -19,6 +20,119 @@ from sag_api.tools.sandbox import SandboxRunner, redact_secrets
 _MAX_RAW_EVIDENCE_SUMMARY_CHARS = 3000
 _HEX24_ID_RE = re.compile(r"^[a-fA-F0-9]{24}$")
 _ACTOR_PERSONAL_TOOLS = frozenset({"continuum_get_context", "continuum_notifications"})
+_ROOM_RESTRICTED_PERSONAL_TOOLS = frozenset({"continuum_notifications"})
+_ASYNCIO_USAGE_RE = re.compile(r"\basyncio\s*\.")
+_ASYNCIO_IMPORT_RE = re.compile(r"(?m)^\s*(?:import\s+asyncio\b|from\s+asyncio\s+import\b)")
+
+
+class _MontyNextCompatTransformer(ast.NodeTransformer):
+    """Rewrite `next(genexp, ...)` into `next(iter([...]), ...)` for pydantic-monty."""
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        self.generic_visit(node)
+        if isinstance(node.func, ast.Name) and node.func.id == "next" and node.args:
+            first = node.args[0]
+            if isinstance(first, ast.GeneratorExp):
+                as_list = ast.ListComp(elt=first.elt, generators=first.generators)
+                node.args[0] = ast.Call(
+                    func=ast.Name(id="iter", ctx=ast.Load()),
+                    args=[as_list],
+                    keywords=[],
+                )
+            elif not (
+                isinstance(first, ast.Call)
+                and isinstance(first.func, ast.Name)
+                and first.func.id == "iter"
+            ):
+                node.args[0] = ast.Call(
+                    func=ast.Name(id="iter", ctx=ast.Load()),
+                    args=[first],
+                    keywords=[],
+                )
+        return node
+
+
+_INJECTED_IMPORT_MODULES = frozenset({"tools", "sag_tools", "continuum_tools", "runtime", "sandbox"})
+
+
+def _has_zero_required_args(fn: ast.AsyncFunctionDef | ast.FunctionDef) -> bool:
+    pos_total = len(fn.args.posonlyargs) + len(fn.args.args)
+    if pos_total - len(fn.args.defaults) > 0:
+        return False
+    for default in fn.args.kw_defaults:
+        if default is None:
+            return False
+    return True
+
+
+def _normalize_monty_code(code: str) -> str:
+    """Normalize LLM Python snippets for pydantic-monty:
+    1. Strip hallucinated `from tools import call_tool` (already injected).
+    2. Rewrite `next(genexp, ...)` into `next(iter([...]), ...)`.
+    3. Auto-invoke a dangling top-level `async def main(): ...` / `def main(): ...`
+       when the script only defined the entry function without calling it.
+    4. Auto-evaluate a dangling final `result = ...` assignment so Monty returns its value.
+    5. Auto-import `asyncio` when `asyncio.*` is used without an import.
+    """
+    normalized = code
+    try:
+        tree = ast.parse(normalized)
+        changed = False
+
+        # 1. Strip hallucinated `from tools import call_tool`
+        filtered_body: list[ast.stmt] = []
+        for stmt in tree.body:
+            if (
+                isinstance(stmt, ast.ImportFrom)
+                and stmt.module in _INJECTED_IMPORT_MODULES
+                and stmt.names
+                and all(alias.name == "call_tool" for alias in stmt.names)
+            ):
+                changed = True
+                continue
+            filtered_body.append(stmt)
+        tree.body = filtered_body
+
+        # 2. Rewrite `next(...)` generator expressions for Monty
+        if "next" in normalized:
+            transformer = _MontyNextCompatTransformer()
+            tree = transformer.visit(tree)
+            changed = True
+
+        # 3. Auto-invoke dangling top-level `async def fn(): ...` / `def fn(): ...`
+        if tree.body and isinstance(tree.body[-1], (ast.AsyncFunctionDef, ast.FunctionDef)):
+            last_fn = tree.body[-1]
+            if _has_zero_required_args(last_fn):
+                call_node: ast.expr = ast.Call(
+                    func=ast.Name(id=last_fn.name, ctx=ast.Load()),
+                    args=[],
+                    keywords=[],
+                )
+                if isinstance(last_fn, ast.AsyncFunctionDef):
+                    call_node = ast.Await(value=call_node)
+                tree.body.append(ast.Expr(value=call_node))
+                changed = True
+
+        # 4. Auto-evaluate dangling final assignment `result = ...`
+        elif (
+            tree.body
+            and isinstance(tree.body[-1], ast.Assign)
+            and len(tree.body[-1].targets) == 1
+            and isinstance(tree.body[-1].targets[0], ast.Name)
+        ):
+            target_name = tree.body[-1].targets[0].id
+            tree.body.append(ast.Expr(value=ast.Name(id=target_name, ctx=ast.Load())))
+            changed = True
+
+        if changed:
+            ast.fix_missing_locations(tree)
+            normalized = ast.unparse(tree)
+    except SyntaxError:
+        pass
+
+    if _ASYNCIO_USAGE_RE.search(normalized) and not _ASYNCIO_IMPORT_RE.search(normalized):
+        return f"import asyncio\n{normalized}"
+    return normalized
 
 
 def _collect_hex24(value: Any, out: set[str]) -> None:
@@ -146,6 +260,25 @@ def has_explicit_write_intent(user_query: str, tool_name: str | None = None) -> 
     return False
 
 
+def _compact_list_payload_for_summary(value: Mapping[str, Any]) -> dict[str, Any]:
+    """Preserve valid compact task/entity rows in evidence summary before hard truncation."""
+    compact_keys = ("id", "key", "title", "name", "status", "priority", "dueDate", "assigneeId", "assigneeName")
+    out: dict[str, Any] = {}
+    for k, v in value.items():
+        if k == "items" and isinstance(v, list):
+            rows: list[Any] = []
+            for item in v[:12]:
+                if isinstance(item, Mapping):
+                    row = {ck: item[ck] for ck in compact_keys if ck in item and item[ck] is not None}
+                    rows.append(row if row else item)
+                else:
+                    rows.append(item)
+            out["items"] = rows
+        else:
+            out[k] = v
+    return out
+
+
 def _truncate_json(value: Any, max_chars: int = _MAX_RAW_EVIDENCE_SUMMARY_CHARS) -> str:
     try:
         rendered = json.dumps(value, ensure_ascii=False, default=str)
@@ -154,6 +287,15 @@ def _truncate_json(value: Any, max_chars: int = _MAX_RAW_EVIDENCE_SUMMARY_CHARS)
     rendered = redact_secrets(rendered)
     if len(rendered) <= max_chars:
         return rendered
+    if isinstance(value, Mapping) and isinstance(value.get("items"), list):
+        try:
+            compacted = redact_secrets(
+                json.dumps(_compact_list_payload_for_summary(value), ensure_ascii=False, default=str)
+            )
+            if len(compacted) <= max_chars:
+                return compacted
+        except Exception:  # noqa: BLE001
+            pass
     return rendered[: max_chars - 16] + "... [truncated]"
 
 
@@ -186,10 +328,10 @@ class ExecuteCodeTool(Tool):
             name="execute_code",
             description=(
                 "Run isolated Python (Monty sandbox) against live Continuum operational tools via "
-                "`await call_tool(name, args)` (supports `asyncio.gather` and keyword args). "
+                "`await call_tool(name, args)` (supports `import asyncio; await asyncio.gather(...)` and keyword args). "
                 "Use for live project/task/sprint/member/work-note/document/report/handover/notification "
-                "queries and staged writes. Filter/aggregate in Python and end with a concise expression "
-                "(do NOT use top-level `return`). Every read registers an operational citation `[R#]`.\n"
+                "queries and staged writes. Compute ALL derived metrics/counts/overdue-days in Python and end with a concise "
+                "dict/list expression (do NOT use top-level `return`). Every read registers an operational citation `[R#]`.\n"
                 "Available tools ([R]=read, [W:safe]=staged safe write, [W:confirm]=staged confirm write):\n"
                 + compact_index
             ),
@@ -210,26 +352,40 @@ class ExecuteCodeTool(Tool):
 
     async def invoke(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         ctx.operational_tool_called = True
+        default_pids = (
+            [ctx.operational_project_id.strip().lower()]
+            if isinstance(ctx.operational_project_id, str) and ctx.operational_project_id.strip()
+            else []
+        )
         code = str(args.get("code") or "").strip()
         if not code:
+            err_body = {
+                "status": "validation_error",
+                "error": "Parameter 'code' must be non-empty.",
+            }
             return ToolResult(
-                content=json.dumps(
-                    {"status": "validation_error", "error": "Parameter 'code' must be non-empty."},
-                    ensure_ascii=False,
-                )
+                content=json.dumps(err_body, ensure_ascii=False),
+                data={
+                    **err_body,
+                    "project_ids": default_pids,
+                    "operational_scope": "no_data",
+                },
             )
         if not ctx.run_capability:
             ctx.operational_degraded = True
             ctx.operational_degraded_reason = "missing_run_capability"
+            err_body = {
+                "status": "degraded",
+                "error_code": "MISSING_RUN_CAPABILITY",
+                "message": "Operational run capability is missing for this turn; cannot access live operational data.",
+            }
             return ToolResult(
-                content=json.dumps(
-                    {
-                        "status": "degraded",
-                        "error_code": "MISSING_RUN_CAPABILITY",
-                        "message": "Operational run capability is missing for this turn; cannot access live operational data.",
-                    },
-                    ensure_ascii=False,
-                )
+                content=json.dumps(err_body, ensure_ascii=False),
+                data={
+                    **err_body,
+                    "project_ids": default_pids,
+                    "operational_scope": "no_data",
+                },
             )
 
         cap = ctx.run_capability
@@ -237,7 +393,30 @@ class ExecuteCodeTool(Tool):
         local_refs: list[str] = []
         local_project_ids: set[str] = set()
         local_tool_names: set[str] = set()
+        local_tool_order: list[str] = []
         ipc_errors: list[OperationalIpcError] = []
+
+        def _scope_meta(extra_pids: Iterable[str] = ()) -> dict[str, Any]:
+            pids = set(local_project_ids)
+            for pid in extra_pids:
+                if isinstance(pid, str) and pid.strip():
+                    pids.add(pid.strip().lower())
+            if not pids and not local_tool_names:
+                return {
+                    "project_ids": list(default_pids),
+                    "operational_scope": "no_data",
+                }
+            if not pids and local_tool_names.issubset(_ACTOR_PERSONAL_TOOLS):
+                return {
+                    "project_ids": [],
+                    "operational_scope": "actor_personal",
+                }
+            if not pids and default_pids:
+                pids.update(default_pids)
+            return {
+                "project_ids": sorted(pids),
+                "operational_scope": "project",
+            }
         # Track unfollowed pagination tokens (non-intrusive: NEVER mutates tool payloads).
         pending_next_after: dict[tuple[str, str], tuple[str, int]] = {}
         pending_next_cursor: dict[tuple[str, str], tuple[str, int]] = {}
@@ -249,6 +428,14 @@ class ExecuteCodeTool(Tool):
             tool_name = str(name or "").strip()
             if tool_name in OPERATIONAL_TOOL_DENYLIST:
                 raise ValueError(f"Tool '{tool_name}' is denied on the operational plane.")
+            if (
+                getattr(ctx, "channel_profile", None) == "meeting_voice"
+                and tool_name in _ROOM_RESTRICTED_PERSONAL_TOOLS
+            ):
+                raise PermissionError(
+                    f"Tool '{tool_name}' accesses actor-personal data and is restricted in shared ROOM meeting scope; "
+                    "ask in Private ('Only you') mode instead."
+                )
             spec = self._catalog.get(tool_name)
             if spec is None:
                 raise ValueError(
@@ -269,6 +456,8 @@ class ExecuteCodeTool(Tool):
 
             policy = self._catalog.effective_write_policy(tool_name, merged)
             local_tool_names.add(tool_name)
+            if tool_name not in local_tool_order:
+                local_tool_order.append(tool_name)
             if policy != "read" and not getattr(ctx, "allow_operational_writes", True):
                 raise PermissionError(
                     f"Tool '{tool_name}' is a write operation and is disabled in read-only regeneration mode."
@@ -368,8 +557,9 @@ class ExecuteCodeTool(Tool):
                 "args": merged,
             }
 
+        normalized_code = _normalize_monty_code(code)
         outcome = await self._sandbox.run(
-            code,
+            normalized_code,
             host_functions={"call_tool": call_tool},
             type_check=True,
             type_check_stubs=self._catalog.render_type_check_stubs(),
@@ -383,6 +573,7 @@ class ExecuteCodeTool(Tool):
                 break
 
         if outcome.status != "ok":
+            ctx.escalate_to_gear2 = True
             # Staged writes are discarded automatically when script fails.
             payload: dict[str, Any] = {
                 "status": outcome.status,
@@ -390,12 +581,18 @@ class ExecuteCodeTool(Tool):
                 "error_message": outcome.error_message,
                 "elapsed_ms": round(outcome.elapsed_ms, 2),
                 "staged_writes_discarded": len(local_staged),
+                "operational_count": len(local_refs),
+                "sub_tools": list(local_tool_order),
             }
             if local_refs:
                 payload["evidence_refs"] = [f"[{r}]" for r in local_refs]
             if outcome.stdout:
                 payload["stdout"] = outcome.stdout
-            return ToolResult(content=json.dumps(payload, ensure_ascii=False), data=payload)
+            scope_meta = _scope_meta()
+            return ToolResult(
+                content=json.dumps(payload, ensure_ascii=False),
+                data={**payload, **scope_meta},
+            )
 
         # Attach the verified sandbox output to every [R#] evidence record created in this run
         # so deterministic numeric auditing can verify Python-computed aggregates (e.g. counts).
@@ -409,18 +606,17 @@ class ExecuteCodeTool(Tool):
             # P0 #4: Enforce run-wide write gate (never let multi-call execute_code bypass >=2 writes
             # confirmation or overwrite an already-open pending proposal).
             if ctx.pending_proposal is not None or len(ctx.committed_writes) > 0:
+                blocked_body = {
+                    "status": "write_gate_blocked",
+                    "writes_executed": 0,
+                    "message": (
+                        "A write or pending proposal has already been registered in this turn. "
+                        "Do not split multiple writes across separate execute_code calls; wait for user confirmation."
+                    ),
+                }
                 return ToolResult(
-                    content=json.dumps(
-                        {
-                            "status": "write_gate_blocked",
-                            "writes_executed": 0,
-                            "message": (
-                                "A write or pending proposal has already been registered in this turn. "
-                                "Do not split multiple writes across separate execute_code calls; wait for user confirmation."
-                            ),
-                        },
-                        ensure_ascii=False,
-                    )
+                    content=json.dumps(blocked_body, ensure_ascii=False),
+                    data={**blocked_body, **_scope_meta()},
                 )
 
             had_untrusted_reads = bool(ctx.operational_evidence) or bool(ctx.search_context_called)
@@ -434,16 +630,15 @@ class ExecuteCodeTool(Tool):
                 if exc.code in _DEGRADED_IPC_CODES:
                     ctx.operational_degraded = True
                     ctx.operational_degraded_reason = exc.code
+                pf_err_body = {
+                    "status": "preflight_error",
+                    "error_code": exc.code,
+                    "error_message": exc.message,
+                    "writes_executed": 0,
+                }
                 return ToolResult(
-                    content=json.dumps(
-                        {
-                            "status": "preflight_error",
-                            "error_code": exc.code,
-                            "error_message": exc.message,
-                            "writes_executed": 0,
-                        },
-                        ensure_ascii=False,
-                    )
+                    content=json.dumps(pf_err_body, ensure_ascii=False),
+                    data={**pf_err_body, **_scope_meta()},
                 )
 
             preflight_items = preflight.get("items") if isinstance(preflight, dict) else None
@@ -456,16 +651,15 @@ class ExecuteCodeTool(Tool):
                 )
             )
             if not preflight_ok:
+                pf_fail_body = {
+                    "status": "preflight_failed",
+                    "preflight": preflight,
+                    "writes_executed": 0,
+                    "message": "Write preflight validation failed; zero records were modified.",
+                }
                 return ToolResult(
-                    content=json.dumps(
-                        {
-                            "status": "preflight_failed",
-                            "preflight": preflight,
-                            "writes_executed": 0,
-                            "message": "Write preflight validation failed; zero records were modified.",
-                        },
-                        ensure_ascii=False,
-                    )
+                    content=json.dumps(pf_fail_body, ensure_ascii=False),
+                    data={**pf_fail_body, **_scope_meta()},
                 )
 
             # Auto-commit ONLY when ALL conditions hold run-wide:
@@ -473,7 +667,10 @@ class ExecuteCodeTool(Tool):
             # 2) Zero prior commits or open proposals in this run
             # 3) Zero untrusted operational/document data fetched before staging (prompt-injection defense)
             # 4) Allowlisted safe_write policy AND explicit tool-matched user intent
-            is_meeting_voice = getattr(ctx, "channel_profile", None) == "meeting_voice"
+            is_meeting_voice = getattr(ctx, "channel_profile", None) in {
+                "meeting_voice",
+                "meeting_private_text",
+            }
             voice_allows_auto_commit = (
                 not is_meeting_voice
                 or (
@@ -503,16 +700,15 @@ class ExecuteCodeTool(Tool):
                 proposal_id = str(proposal_resp.get("proposal_id") or "").strip()
                 expires_at = str(proposal_resp.get("expires_at") or "").strip()
                 if not proposal_id:
+                    empty_prop_body = {
+                        "status": "write_ipc_error",
+                        "error_code": "IPC_PROTOCOL_ERROR",
+                        "error_message": "Backend returned empty proposal_id.",
+                        "writes_executed": 0,
+                    }
                     return ToolResult(
-                        content=json.dumps(
-                            {
-                                "status": "write_ipc_error",
-                                "error_code": "IPC_PROTOCOL_ERROR",
-                                "error_message": "Backend returned empty proposal_id.",
-                                "writes_executed": 0,
-                            },
-                            ensure_ascii=False,
-                        )
+                        content=json.dumps(empty_prop_body, ensure_ascii=False),
+                        data={**empty_prop_body, **_scope_meta()},
                     )
 
                 write_project_ids: set[str] = set()
@@ -615,16 +811,15 @@ class ExecuteCodeTool(Tool):
                 if exc.code in _DEGRADED_IPC_CODES:
                     ctx.operational_degraded = True
                     ctx.operational_degraded_reason = exc.code
+                ipc_err_body = {
+                    "status": "write_ipc_error",
+                    "error_code": exc.code,
+                    "error_message": exc.message,
+                    "writes_executed": 0,
+                }
                 return ToolResult(
-                    content=json.dumps(
-                        {
-                            "status": "write_ipc_error",
-                            "error_code": exc.code,
-                            "error_message": exc.message,
-                            "writes_executed": 0,
-                        },
-                        ensure_ascii=False,
-                    )
+                    content=json.dumps(ipc_err_body, ensure_ascii=False),
+                    data={**ipc_err_body, **_scope_meta()},
                 )
 
         response_payload: dict[str, Any] = {
@@ -634,6 +829,11 @@ class ExecuteCodeTool(Tool):
         }
         if outcome.stdout:
             response_payload["stdout"] = outcome.stdout
+        if outcome.output is None and not local_refs and not outcome.stdout:
+            response_payload["hint"] = (
+                "Script finished with result=None and invoked 0 tools. "
+                "Invoke your async function (e.g. `await main()`) and end with a dict/list expression."
+            )
         if local_refs:
             response_payload["evidence_refs"] = [f"[{r}]" for r in local_refs]
             response_payload["citation_instruction"] = (
@@ -660,6 +860,7 @@ class ExecuteCodeTool(Tool):
                 "Paginate with page=page+1 or use pagination['totalItems'] before claiming full counts."
             )
         if pagination_warnings:
+            ctx.escalate_to_gear2 = True
             response_payload["pagination_warnings"] = pagination_warnings[:6]
 
         citations_meta = [
@@ -674,20 +875,15 @@ class ExecuteCodeTool(Tool):
             for r in local_refs
             if r in ctx.operational_evidence
         ]
-        call_scope = (
-            "actor_personal"
-            if not local_project_ids
-            and bool(local_tool_names)
-            and local_tool_names.issubset(_ACTOR_PERSONAL_TOOLS)
-            else "project"
-        )
+        scope_meta = _scope_meta()
         return ToolResult(
             content=json.dumps(response_payload, ensure_ascii=False, default=str),
             citations=[],
             data={
                 "operational_citations": citations_meta,
-                "project_ids": sorted(local_project_ids),
-                "operational_scope": call_scope,
+                "operational_count": len(citations_meta),
+                "sub_tools": list(local_tool_order),
+                **scope_meta,
                 **response_payload,
             },
         )

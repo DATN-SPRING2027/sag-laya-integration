@@ -7,10 +7,10 @@ import json
 import re
 import secrets
 import unicodedata
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -104,6 +104,102 @@ _COMPOUND_CITATION_BRACKET = re.compile(
 _ANSWER_URL = re.compile(r"https?://[^\s<>\"'`，。；：！？、（）【】《》]+", re.IGNORECASE)
 _MAX_EXTERNAL_CITATIONS = 12
 _URL_TRAILING_PUNCTUATION = ".,;:!?)]}，。；：！？、"
+
+
+_EXEC_SUB_TOOL_RE = re.compile(r"""call_tool\s*\(\s*["']([a-zA-Z0-9_]+)["']""")
+
+
+def _extract_execute_code_sub_tools(arguments: Mapping[str, Any] | None) -> list[str]:
+    code = str((arguments or {}).get("code") or "")
+    if not code:
+        return []
+    found: list[str] = []
+    for m in _EXEC_SUB_TOOL_RE.finditer(code):
+        name = m.group(1).strip()
+        if name and name not in found:
+            found.append(name)
+            if len(found) >= 12:
+                break
+    return found
+
+
+def _compact_tool_error_note(raw: str | None) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    concise = lines[-1] if lines else text
+    return concise[:180]
+
+
+def _summarize_operational_result(res: Any) -> str | None:
+    """Build a concise, non-secret summary from a structured execute_code result."""
+    from sag_api.tools.sandbox import redact_secrets
+
+    parts: list[str] = []
+    if isinstance(res, Mapping):
+        for k, v in list(res.items())[:6]:
+            key_clean = str(k).strip()
+            if not key_clean or ("id" in key_clean.lower() and isinstance(v, str) and len(v) == 24):
+                continue
+            if isinstance(v, list):
+                parts.append(f"{key_clean} ({len(v)})")
+            elif isinstance(v, (int, float, bool)):
+                parts.append(f"{key_clean}: {v}")
+            elif isinstance(v, str) and v.strip() and len(v.strip()) <= 48:
+                parts.append(f"{key_clean}: {v.strip()}")
+            elif isinstance(v, Mapping):
+                name_val = v.get("name") or v.get("title") or v.get("total")
+                if name_val is not None and len(str(name_val)) <= 48:
+                    parts.append(f"{key_clean}: {name_val}")
+                else:
+                    parts.append(f"{key_clean} ({len(v)} fields)")
+    elif isinstance(res, list):
+        parts.append(f"{len(res)} items")
+    summary = " · ".join(parts[:5])[:220] if parts else ""
+    return redact_secrets(summary)[:220] if summary else None
+
+
+def _build_safe_tool_result_summary(
+    tool_name: str,
+    details: Mapping[str, Any],
+) -> str | None:
+    """Produce a short, non-secret summary of what a tool step actually discovered."""
+    if details.get("error"):
+        return None
+    existing = str(details.get("result_summary") or "").strip()
+    if existing:
+        from sag_api.tools.sandbox import redact_secrets
+
+        return redact_secrets(existing)[:220]
+    if tool_name in {"search_context", "list_documents", "expand_evidence", "read_document_section"}:
+        matches = details.get("matches")
+        count = int(details.get("count") or 0)
+        if isinstance(matches, list) and matches:
+            doc_names: list[str] = []
+            for m in matches:
+                if not isinstance(m, Mapping):
+                    continue
+                dn = str(m.get("document_name") or m.get("heading") or "").strip()
+                if dn and dn not in doc_names:
+                    doc_names.append(dn[:48])
+                if len(doc_names) >= 3:
+                    break
+            if doc_names:
+                return f"{count}: " + ", ".join(doc_names)
+        return None
+    if tool_name == "execute_code":
+        preview = str(details.get("output_preview") or "").strip()
+        if not preview:
+            return None
+        try:
+            parsed = json.loads(preview)
+        except Exception:  # noqa: BLE001
+            return None
+        if not isinstance(parsed, Mapping) or parsed.get("status") != "ok":
+            return None
+        return _summarize_operational_result(parsed.get("result"))
+    return None
 
 
 def _tool_supports_research(tool: AgentTool) -> bool:
@@ -210,10 +306,17 @@ async def _initial_tool_choice(
         return "auto"
 
     if (knowledge_only or scoped or require_project_grounding) and "search_context" in names:
+        if "execute_code" in names and not scoped:
+            return "required"
         answer_shape = str(decision.get("answer_shape") or "").lower()
         if answer_shape in {"document_list", "exhaustive_count"} and "list_documents" in names:
             return _named_tool_choice("list_documents")
         return _named_tool_choice("search_context")
+
+    if question_scope == "application" and "execute_code" in names:
+        if "search_context" in names and not scoped:
+            return "required"
+        return _named_tool_choice("execute_code")
 
     if (flags.needs_retrieval or flags.needs_web or flags.needs_time) and any(
         _tool_supports_research(tool) for tool in tools
@@ -223,15 +326,120 @@ async def _initial_tool_choice(
     return "auto"
 
 
-def build_meeting_voice_scene_note() -> str:
-    """Return spoken-Vietnamese output formatting constraint while keeping [R1]/[1]/[S1] intact."""
+_VI_DIACRITIC_RE = re.compile(
+    r"[àáảãạăắằẳẵặâấầẩẫậèéẻẽẹêếềểễệìíỉĩịòóỏõọôốồổỗộơớờởỡợùúủũụưứừửữựỳýỷỹỵđ]",
+    re.IGNORECASE,
+)
+_VI_WORD_CUE_RE = re.compile(
+    r"\b(?:xin\s+chao|giup|kiem\s+tra|du\s+an|cong\s+viec|nhiem\s+vu|bao\s+cao|"
+    r"thong\s+bao|tien\s+do|thanh\s+vien|tao|them|sua|hien\s+tai|cho\s+toi|cua\s+toi)\b",
+    re.IGNORECASE,
+)
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _meeting_or_default_no_answer_text(
+    *,
+    query: str | None,
+    channel_profile: str | None,
+) -> str:
+    if channel_profile in {"meeting_voice", "meeting_private_text"}:
+        lang = detect_meeting_response_language(query)
+        if lang == "en":
+            return (
+                "I couldn't find matching project data for that just yet — "
+                "could you clarify which task, sprint, or doc you'd like me to check?"
+            )
+        return (
+            "Mình chưa tìm thấy dữ liệu khớp với ý bạn vừa hỏi — "
+            "bạn nói rõ hơn giúp mình là đang cần kiểm tra công việc hay tài liệu nào nhé?"
+        )
+    return no_answer_text(query=query)
+
+
+def detect_meeting_response_language(query: str | None) -> Literal["vi", "en", "zh"]:
+    text = (query or "").strip()
+    if not text:
+        return "vi"
+    if _CJK_CHAR_RE.search(text):
+        return "zh"
+    if _VI_DIACRITIC_RE.search(text) or _VI_WORD_CUE_RE.search(text):
+        return "vi"
+    if re.search(r"[A-Za-z]{2,}", text):
+        return "en"
+    return "vi"
+
+
+def _format_meeting_room_meta(
+    meeting_title: str | None,
+    participants: Sequence[str] | None,
+) -> str:
+    bits: list[str] = []
+    if meeting_title and meeting_title.strip():
+        bits.append(f'Cuộc họp hiện tại: "{meeting_title.strip()}".')
+    clean_roster = [str(p).strip() for p in (participants or ()) if str(p).strip()]
+    if clean_roster:
+        bits.append(f"Thành viên đang có mặt trong phòng: {', '.join(clean_roster[:20])}.")
+    return (" " + " ".join(bits)) if bits else ""
+
+
+def build_meeting_voice_scene_note(
+    query: str = "",
+    *,
+    participants: Sequence[str] | None = None,
+    meeting_title: str | None = None,
+) -> str:
+    """Return dual-channel Senior Project Agent delivery formatting (concise spoken lead + adaptive side-panel depth)."""
+    lang = detect_meeting_response_language(query)
+    room_meta = _format_meeting_room_meta(meeting_title, participants)
+    if lang == "en":
+        return (
+            "[Meeting Voice Channel — Senior AI Teammate Delivery]"
+            f"{room_meta} "
+            "You are Javis, a sharp Senior PM / Tech Lead AI teammate in a live Continuum meeting. "
+            "Respond STRICTLY in natural English (NEVER output Chinese/CJK characters). "
+            "Input may come from speech-to-text (STT) — infer phonetic slips gracefully from context. "
+            "DUAL-CHANNEL DELIVERY: Open with 1 crisp spoken paragraph (tối đa 2–4 câu ngắn, <= 45 words) "
+            "stating the core conclusion directly — TTS speaks ONLY this opening paragraph aloud. "
+            "If the question is a simple lookup or confirmation, stop right after that opening paragraph. "
+            "If the question asks for overview, analysis, bottlenecks, or priorities, follow the opening paragraph "
+            "with concise `- **...**:` points on the side panel grounded strictly in `[R#]`/`[1]`/`[S#]` "
+            "(no `###` headings, and NEVER expose raw 24-hex ObjectIds)."
+        )
     return (
-        "[Meeting Voice Channel — Chế độ Trả lời Giọng nói Phòng họp] "
-        "Bạn đang trả lời trực tiếp bằng giọng nói tiếng Việt tự nhiên trong cuộc họp dự án. "
-        "Trả lời ngắn gọn, đi thẳng vào kết luận trong 2–4 câu súc tích; KHÔNG vẽ bảng Markdown, "
-        "KHÔNG dùng danh sách gạch đầu dòng dài hay khối mã lệnh. "
-        "BẮT BUỘC vẫn giữ nguyên các ký hiệu trích dẫn bằng chứng `[R1]`, `[1]`, `[S1]` trong văn bản trả về "
-        "(bộ chuẩn hóa TTS ở tầng dưới sẽ tự động ẩn các nhãn ngoặc vuông này khi phát âm)."
+        "[Meeting Voice Channel — Chế độ Đồng nghiệp Giọng nói & Chuyên gia Dự án]"
+        f"{room_meta} "
+        "Bạn là Javis — một Senior PM / Tech Lead AI sắc bén đang ngồi họp trực tiếp cùng đội dự án Continuum. "
+        "BẮT BUỘC trả lời 100% bằng tiếng Việt tự nhiên (TUYỆT ĐỐI CẤM dùng chữ Hán / tiếng Trung dưới mọi hình thức). "
+        "Lưu ý đầu vào có thể qua nhận dạng giọng nói (STT) bị nhầm âm/dấu ('trễ' -> 'chế', 'kẹt' -> 'kẹp', 'task' -> 'tác') — luôn suy luận theo ngữ cảnh dự án. "
+        "ĐỊNH DẠNG KÉP (LOA PHÒNG HỌP & KHUNG PHẢI): Mở đầu bằng 1 đoạn văn tự nhiên (tối đa 2–4 câu ngắn, khoảng 30–50 chữ) "
+        "nêu thẳng nhận định cốt lõi nhất như một đồng nghiệp giỏi (hệ thống giọng đọc Hải Đăng CHỈ đọc đoạn mở đầu này). "
+        "Nếu câu hỏi chỉ tra cứu nhanh hoặc xác nhận thao tác, dừng ngay sau đoạn mở đầu, không viết lan man. "
+        "Nếu câu hỏi mang tính mở, hỏi tổng quan, điểm nghẽn, rủi ro hoặc định hướng ưu tiên, hãy trình bày tiếp các ý phân tích sâu "
+        "dạng `- **...**:` súc tích bên dưới cho khung phải (không dùng tiêu đề `###`), giữ đầy đủ trích dẫn `[R1]`, `[1]`, `[S1]` và TUYỆT ĐỐI KHÔNG lộ mã ObjectId 24 ký tự."
+    )
+
+
+def build_meeting_private_scene_note(
+    query: str = "",
+    *,
+    participants: Sequence[str] | None = None,
+    meeting_title: str | None = None,
+) -> str:
+    """Return private in-meeting Senior Co-Pilot delivery instructions."""
+    lang = detect_meeting_response_language(query)
+    room_meta = _format_meeting_room_meta(meeting_title, participants)
+    lang_rule = (
+        "Respond STRICTLY in English (NEVER output Chinese/CJK characters)."
+        if lang == "en"
+        else "BẮT BUỘC trả lời bằng tiếng Việt tự nhiên (TUYỆT ĐỐI CẤM sinh chữ Hán / tiếng Trung dưới mọi hình thức)."
+    )
+    return (
+        "[Meeting Private Co-Pilot — Chế độ Cố vấn Riêng tư 'Only you']"
+        f"{room_meta} "
+        f"Bạn là Javis — cố vấn AI cấp cao hỗ trợ riêng cho người hỏi ngay trong cuộc họp (chỉ mình họ thấy, không phát ra loa). {lang_rule} "
+        "Trình bày súc tích phù hợp độ sâu câu hỏi trên khung hẹp 320px; khi dàn dựng thao tác ghi (task, ghi chú, báo cáo), "
+        "nêu rõ là 'đã chuẩn bị bản nháp chờ bạn xác nhận'. Không lộ mã ObjectId 24 ký tự và BẮT BUỘC giữ đầy đủ ký hiệu trích dẫn `[R1]`, `[1]`, `[S1]`."
     )
 
 
@@ -1557,7 +1765,12 @@ def _adapt_tool(
 
             remaining_budget = settings.llm_context_window
         host_context.evidence_token_budget = max(0, remaining_budget - consumed)
-        count = int(result.data.get("section_count") or len(result.citations) or 0)
+        count = int(
+            result.data.get("section_count")
+            or result.data.get("operational_count")
+            or len(result.citations)
+            or 0
+        )
         raw_external_references = result.data.get("external_references")
         external_references = (
             [dict(reference) for reference in raw_external_references if isinstance(reference, Mapping)]
@@ -1600,6 +1813,25 @@ def _adapt_tool(
             details["scope"] = "internet"
         elif host_tool.meta.name == "execute_code":
             details["scope"] = "operational"
+            sub_tools = result.data.get("sub_tools")
+            if isinstance(sub_tools, list) and sub_tools:
+                details["sub_tools"] = [str(t).strip() for t in sub_tools if str(t).strip()][:12]
+            ev_refs = result.data.get("evidence_refs")
+            if isinstance(ev_refs, list) and ev_refs:
+                details["refs"] = [str(r).strip() for r in ev_refs if str(r).strip()][:12]
+            op_status = str(result.data.get("status") or "ok")
+            if op_status != "ok":
+                err_msg = str(result.data.get("error_message") or op_status).strip()
+                details["error"] = _compact_tool_error_note(err_msg) or err_msg[:240]
+                upper_err = err_msg.upper()
+                if "MCP_INVALID_ARGUMENTS" in upper_err or "INVALID" in upper_err:
+                    details["error_category"] = "invalid_argument"
+                elif op_status in {"syntax_error", "typing_error"}:
+                    details["error_category"] = "syntax_error"
+                elif "TIMEOUT" in upper_err or op_status == "timeout":
+                    details["error_category"] = "timeout"
+                else:
+                    details["error_category"] = "runtime_error"
             op_pids = result.data.get("project_ids")
             if isinstance(op_pids, list):
                 details["project_ids"] = [
@@ -1610,6 +1842,10 @@ def _adapt_tool(
             op_scope = result.data.get("operational_scope")
             if isinstance(op_scope, str) and op_scope:
                 details["operational_scope"] = op_scope
+            if op_status == "ok":
+                op_summary = _summarize_operational_result(result.data.get("result"))
+                if op_summary:
+                    details["result_summary"] = op_summary
         if matches:
             details["matches"] = matches
         elif result.content:
@@ -2763,7 +2999,12 @@ async def generate_stream(
             attach_operational_tools = bool(
                 operational_available
                 and committed_proposal_note is None
-                and question_scope in {"application", "project", "unknown"}
+                and (
+                    question_scope in {"application", "project", "unknown"}
+                    or coarse_intent == "COMMAND"
+                    or getattr(plan, "channel_profile", None)
+                    in {"meeting_voice", "meeting_private_text"}
+                )
                 and not is_instant_chat
                 and not flags.is_pure_math_or_transform
                 and not is_time_only_pre
@@ -2771,7 +3012,9 @@ async def generate_stream(
             if committed_proposal_note is not None:
                 names = []
                 host_tools = []
-            elif question_scope in {"project", "unknown"}:
+            elif question_scope in {"project", "unknown"} or (
+                question_scope == "application" and attach_operational_tools
+            ):
                 names = _enabled_tool_names(
                     agent,
                     has_sources=bool(sources),
@@ -2779,9 +3022,6 @@ async def generate_stream(
                 )
                 host_tools = [tool_registry.get(name) for name in names if tool_registry.has(name)]
                 host_tools.extend(mcp_bundle.tools)
-            elif question_scope == "application" and attach_operational_tools:
-                names = []
-                host_tools = []
             elif question_scope == "general" and needs_external_lookup:
                 if knowledge_only:
                     names = list(_ALWAYS_TOOLS) if flags.needs_time else []
@@ -2911,8 +3151,8 @@ async def generate_stream(
                 if operational_available and committed_proposal_note is None:
                     scene_notes.append(
                         "Luôn trả lời bằng đúng ngôn ngữ của người dùng. "
-                        "Đây là câu hỏi dữ liệu vận hành trực tiếp của Continuum. Bắt buộc gọi `execute_code` để truy vấn hoặc dàn dựng thao tác "
-                        "và chỉ trả lời dựa trên dữ liệu thực tế trả về kèm trích dẫn `[R1]`, `[R2]`... Không bịa số liệu hoặc trạng thái."
+                        "Bạn có sẵn dữ liệu vận hành trực tiếp (`execute_code` -> `[R#]`) và tài liệu dự án nếu có (`search_context` -> `[n]`). "
+                        "Chỉ trả lời dựa trên bằng chứng thực tế trả về từ công cụ, không tự bịa số liệu hoặc trạng thái."
                     )
                 elif committed_proposal_note is None:
                     internet_status = (
@@ -2930,8 +3170,14 @@ async def generate_stream(
                     )
             if committed_proposal_note is not None:
                 scene_notes.append(committed_proposal_note)
+            channel_prof = getattr(plan, "channel_profile", None)
             if attach_operational_tools and op_catalog is not None:
-                matched_specs = op_catalog.search(plan.query, limit=8)
+                matched_specs = op_catalog.select_planning_signatures(
+                    plan.query,
+                    project_scoped=bool(operational_project_id),
+                    allow_personal=(channel_prof != "meeting_voice"),
+                    limit=10,
+                )
                 sig_lines = "\n".join(op_catalog.render_tool_signature(s) for s in matched_specs)
                 proj_hint = (
                     f'projectId hiện tại là "{operational_project_id}". '
@@ -2940,13 +3186,25 @@ async def generate_stream(
                 )
                 today_utc = datetime.now(UTC).strftime("%Y-%m-%d")
                 scene_notes.append(
-                    f"[Operational CodeMode Plane] {proj_hint}Ngày hiện tại (UTC): {today_utc}. "
-                    "Dùng `execute_code` với `await call_tool(name, args)` (hỗ trợ `asyncio.gather`, không dùng top-level `return`, "
-                    "kết thúc bằng biểu thức dict/list gọn) cho dữ liệu vận hành trực tiếp (task/sprint/thành viên/work note/handover/báo cáo/thông báo). "
-                    "Mọi phép tính tỷ lệ/phần trăm/tổng hợp PHẢI tính ngay trong Python và trả về trong dict kết quả (ví dụ `f'{pct:.1f}%'`); "
-                    "KHÔNG tự bịa thêm con số hay mục tiêu % không có trong dữ liệu trả về (kể cả trong phần đề xuất). "
-                    "BẮT BUỘC gắn `[R1]`, `[R2]`... (KHÔNG dùng `[1]`, `[2]` cho dữ liệu vận hành) ngay sau mọi số liệu hoặc sự kiện lấy từ `execute_code`; dùng `search_tools` nếu cần xem thêm schema.\n"
-                    + (f"[Matched operational tool signatures]\n{sig_lines}" if sig_lines else "")
+                    f"[Workspace Cognitive Protocol & Operational CodeMode] {proj_hint}Ngày hiện tại (UTC): {today_utc}.\n"
+                    "QUY TRÌNH TƯ DUY TỔNG QUÁT (KHÔNG THEO KHUÔN MẪU CỨNG):\n"
+                    "1) PHÂN TÍCH MỤC ĐÍCH CÂU HỎI TRƯỚC KHI CHỌN CÔNG CỤ (Vòng 1):\n"
+                    "- Đọc kỹ câu hỏi để xác định người dùng đang hỏi về **bản chất/nội dung/tài liệu/quy định của dự án**, "
+                    "hay hỏi về **tiến độ/công việc/hạn chót/nhân sự**, hay hỏi **liên ngành cả hai**.\n"
+                    "- Nếu hỏi dự án làm về cái gì / phạm vi / đặc tả / tài liệu: ưu tiên kiểm tra thông tin dự án (`continuum_get_project`), "
+                    "danh mục & nội dung tài liệu (`list_documents`, `search_context`), và ghi chú (`continuum_list_work_notes`); "
+                    "chỉ xem thêm danh sách công việc khi cần hiểu mảng đang triển khai hoặc người dùng hỏi tới tiến độ.\n"
+                    "- Nếu hỏi tiến độ, tồn đọng, rủi ro, tải nhân sự hoặc công việc cụ thể: truy vấn các công cụ vận hành phù hợp trong `execute_code` "
+                    "(dùng `import asyncio` + `await asyncio.gather(...)` để gọi song song) và tính toán mọi số liệu dẫn xuất (tỷ lệ %, số ngày quá hạn, tổng hợp) ngay trong Python.\n"
+                    "- Lưu ý kỹ thuật: không dùng top-level `return` trong `execute_code`; mọi tham số `*Id` đều là 24-hex ObjectId (tra qua tool danh sách trước nếu chỉ biết mã key).\n"
+                    "2) PHẢN TƯ GIỮA CÁC VÒNG — DỪNG GỌN HAY ĐÀO SÂU TIẾP (Vòng 2..3):\n"
+                    "- Sau mỗi kết quả tool, tự kiểm tra dữ liệu thực tế nhận được đã đủ trả lời đúng trọng tâm câu hỏi chưa.\n"
+                    "- Nếu một mặt phẳng rỗng hoặc chứa dữ liệu không đúng chủ đề dự án (ví dụ tài liệu tải lên nói về chủ đề khác), hãy nói trung thực đúng sự thật đó và kiểm tra mặt phẳng đối ứng trước khi kết luận.\n"
+                    "- Chỉ chạy thêm Vòng 2..3 khi phát hiện khoảng trống thông tin hoặc bất thường thực sự cần đọc sâu hơn để trả lời chính xác câu hỏi; tránh kéo thừa dữ liệu ngoài yêu cầu.\n"
+                    "3) TRẢ LỜI ĐÚNG TRỌNG TÂM & TRÍCH DẪN CHÍNH XÁC:\n"
+                    "- Trả lời thẳng vào đúng điều người dùng hỏi — không tự biến câu hỏi tìm hiểu dự án thành báo cáo quản trị task/sprint khi không được yêu cầu.\n"
+                    "- Gắn đúng số hiệu `[R#]` tương ứng với từng lệnh `call_tool` đã cung cấp dữ kiện đó (không gán nhầm `[R1]` cho dữ liệu từ `[R2]`/`[R5]`), và gắn `[1]`, `[2]` cho trích dẫn từ kho tài liệu.\n"
+                    + (f"[Core & matched operational tool signatures]\n{sig_lines}" if sig_lines else "")
                 )
             if plan_session_citations:
                 scene_notes.append(
@@ -2955,8 +3213,22 @@ async def generate_stream(
                     "hoặc quyết định đã trao đổi trong phiên chat, được phép trả lời trực tiếp "
                     "dựa trên bằng chứng phiên và giữ nhãn [S1], [S2]."
                 )
-            if getattr(plan, "channel_profile", None) == "meeting_voice":
-                scene_notes.append(build_meeting_voice_scene_note())
+            if channel_prof == "meeting_voice":
+                scene_notes.append(
+                    build_meeting_voice_scene_note(
+                        plan.query,
+                        participants=getattr(plan, "meeting_participants", None),
+                        meeting_title=getattr(plan, "meeting_title", None),
+                    )
+                )
+            elif channel_prof == "meeting_private_text":
+                scene_notes.append(
+                    build_meeting_private_scene_note(
+                        plan.query,
+                        participants=getattr(plan, "meeting_participants", None),
+                        meeting_title=getattr(plan, "meeting_title", None),
+                    )
+                )
             run_messages = _append_current_scene(list(plan.messages), scene_notes)
             # Freeze the actual initial input before the runtime appends model
             # output and tool-result messages. This is the only content the UI
@@ -2965,7 +3237,11 @@ async def generate_stream(
             require_project_grounding = question_scope in {"project", "unknown"} and not session_grounded_scope
             if committed_proposal_note is not None:
                 initial_tool_choice: Any = "none"
-            elif question_scope == "application" and attach_operational_tools:
+            elif (
+                question_scope == "application"
+                and attach_operational_tools
+                and "search_context" not in names
+            ):
                 initial_tool_choice = {"type": "function", "function": {"name": "execute_code"}}
             else:
                 initial_tool_choice = await _initial_tool_choice(
@@ -2990,7 +3266,10 @@ async def generate_stream(
             ) or (question_scope == "application" and attach_operational_tools)
             empty_response = str((agent.persona or {}).get("empty_response") or "").strip()
 
-            from sag_api.services.cognitive_router import select_cognitive_plan
+            from sag_api.services.cognitive_router import (
+                resolve_cognitive_thinking_budget,
+                select_cognitive_plan,
+            )
 
             cognitive_plan = select_cognitive_plan(
                 plan.query,
@@ -3001,7 +3280,7 @@ async def generate_stream(
                 operational_available=operational_available,
             )
             active_cognitive_tier: str = cognitive_plan.tier
-            thinking_budget = int(getattr(settings, "cognitive_thinking_budget", 512))
+            thinking_budget = resolve_cognitive_thinking_budget(channel_prof)
             initial_enable_thinking = bool(
                 cognitive_plan.tier == "tier2_deep_ooda"
                 and cognitive_plan.enable_bounded_thinking
@@ -3113,6 +3392,12 @@ async def generate_stream(
                 },
             )
 
+            last_op_error: str | None = None
+            last_empty_search = False
+            tool_calls_completed = 0
+            current_turn_phase = "plan"
+            current_turn_tool_names: list[str] = []
+
             async for event in handle:
                 if event.type == EventType.RUN_COMPLETED and host_context.search_context_unavailable:
                     event = RuntimeEvent(
@@ -3167,16 +3452,30 @@ async def generate_stream(
                 ):
                     tool_name = str(payload.get("name") or "")
                     resolved_label = payload.get("label") or _TOOL_LABELS.get(tool_name) or tool_name
+                    raw_args = dict(payload.get("arguments") or {})
+                    sub_tools = (
+                        _extract_execute_code_sub_tools(raw_args)
+                        if tool_name == "execute_code"
+                        else []
+                    )
+                    if sub_tools:
+                        for st_name in sub_tools:
+                            if st_name not in current_turn_tool_names:
+                                current_turn_tool_names.append(st_name)
+                    elif tool_name and tool_name not in current_turn_tool_names:
+                        current_turn_tool_names.append(tool_name)
                     tool_inputs[str(payload.get("tool_call_id") or "")] = {
                         "label": resolved_label,
-                        "arguments": dict(payload.get("arguments") or {}),
+                        "arguments": raw_args,
+                        "sub_tools": sub_tools,
                     }
                     output_payload = {
                         **payload,
                         "label": resolved_label,
+                        **({"details": {"sub_tools": sub_tools}} if sub_tools else {}),
                     }
                 elif event.type == EventType.TOOL_COMPLETED:
-                    details = payload.get("details") or {}
+                    details = dict(payload.get("details") or {})
                     artifacts = payload.get("artifacts") or {}
                     observed_references = artifacts.get("external_references")
                     if isinstance(observed_references, list):
@@ -3206,22 +3505,40 @@ async def generate_stream(
                         or _TOOL_LABELS.get(tool_name)
                         or tool_name
                     )
+                    sub_tools = details.get("sub_tools") or started.get("sub_tools") or []
+                    if sub_tools and "sub_tools" not in details:
+                        details["sub_tools"] = list(sub_tools)
+                    concise_err = _compact_tool_error_note(details.get("error"))
+                    if concise_err:
+                        details["error"] = concise_err
+                        last_op_error = concise_err
+                    else:
+                        last_op_error = None
+                    last_empty_search = (
+                        tool_name == "search_context" and int(details.get("count") or 0) == 0
+                    )
+                    tool_calls_completed += 1
+                    res_summary = _build_safe_tool_result_summary(tool_name, details)
+                    if res_summary:
+                        details["result_summary"] = res_summary
                     output_payload = {
                         **payload,
                         "label": resolved_label,
+                        "details": details,
                     }
-                    trace.append(
-                        {
-                            "kind": "tool",
-                            "step": event.turn,
-                            "name": payload["name"],
-                            "label": resolved_label,
-                            "arguments": started.get("arguments") or {},
-                            "ms": payload.get("duration_ms", 0),
-                            "count": details.get("count", 0),
-                            "details": details,
-                        }
-                    )
+                    trace_item: dict[str, Any] = {
+                        "kind": "tool",
+                        "step": event.turn,
+                        "name": payload["name"],
+                        "label": resolved_label,
+                        "arguments": started.get("arguments") or {},
+                        "ms": payload.get("duration_ms", 0),
+                        "count": details.get("count", 0),
+                        "details": details,
+                    }
+                    if concise_err:
+                        trace_item["error"] = concise_err
+                    trace.append(trace_item)
                 elif event.type == EventType.TOOL_FAILED:
                     error = payload.get("error") or {}
                     tool_call_id = str(payload.get("tool_call_id") or "")
@@ -3251,6 +3568,32 @@ async def generate_stream(
                     )
                 elif event.type == EventType.TURN_STARTED:
                     emitted_delta_parts.clear()
+                    current_turn_tool_names = []
+                    if (event.turn or 1) <= 1 and tool_calls_completed == 0:
+                        current_turn_phase = "plan"
+                    elif last_op_error:
+                        current_turn_phase = "replan_error"
+                    elif last_empty_search:
+                        current_turn_phase = "pivot_plane"
+                    else:
+                        current_turn_phase = "drill_down"
+                    output_payload = {
+                        **payload,
+                        "phase": current_turn_phase,
+                        "cognitive_tier": active_cognitive_tier,
+                    }
+                elif event.type == EventType.REASONING_DELTA:
+                    from sag_api.tools.sandbox import redact_secrets
+
+                    raw_rdelta = payload.get("delta")
+                    safe_rdelta = redact_secrets(str(raw_rdelta or ""))
+                    if not safe_rdelta:
+                        continue
+                    output_payload = {
+                        **payload,
+                        "delta": safe_rdelta,
+                        "phase": current_turn_phase,
+                    }
                 elif (
                     event.type == EventType.MESSAGE_DELTA
                     and payload.get("role") == "assistant"
@@ -3273,6 +3616,7 @@ async def generate_stream(
                                 and (
                                     host_context.search_context_called
                                     or host_context.knowledge_tool_called
+                                    or host_context.operational_tool_called
                                 )
                                 and not session_grounded_scope
                                 and not plan_session_citations
@@ -3287,11 +3631,70 @@ async def generate_stream(
                 elif (
                     event.type == EventType.MESSAGE_COMPLETED and payload.get("message", {}).get("role") == "assistant"
                 ):
+                    from sag_api.tools.sandbox import redact_secrets
+
                     duration = int(payload.get("duration_ms") or 0)
+                    raw_thought = str(payload.get("thought") or "").strip()
+                    safe_thought = redact_secrets(raw_thought)[:16000] if raw_thought else ""
+                    msg_obj = payload.get("message") or {}
+                    planned_calls = msg_obj.get("tool_calls") if isinstance(msg_obj, Mapping) else None
+                    planned_sub_tools: list[str] = []
+                    if isinstance(planned_calls, list):
+                        for tc in planned_calls:
+                            if not isinstance(tc, Mapping):
+                                continue
+                            fn = tc.get("function") if isinstance(tc.get("function"), Mapping) else tc
+                            tc_name = str(fn.get("name") or "").strip() if isinstance(fn, Mapping) else ""
+                            if tc_name == "execute_code":
+                                raw_args = tc.get("arguments") if isinstance(tc.get("arguments"), Mapping) else (
+                                    fn.get("arguments") if isinstance(fn, Mapping) else None
+                                )
+                                if isinstance(raw_args, str):
+                                    try:
+                                        raw_args = json.loads(raw_args)
+                                    except Exception:  # noqa: BLE001
+                                        raw_args = {}
+                                for st_n in _extract_execute_code_sub_tools(
+                                    raw_args if isinstance(raw_args, Mapping) else None
+                                ):
+                                    if st_n not in planned_sub_tools:
+                                        planned_sub_tools.append(st_n)
+                            elif tc_name and tc_name not in planned_sub_tools:
+                                planned_sub_tools.append(tc_name)
                     if payload.get("has_tool_calls"):
-                        trace.append({"kind": "thinking", "step": event.turn, "ms": duration})
+                        thinking_entry: dict[str, Any] = {
+                            "kind": "thinking",
+                            "step": event.turn,
+                            "ms": duration,
+                            "phase": current_turn_phase,
+                            "cognitive_tier": active_cognitive_tier,
+                        }
+                        if planned_sub_tools:
+                            thinking_entry["sub_tools"] = planned_sub_tools[:8]
+                        if safe_thought:
+                            thinking_entry["thought"] = safe_thought
+                        trace.append(thinking_entry)
+                        output_payload = {
+                            **payload,
+                            "phase": current_turn_phase,
+                            "cognitive_tier": active_cognitive_tier,
+                            **({"sub_tools": planned_sub_tools[:8]} if planned_sub_tools else {}),
+                            **({"thought": safe_thought} if safe_thought else {}),
+                        }
                     else:
-                        trace.append({"kind": "answer", "step": event.turn, "ms": duration})
+                        answer_entry: dict[str, Any] = {
+                            "kind": "answer",
+                            "step": event.turn,
+                            "ms": duration,
+                        }
+                        if safe_thought:
+                            answer_entry["thought"] = safe_thought
+                        trace.append(answer_entry)
+                        if safe_thought:
+                            output_payload = {
+                                **payload,
+                                "thought": safe_thought,
+                            }
                 elif event.type == EventType.RUN_COMPLETED:
                     from sag_api.services.claim_repair_service import (
                         audit_and_repair_grounded_answer,
@@ -3542,7 +3945,10 @@ async def generate_stream(
                                 "replaced": bool(streamed_grounded_deltas),
                             }
                         else:
-                            canonical_answer = empty_response or no_answer_text(query=plan.query)
+                            canonical_answer = empty_response or _meeting_or_default_no_answer_text(
+                                query=plan.query,
+                                channel_profile=plan.channel_profile,
+                            )
                             internal_citations = []
                             external_citations = []
                             used_session_citations = []
@@ -3797,7 +4203,10 @@ async def generate_stream(
                                                 ),
                                             }
                                 if not repaired_op_ok:
-                                    canonical_answer = empty_response or no_answer_text(query=plan.query)
+                                    canonical_answer = empty_response or _meeting_or_default_no_answer_text(
+                                        query=plan.query,
+                                        channel_profile=plan.channel_profile,
+                                    )
                                     internal_citations = []
                                     external_citations = []
                                     used_session_citations = []
@@ -3821,7 +4230,10 @@ async def generate_stream(
                                         "replaced": bool(streamed_grounded_deltas),
                                     }
                         elif not op_nums_ok and op_ev_by_ref:
-                            canonical_answer = empty_response or no_answer_text(query=plan.query)
+                            canonical_answer = empty_response or _meeting_or_default_no_answer_text(
+                                query=plan.query,
+                                channel_profile=plan.channel_profile,
+                            )
                             internal_citations = []
                             external_citations = []
                             used_session_citations = []
@@ -3836,24 +4248,60 @@ async def generate_stream(
                                 "replaced": bool(streamed_grounded_deltas),
                             }
                         else:
-                            fast_passed = bool(
-                                not op_ev_by_ref
+                            hybrid_fast_passed = False
+                            if (
+                                op_ev_by_ref
+                                and op_nums_ok
                                 and getattr(settings, "cognitive_deterministic_audit_gate_enabled", True)
-                                and can_fast_pass_claim_audit(
-                                    query=plan.query,
+                            ):
+                                hyb_pre = run_deterministic_pre_audit(
                                     answer=canonical_answer,
                                     evidence_by_n=ev_by_n,
-                                    evidence_meta_by_n=ev_meta_by_n,
                                     session_evidence_by_ref=sess_ev_by_ref,
-                                    search_context_called=(
-                                        host_context.search_context_called
-                                        or host_context.knowledge_tool_called
-                                    ),
+                                    evidence_meta_by_n=ev_meta_by_n,
+                                    operational_evidence_by_ref=op_ev_by_ref,
+                                    query=plan.query,
+                                )
+                                has_conflict_meta = any(
+                                    any(
+                                        marker in str(ev_meta_by_n.get(n) or "").lower()
+                                        for marker in ("active_conflict", "superseded", "xung đột", "bản cũ")
+                                    )
+                                    for n in hyb_pre.valid_citation_numbers
+                                )
+                                hybrid_fast_passed = bool(
+                                    not hyb_pre.invalid_citation_numbers
+                                    and not hyb_pre.suspect_numbers
+                                    and not hyb_pre.looks_like_pure_refusal
+                                    and not has_conflict_meta
+                                    and (bool(hyb_pre.valid_citation_numbers) or bool(sess_ev_by_ref))
+                                )
+
+                            fast_passed = bool(
+                                hybrid_fast_passed
+                                or (
+                                    not op_ev_by_ref
+                                    and getattr(settings, "cognitive_deterministic_audit_gate_enabled", True)
+                                    and can_fast_pass_claim_audit(
+                                        query=plan.query,
+                                        answer=canonical_answer,
+                                        evidence_by_n=ev_by_n,
+                                        evidence_meta_by_n=ev_meta_by_n,
+                                        session_evidence_by_ref=sess_ev_by_ref,
+                                        search_context_called=(
+                                            host_context.search_context_called
+                                            or host_context.knowledge_tool_called
+                                        ),
+                                    )
                                 )
                             )
                             if fast_passed:
                                 verification_meta = {
-                                    "status": "verified_fast_pass",
+                                    "status": (
+                                        "verified_hybrid_fast_pass"
+                                        if hybrid_fast_passed
+                                        else "verified_fast_pass"
+                                    ),
                                     "verified": True,
                                     "degraded": False,
                                     "reason": None,
@@ -3882,7 +4330,10 @@ async def generate_stream(
                                         overall_degraded_reason or repair_out.degraded_reason or "entailment_verifier_failed"
                                     )
                                 if repair_out.answer_status == "no_answer":
-                                    canonical_answer = empty_response or no_answer_text(query=plan.query)
+                                    canonical_answer = empty_response or _meeting_or_default_no_answer_text(
+                                        query=plan.query,
+                                        channel_profile=plan.channel_profile,
+                                    )
                                     internal_citations = []
                                     external_citations = []
                                     used_session_citations = []
@@ -3918,7 +4369,10 @@ async def generate_stream(
                                                 query=plan.query,
                                             )
                                             if not rep_ok:
-                                                canonical_answer = empty_response or no_answer_text(query=plan.query)
+                                                canonical_answer = empty_response or _meeting_or_default_no_answer_text(
+                                                    query=plan.query,
+                                                    channel_profile=plan.channel_profile,
+                                                )
                                                 internal_citations = []
                                                 external_citations = []
                                                 used_session_citations = []
@@ -3992,6 +4446,20 @@ async def generate_stream(
                     ]
                     if evidence_capture is not None:
                         evidence_capture.record_final_citations(internal_citations)
+                    cited_evidence_count = (
+                        len(used_operational_citations)
+                        + sum(1 for c in internal_citations if c.get("claim_level") == "claim")
+                        + sum(1 for c in external_citations if c.get("claim_level") == "claim")
+                        + sum(1 for c in used_session_citations if c.get("claim_level") == "claim")
+                    )
+                    for idx_tr in range(len(trace) - 1, -1, -1):
+                        if trace[idx_tr].get("kind") == "answer":
+                            trace[idx_tr] = {
+                                **trace[idx_tr],
+                                "count": cited_evidence_count,
+                                "verification_status": verification_meta.get("status"),
+                            }
+                            break
                     session_step = _build_session_audit_step(
                         plan_audit_trace,
                         used_session_citations=(

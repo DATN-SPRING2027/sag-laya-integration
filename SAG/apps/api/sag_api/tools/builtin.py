@@ -327,8 +327,14 @@ class SearchContextTool(Tool):
                 stats=outcome.stats,
                 evidence_status=evidence_status,
             )
+            empty_msg = "(Không có đủ tài liệu có thể truy xuất để trả lời.)"
+            if ctx.run_capability and not ctx.operational_tool_called:
+                empty_msg += (
+                    " Gợi ý: Kho tài liệu không khớp câu hỏi này; hãy gọi `execute_code` để kiểm tra "
+                    "dữ liệu vận hành trực tiếp của dự án (thông tin dự án, công việc, tiến độ, thành viên, ghi chú)."
+                )
             return ToolResult(
-                content="(Không có đủ tài liệu có thể truy xuất để trả lời.)",
+                content=empty_msg,
                 citations=[],
                 search_evidence=(
                     project_search_evidence(outcome.sections, (), status=evidence_status)

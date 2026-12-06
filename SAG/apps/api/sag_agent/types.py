@@ -32,6 +32,7 @@ class EventType(StrEnum):
     TURN_STARTED = "turn.started"
     TURN_COMPLETED = "turn.completed"
     MESSAGE_STARTED = "message.started"
+    REASONING_DELTA = "reasoning.delta"
     MESSAGE_DELTA = "message.delta"
     MESSAGE_COMPLETED = "message.completed"
     TOOL_STARTED = "tool.started"

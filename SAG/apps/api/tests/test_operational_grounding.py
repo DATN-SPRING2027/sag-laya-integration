@@ -274,6 +274,20 @@ async def test_operational_query_with_accurate_r1_answer_succeeds(monkeypatch: p
         assert completed["cognitive_tier"] == "tier1_fast_grounded"
         assert "[R1]" in completed["output"]
         assert any(c.get("ref") == "R1" and c.get("provenance") == "operational_live" for c in completed["citations"])
+        exec_step = next(
+            (s for s in (completed.get("steps") or []) if s.get("kind") == "tool" and s.get("name") == "execute_code"),
+            None,
+        )
+        assert exec_step is not None
+        assert exec_step["count"] == 1
+        assert "continuum_get_project_task_summary" in exec_step.get("details", {}).get("sub_tools", [])
+        answer_step = next(
+            (s for s in (completed.get("steps") or []) if s.get("kind") == "answer"),
+            None,
+        )
+        assert answer_step is not None
+        assert answer_step["count"] == 1
+        assert answer_step["verification_status"] == "verified_operational_fast_pass"
     finally:
         await sandbox.close()
 
@@ -866,3 +880,197 @@ async def test_regeneration_disables_writes_and_reuses_original_receipt() -> Non
         assert len(llm.calls[0]["request"].tools) == 0
     finally:
         await sandbox.close()
+
+
+@pytest.mark.asyncio
+async def test_unified_planes_cross_plane_pivot_and_zero_llm_hybrid_fast_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cognitive Agent Loop:
+    1) Mounts BOTH `search_context` and `execute_code` even when `question_scope == 'application'`,
+       and escalates to Gear 2 (`enable_thinking=True`) if Turn 1 `search_context` returns empty before Turn 2 pivots to `execute_code`.
+    2) Clean hybrid `[1] + [R1]` answers pass deterministic `verified_hybrid_fast_pass` in 0ms without calling LLM critic!
+    """
+    from sag_api.sag.dto import SearchOutcome
+    from sag_api.services import agent_service, search_unit_retrieval_service
+
+    fake_source = SimpleNamespace(id="s1", name="Docs", sag_source_config_id="cfg-1")
+    monkeypatch.setattr(agent_service, "resolve_sources", AsyncMock(return_value=[fake_source]))
+    monkeypatch.setattr(agent_service, "resolve_mcp_specs", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        search_unit_retrieval_service,
+        "retrieve_search_unit_sections",
+        AsyncMock(return_value=SearchOutcome(query="dự án", sections=[], stats={})),
+    )
+
+    catalog = _load_catalog()
+    ipc = AsyncMock()
+    ipc.call_read.return_value = {"total": 3, "overdueCount": 2}
+    sandbox = SandboxRunner(min_processes=1, max_processes=1, pre_warm=1)
+    await sandbox.start()
+
+    # Scenario A: Turn 1 tries search_context (returns empty) -> Turn 2 pivots to execute_code -> Turn 3 synthesizes [R1]
+    pivot_llm = _FakeLLM(
+        [
+            {
+                "tool_calls": [
+                    {
+                        "id": "call_kb_empty",
+                        "name": "search_context",
+                        "arguments": json.dumps({"query": "tiến độ dự án kỳ 8"}),
+                    }
+                ]
+            },
+            {
+                "tool_calls": [
+                    {
+                        "id": "call_op_pivot",
+                        "name": "execute_code",
+                        "arguments": json.dumps(
+                            {
+                                "code": f'await call_tool("continuum_get_project_task_summary", {{"projectId": "{PROJECT_ID}"}})'
+                            }
+                        ),
+                    }
+                ]
+            },
+            {"content": "Dự án hiện có 3 đầu việc, trong đó 2 việc đang quá hạn [R1]."},
+        ]
+    )
+    plan_pivot = AskPlan(
+        query="Kiểm tra giúp các công việc quá hạn hiện tại.",
+        messages=[
+            {"role": "system", "content": "You are Continuum assistant."},
+            {"role": "user", "content": "Kiểm tra giúp các công việc quá hạn hiện tại."},
+        ],
+        citations=[],
+        source_ids=[],
+        route_decision={
+            "coarse_intent": "KNOWLEDGE",
+            "question_scope": "application",
+            "memory_scope": "none",
+            "intent_flags": {"needs_retrieval": True},
+            "confidence": 0.91,
+        },
+    )
+    agent = SimpleNamespace(id="a1", name="Test", persona={}, is_default=True)
+    try:
+        completed_a = None
+        async for ev in generate_stream(
+            _dummy_session_factory(),
+            plan=plan_pivot,
+            agent=agent,
+            thread_id=None,
+            engine_manager=SimpleNamespace(),  # type: ignore[arg-type]
+            llm=pivot_llm,  # type: ignore[arg-type]
+            tool_registry=default_registry,
+            knowledge_only=True,
+            principal=SimpleNamespace(
+                subject="u1",
+                organization_id="660000000000000000000099",
+                allowed_project_ids=frozenset({PROJECT_ID}),
+                allowed_partition_ids=frozenset({PROJECT_ID}),
+            ),  # type: ignore[arg-type]
+            run_capability="cap-pivot-1",
+            operational_catalog=catalog,
+            operational_ipc=ipc,
+            sandbox_runner=sandbox,
+        ):
+            if ev.type == EventType.RUN_COMPLETED.value:
+                completed_a = ev.data["payload"]
+
+        assert completed_a is not None
+        # Both planes mounted simultaneously even under question_scope="application"!
+        turn1_tool_names = {t["function"]["name"] for t in pivot_llm.calls[0]["request"].tools}
+        assert "search_context" in turn1_tool_names
+        assert "execute_code" in turn1_tool_names
+        assert pivot_llm.calls[0]["request"].tool_choice == "required"
+        # Turn 2 escalated to Gear 2 thinking after empty search_context!
+        assert pivot_llm.calls[1]["request"].metadata.get("enable_thinking") is True
+        assert completed_a["answer_status"] == "answered"
+        assert "[R1]" in completed_a["output"]
+
+        # Scenario B: Clean Hybrid [1] + [R1] fast-passes in 0ms with ZERO calls to llm.complete!
+        critic_calls = 0
+
+        async def _should_not_call_critic(*_a, **_kw):
+            nonlocal critic_calls
+            critic_calls += 1
+            raise AssertionError("Hybrid deterministic fast-pass should not invoke slow LLM critic!")
+
+        hybrid_llm = _FakeLLM(
+            [
+                {
+                    "tool_calls": [
+                        {
+                            "id": "call_op_hyb",
+                            "name": "execute_code",
+                            "arguments": json.dumps(
+                                {
+                                    "code": f'await call_tool("continuum_get_project_task_summary", {{"projectId": "{PROJECT_ID}"}})'
+                                }
+                            ),
+                        }
+                    ]
+                },
+                {
+                    "content": "Theo chính sách SLA, lỗi mức cao phải xử lý trong 24 giờ [1]. Hiện tại dự án có 2 task quá hạn trên tổng số 3 task [R1]."
+                },
+            ]
+        )
+        hybrid_llm.complete = _should_not_call_critic  # type: ignore[method-assign]
+        plan_hyb = AskPlan(
+            query="Đối chiếu SLA với số task quá hạn hiện tại.",
+            messages=[
+                {"role": "system", "content": "You are Continuum assistant."},
+                {"role": "user", "content": "Đối chiếu SLA với số task quá hạn hiện tại."},
+            ],
+            citations=[
+                {
+                    "n": 1,
+                    "chunk_id": "chk-1",
+                    "source_id": "s1",
+                    "document_id": "doc-1",
+                    "document_version_id": "ver-1",
+                    "page_from": 1,
+                    "page_to": 1,
+                    "anchor": "p1-chk-1",
+                    "document_name": "SLA Policy",
+                    "snippet": "Theo chính sách SLA, lỗi mức cao phải xử lý trong 24 giờ.",
+                    "_verifier_content": "Theo chính sách SLA, lỗi mức cao phải xử lý trong 24 giờ.",
+                }
+            ],
+            source_ids=[],
+            route_decision={
+                "coarse_intent": "FACTUAL",
+                "question_scope": "project",
+                "memory_scope": "project_documents",
+                "intent_flags": {"needs_retrieval": True},
+                "confidence": 0.95,
+            },
+        )
+        completed_b = None
+        async for ev in generate_stream(
+            _dummy_session_factory(),
+            plan=plan_hyb,
+            agent=agent,
+            thread_id=None,
+            engine_manager=SimpleNamespace(),  # type: ignore[arg-type]
+            llm=hybrid_llm,  # type: ignore[arg-type]
+            tool_registry=default_registry,
+            knowledge_only=True,
+            run_capability="cap-hyb-fast",
+            operational_catalog=catalog,
+            operational_ipc=ipc,
+            sandbox_runner=sandbox,
+        ):
+            if ev.type == EventType.RUN_COMPLETED.value:
+                completed_b = ev.data["payload"]
+
+        assert completed_b is not None
+        assert completed_b["answer_status"] == "answered"
+        assert critic_calls == 0
+        assert "[1]" in completed_b["output"] and "[R1]" in completed_b["output"]
+    finally:
+        await sandbox.close()
+

@@ -1056,7 +1056,15 @@ def _message_operational_project_ids(message: Message) -> tuple[bool, set[str] |
             op_scope = step.get("operational_scope") or (
                 details.get("operational_scope") if isinstance(details, dict) else None
             )
-            if op_scope == "actor_personal":
+            if op_scope in {"actor_personal", "no_data"}:
+                continue
+            step_has_error = bool(step.get("error")) or (
+                isinstance(details, dict) and bool(details.get("error"))
+            )
+            step_count = step.get("count")
+            if step_count is None and isinstance(details, dict):
+                step_count = details.get("count")
+            if step_has_error and (step_count is None or step_count == 0):
                 continue
             return (True, None)
 
@@ -1310,6 +1318,8 @@ class AskPlan:
     route_decision: dict[str, Any] | None = None
     session_citations: list[dict[str, Any]] = field(default_factory=list)
     channel_profile: str | None = None
+    meeting_title: str | None = None
+    meeting_participants: list[str] = field(default_factory=list)
     pending_proposal: dict[str, Any] | None = None
     read_only_regeneration: bool = False
     prior_operational_receipt: dict[str, Any] | None = None

@@ -392,6 +392,10 @@ class OperationalCatalog:
             else tool.write_policy
         )
         notes_suffix = f" | Params: {'; '.join(param_notes)}" if param_notes else ""
+        if tool.name == "continuum_list_project_members":
+            notes_suffix += " | Note: leaders are included in members; deduplicate by userId/id (never add len(members)+len(leaders))."
+        elif tool.name == "continuum_get_project_task_summary":
+            notes_suffix += " | Note: byStatus, byPriority, byType, byAssignee, openByAssignee are lists of {key, count} dicts (NOT mappings) — iterate or convert via {x['key']: x['count'] for x in ...}."
         return (
             f"- {tool.name}({', '.join(params)}) -> {tool.output_hint} "
             f"[{policy_tag}]: {tool.description}{notes_suffix}"
@@ -460,6 +464,54 @@ class OperationalCatalog:
 
         scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
         return [item[2] for item in scored[:limit]]
+
+    def select_planning_signatures(
+        self,
+        query: str,
+        *,
+        project_scoped: bool = True,
+        allow_personal: bool = True,
+        limit: int = 10,
+    ) -> list[OperationalToolSpec]:
+        """Return query-matched signatures merged with core workspace signatures so open-ended queries never fly blind."""
+        core_names: tuple[str, ...] = (
+            (
+                "continuum_get_project",
+                "continuum_get_project_task_summary",
+                "continuum_list_tasks",
+                "continuum_list_project_members",
+                "continuum_list_sprints",
+                "continuum_list_work_notes",
+                "continuum_list_documents",
+            )
+            if project_scoped
+            else (
+                "continuum_list_projects",
+                "continuum_get_project",
+                "continuum_get_project_task_summary",
+                "continuum_list_tasks",
+            )
+        )
+        matched = self.search(query, limit=min(6, max(1, limit)))
+        out: list[OperationalToolSpec] = []
+        seen: set[str] = set()
+        for spec in matched:
+            if not allow_personal and spec.name == "continuum_notifications":
+                continue
+            if spec.name not in seen:
+                seen.add(spec.name)
+                out.append(spec)
+        for name in core_names:
+            if len(out) >= limit:
+                break
+            if name in seen:
+                continue
+            spec = self.get(name)
+            if spec is not None:
+                seen.add(name)
+                out.append(spec)
+        return out
+
 
 
 class OperationalCatalogCache:

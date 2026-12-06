@@ -336,3 +336,256 @@ async def test_voice_channel_forces_draft_staging_for_create_task_and_supports_p
         writes_override=patched,
     )
 
+
+@pytest.mark.asyncio
+async def test_meeting_javis_private_profile_prior_turns_roster_and_fast_operational_routing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify meeting_private_text, ephemeral prior_turns working memory, roster, and fast Vi/En operational routing."""
+    monkeypatch.setattr(settings, "bff_service_token", VALID_SERVICE_TOKEN)
+    fake_llm = SimpleNamespace(configured=True)
+    fake_agent = SimpleNamespace(id="agent-default", name="Continuum", persona={}, is_default=True)
+    monkeypatch.setattr(svc, "get_default_agent", AsyncMock(return_value=fake_agent))
+
+    captured_plans: list[Any] = []
+
+    async def _fake_generate_stream(
+        _session_factory: Any, **kwargs: Any
+    ) -> AsyncIterator[agent_service.AgentStreamEvent]:
+        captured_plans.append(kwargs["plan"])
+        yield agent_service.AgentStreamEvent(
+            type=EventType.RUN_COMPLETED.value,
+            data={
+                "version": 1,
+                "type": EventType.RUN_COMPLETED.value,
+                "run_id": "run-priv-1",
+                "sequence": 1,
+                "timestamp": datetime.now(UTC).isoformat(),
+                "turn": 1,
+                "payload": {
+                    "output": "Đã chuẩn bị bản nháp task mới [R1].",
+                    "citations": [],
+                    "steps": [],
+                    "answer_status": "answered",
+                },
+            },
+        )
+
+    monkeypatch.setattr(agent_service, "generate_stream", _fake_generate_stream)
+
+    app = create_app()
+    app.dependency_overrides[get_llm] = lambda: fake_llm
+    app.dependency_overrides[get_session] = lambda: AsyncMock()
+    app.dependency_overrides[get_engine_manager] = lambda: SimpleNamespace()
+    app.dependency_overrides[get_tool_registry] = lambda: SimpleNamespace()
+    app.dependency_overrides[get_agent_runtime] = lambda: SimpleNamespace()
+
+    payload = {
+        "query": "Tạo giúp tôi một task mới với tiêu đề 'E2E Live Test' mức độ ưu tiên HIGH trong dự án này",
+        "speaker_name": "Development Project Leader",
+        "scope": "PRIVATE",
+        "channel_profile": "meeting_private_text",
+        "meeting_title": "Họp Sprint Kỳ 8",
+        "participants": ["Development Project Leader", "Trần Minh"],
+        "prior_turns": [
+            {
+                "scope": "ROOM",
+                "speaker_name": "Development Project Leader",
+                "query": "Dự án có mấy task?",
+                "answer": "Dự án hiện có 2 task [R1].",
+                "ts_ms": 1733200001000,
+            }
+        ],
+        "rolling_context": [
+            {
+                "speaker_id": SPEAKER_B_ID,
+                "speaker_name": "Trần Minh",
+                "ts_ms": 1733200002000,
+                "text": "Nhớ tạo thêm task kiểm thử E2E nhé.",
+            }
+        ],
+    }
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(ENDPOINT, headers=_headers(user_id=SPEAKER_A_ID), json=payload)
+        assert resp.status_code == 200
+
+        # English summary of tasks also fast-routes into operational application scope
+        resp_en = await client.post(
+            ENDPOINT,
+            headers=_headers(user_id=SPEAKER_A_ID),
+            json={
+                "query": "Show a summary of all tasks in this project",
+                "scope": "ROOM",
+                "channel_profile": "meeting_voice",
+            },
+        )
+        assert resp_en.status_code == 200
+
+    assert len(captured_plans) == 2
+    priv_plan = captured_plans[0]
+    assert priv_plan.channel_profile == "meeting_private_text"
+    assert priv_plan.meeting_title == "Họp Sprint Kỳ 8"
+    assert priv_plan.meeting_participants == ["Development Project Leader", "Trần Minh"]
+    assert priv_plan.route_decision is not None
+    assert priv_plan.route_decision["question_scope"] == "application"
+    assert priv_plan.route_decision["coarse_intent"] == "COMMAND"
+    # Ephemeral prior turn is present in message history so follow-up pronouns work
+    joined_msgs = json.dumps(priv_plan.messages, ensure_ascii=False)
+    assert "Dự án hiện có 2 task [R1]." in joined_msgs
+
+    en_plan = captured_plans[1]
+    assert en_plan.route_decision is not None
+    assert en_plan.route_decision["question_scope"] == "application"
+
+    # Colloquial STT-misheard Vietnamese query ("việc nào đang chế" for "trễ") must route operational, not RAG abstention!
+    from sag_api.api.v1.meeting_javis import _fast_meeting_route_decision
+
+    stt_route = _fast_meeting_route_decision(
+        "Javis ơi, hiện tại trong dự án có việc nào đang chế hay không?",
+        has_session_context=False,
+    )
+    assert stt_route["question_scope"] == "application"
+    assert stt_route["reason_codes"] == ["MEETING_FAST_OPERATIONAL"]
+
+    # Open-ended & analytical questions enter unified project cognitive deep mode (`multi_hop` + `hybrid_both`)!
+    for analytical_q in (
+        "dự án hiện tại đang làm gì?",
+        "phân tích rủi ro lớn nhất và điểm nghẽn của nhóm hiện nay",
+    ):
+        r_ana = _fast_meeting_route_decision(analytical_q, has_session_context=True)
+        assert r_ana["question_scope"] == "project"
+        assert r_ana["memory_scope"] == "hybrid_both"
+        assert r_ana["retrieval_mode_hint"] == "multi_hop"
+        assert r_ana["reason_codes"] == ["MEETING_FAST_COGNITIVE_DEEP"]
+
+    # Explicit document/runbook question without operational cues keeps hybrid doc search open
+    r_doc = _fast_meeting_route_decision("Xem tài liệu runbook KMS nói gì?", has_session_context=False)
+    assert r_doc["reason_codes"] == ["MEETING_FAST_HYBRID"]
+    assert "Chế độ Đồng nghiệp Giọng nói" in agent_service.build_meeting_voice_scene_note(
+        "Javis ơi, hiện tại trong dự án có việc nào đang chế hay không?"
+    )
+    fallback_msg = agent_service._meeting_or_default_no_answer_text(
+        query="hiện tại có việc nào đang chế không?",
+        channel_profile="meeting_voice",
+    )
+    assert "Cơ sở tri thức hiện có" not in fallback_msg
+    assert "Mình chưa tìm thấy" in fallback_msg
+
+
+@pytest.mark.asyncio
+async def test_hybrid_tools_do_not_force_search_context_and_private_channel_stages_drafts() -> None:
+    """Ensure hybrid mode lets LLM pick execute_code or search_context, and meeting_private_text stages drafts."""
+    from sag_api.tools.base import ToolContext
+    from sag_api.tools.codemode import ExecuteCodeTool
+    from sag_api.tools.operational_catalog import OperationalCatalog
+    from sag_api.tools.sandbox import SandboxOutcome
+
+    t_search = SimpleNamespace(
+        spec=SimpleNamespace(name="search_context", capabilities=frozenset({"research"}))
+    )
+    t_exec = SimpleNamespace(
+        spec=SimpleNamespace(name="execute_code", capabilities=frozenset({"research"}))
+    )
+    choice = await agent_service._initial_tool_choice(
+        "Show all tasks and architecture docs",
+        (t_search, t_exec),
+        knowledge_only=True,
+        scoped=False,
+        route_decision={"coarse_intent": "KNOWLEDGE", "question_scope": "project", "confidence": 0.9},
+        session_grounded=False,
+        has_prior_turns=False,
+        public_scope=False,
+        require_project_grounding=True,
+        llm_client=None,
+    )
+    assert choice == "required"
+
+    # When BOTH planes are mounted (`search_context` + `execute_code`), `initial_tool_choice` is `"required"`
+    # even for `question_scope == "application"` so the Cognitive Loop chooses freely across both planes;
+    # when ONLY `execute_code` is mounted (no project docs), it pins `execute_code`.
+    op_choice_both = await agent_service._initial_tool_choice(
+        "Cho tôi xem tổng quan các công việc trong dự án này",
+        (t_search, t_exec),
+        knowledge_only=True,
+        scoped=False,
+        route_decision={"coarse_intent": "KNOWLEDGE", "question_scope": "application", "confidence": 0.94},
+        session_grounded=False,
+        has_prior_turns=False,
+        public_scope=False,
+        require_project_grounding=True,
+        llm_client=None,
+    )
+    assert op_choice_both == "required"
+
+    op_choice_only_exec = await agent_service._initial_tool_choice(
+        "Cho tôi xem tổng quan các công việc trong dự án này",
+        (t_exec,),
+        knowledge_only=True,
+        scoped=False,
+        route_decision={"coarse_intent": "KNOWLEDGE", "question_scope": "application", "confidence": 0.94},
+        session_grounded=False,
+        has_prior_turns=False,
+        public_scope=False,
+        require_project_grounding=False,
+        llm_client=None,
+    )
+    assert op_choice_only_exec == {"type": "function", "function": {"name": "execute_code"}}
+
+    catalog = OperationalCatalog.from_payload(
+        {
+            "hash": "h2",
+            "tools": [
+                {
+                    "name": "continuum_create_task",
+                    "summary": "Create task",
+                    "description": "Create task",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"projectId": {"type": "string"}, "title": {"type": "string"}},
+                        "required": ["projectId", "title"],
+                    },
+                    "read_only": False,
+                    "destructive": False,
+                    "write_policy": "safe_write",
+                    "required_scope": "READ_WRITE",
+                    "output_hint": "{id, key, title}",
+                }
+            ],
+        }
+    )
+    ipc = AsyncMock()
+    ipc.preflight_writes.return_value = {
+        "ok": True,
+        "preflight_ok": True,
+        "items": [{"name": "continuum_create_task", "ok": True}],
+    }
+    ipc.create_proposal.return_value = {
+        "ok": True,
+        "proposal_id": "prop-priv-draft-1",
+        "expires_at": (datetime.now(UTC) + timedelta(minutes=10)).isoformat(),
+    }
+
+    class _FakeSandbox:
+        async def run(self, _code: str, *, host_functions: dict[str, Any], **_kw: Any) -> SandboxOutcome:
+            out = await host_functions["call_tool"](
+                "continuum_create_task",
+                {"projectId": VALID_PROJECT_ID, "title": "Private Draft Task"},
+            )
+            return SandboxOutcome(status="ok", output=out, stdout="", elapsed_ms=1.0)
+
+    tool = ExecuteCodeTool(catalog=catalog, ipc_client=ipc, sandbox_runner=_FakeSandbox())  # type: ignore[arg-type]
+    ctx = ToolContext(
+        engine_manager=SimpleNamespace(),  # type: ignore[arg-type]
+        run_capability="rcap_priv_1",
+        user_query="Create task Private Draft Task",
+        operational_project_id=VALID_PROJECT_ID,
+        channel_profile="meeting_private_text",
+    )
+    res = await tool.invoke({"code": "await call_tool(...)"}, ctx)
+    parsed = json.loads(res.content)
+    assert parsed["write_resolution"]["mode"] == "awaiting_user_confirmation"
+    ipc.commit_proposal.assert_not_called()
+
+

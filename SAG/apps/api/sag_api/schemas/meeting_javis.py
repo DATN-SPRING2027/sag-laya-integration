@@ -25,13 +25,28 @@ class PendingProposalIn(BaseModel):
     patched_writes: list[dict[str, Any]] | None = Field(default=None, max_length=20)
 
 
+class MeetingPriorTurnIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scope: Literal["ROOM", "PRIVATE"] = Field(default="ROOM")
+    speaker_name: str = Field(default="Participant", max_length=120)
+    query: str = Field(..., min_length=1, max_length=2000)
+    answer: str = Field(..., min_length=1, max_length=4000)
+    ts_ms: int = Field(default=0, ge=0)
+
+
 class MeetingJavisAskRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     query: str = Field(..., min_length=1, max_length=2000)
     speaker_name: str | None = Field(default=None, max_length=120)
     scope: Literal["ROOM", "PRIVATE"] = Field(default="ROOM")
-    channel_profile: Literal["meeting_voice", "default"] = Field(default="meeting_voice")
+    channel_profile: Literal["meeting_voice", "meeting_private_text", "default"] = Field(
+        default="meeting_voice"
+    )
+    meeting_title: str | None = Field(default=None, max_length=200)
+    participants: list[str] = Field(default_factory=list, max_length=50)
+    prior_turns: list[MeetingPriorTurnIn] = Field(default_factory=list, max_length=12)
     rolling_context: list[RollingUtteranceIn] = Field(default_factory=list, max_length=16)
     pending_proposal: PendingProposalIn | None = Field(default=None)
     source_ids: list[str] | None = Field(default=None, max_length=64)

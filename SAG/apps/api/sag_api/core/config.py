@@ -243,7 +243,7 @@ class Settings(BaseSettings):
     cognitive_max_ooda_iterations: int = Field(default=2, ge=1, le=4)
     cognitive_gear2_max_turns: int = Field(default=4, ge=1, le=8)
     # Bounded interleaved thinking budget for Gear 2 turns on Qwen3.5-35B-A3B (0 disables thinking)
-    cognitive_thinking_budget: int = Field(default=512, ge=0, le=4096)
+    cognitive_thinking_budget: int = Field(default=4096, ge=0, le=16384)
     cognitive_stream_verified_mode: Literal[
         "buffered_with_progress", "progressive_then_verify"
     ] = "progressive_then_verify"

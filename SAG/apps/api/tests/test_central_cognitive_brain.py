@@ -553,11 +553,11 @@ async def test_unified_generate_stream_gear1_auto_escalates_to_gear2_and_skips_r
             )
         ]
 
-    # Turn 1 started in Gear 1 (enable_thinking=False); Turn 2 escalated to Gear 2 (enable_thinking=True, budget=512)!
+    # Turn 1 started in Gear 1 (enable_thinking=False); Turn 2 escalated to Gear 2 (enable_thinking=True, budget=4096)!
     assert len(turn_metadatas) == 2
     assert turn_metadatas[0].get("enable_thinking") is False
     assert turn_metadatas[1].get("enable_thinking") is True
-    assert turn_metadatas[1].get("thinking_budget") == 512
+    assert turn_metadatas[1].get("thinking_budget") == 4096
 
     # Live MESSAGE_DELTA events streamed BEFORE RUN_COMPLETED!
     event_types = [e.type for e in events]
@@ -681,7 +681,7 @@ async def test_unified_generate_stream_tier2_runs_on_agent_runtime_with_parallel
     assert len(seen_requests) == 2
     assert seen_requests[0][0] == "required"
     assert seen_requests[0][1].get("enable_thinking") is True
-    assert seen_requests[0][1].get("thinking_budget") == 512
+    assert seen_requests[0][1].get("thinking_budget") == 4096
     completed = next(e for e in events if e.type == EventType.RUN_COMPLETED.value)
     assert completed.data["payload"]["cognitive_tier"] == "tier2_deep_ooda"
     assert completed.data["payload"]["answer_status"] == "answered"
@@ -738,5 +738,123 @@ async def test_memory_store_wipes_reasoning_inline_think_blocked_and_litellm_pol
     assert all(m.reasoning_content is None for m in res.messages)
     assert stored is not None
     assert all(m.reasoning_content is None for m in stored.messages)
+
+
+@pytest.mark.asyncio
+async def test_reasoning_delta_and_message_completed_thought_and_result_summary() -> None:
+    """Native & inline reasoning streams via EventType.REASONING_DELTA and attaches top-level
+    'thought' on MESSAGE_COMPLETED while keeping message.reasoning_content stripped."""
+    from sag_api.services.agent_service import _build_safe_tool_result_summary
+
+    class ThinkingModel:
+        async def stream_turn(
+            self, _request: ModelRequest, _cancellation: CancellationToken
+        ) -> AsyncIterator[ModelChunk]:
+            yield ModelChunk(reasoning_delta="Phân tích mục đích câu hỏi: ")
+            yield ModelChunk(reasoning_delta="kiểm tra mô tả dự án và tài liệu.")
+            yield ModelChunk(text_delta="Dự án đang xây dựng hệ thống quản lý.")
+            yield ModelChunk(finish_reason="stop", usage=Usage(input_tokens=40, output_tokens=15))
+
+    async with AgentRuntime() as rt:
+        handle = rt.run(Agent(name="thinker", model=ThinkingModel()), "Dự án đang làm gì?")
+        events = [ev async for ev in handle]
+
+    reasoning_deltas = [
+        e.payload["delta"] for e in events if e.type == EventType.REASONING_DELTA
+    ]
+    assert "".join(reasoning_deltas) == (
+        "Phân tích mục đích câu hỏi: kiểm tra mô tả dự án và tài liệu."
+    )
+    msg_done = next(e for e in events if e.type == EventType.MESSAGE_COMPLETED)
+    assert msg_done.payload.get("thought") == (
+        "Phân tích mục đích câu hỏi: kiểm tra mô tả dự án và tài liệu."
+    )
+    assert "reasoning_content" not in msg_done.payload["message"]
+
+    rag_summary = _build_safe_tool_result_summary(
+        "search_context",
+        {
+            "count": 2,
+            "matches": [
+                {"document_name": "Architecture Spec"},
+                {"document_name": "Deployment Runbook"},
+            ],
+        },
+    )
+    assert rag_summary == "2: Architecture Spec, Deployment Runbook"
+
+    op_summary = _build_safe_tool_result_summary(
+        "execute_code",
+        {
+            "count": 1,
+            "sub_tools": ["continuum_get_project", "continuum_list_documents"],
+            "output_preview": '{"status": "ok", "result": {"project": {"name": "DATN-KI8"}, "docs": [{"id": "1"}, {"id": "2"}]}}',
+        },
+    )
+    assert op_summary is not None
+    assert "DATN-KI8" in op_summary
+    assert "docs (2)" in op_summary
+
+
+@pytest.mark.asyncio
+async def test_llm_stream_turn_retries_once_on_first_chunk_stall(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When an upstream stream stalls with TimeoutError before any chunk arrives,
+    LLMClient.stream_turn retries once on a fresh stream instead of failing immediately."""
+    from types import SimpleNamespace
+
+    from sag_agent.types import AgentMessage
+    from sag_api.core.config import Settings
+    from sag_api.generation.llm import LLMClient
+
+    attempts = 0
+
+    async def _fake_acompletion(**_kwargs: Any) -> Any:
+        nonlocal attempts
+        attempts += 1
+        current_attempt = attempts
+
+        async def _gen():
+            if current_attempt == 1:
+                raise TimeoutError("Timeout on reading data from socket")
+            yield SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(
+                            reasoning_content="Recovered reasoning.",
+                            content="Recovered answer.",
+                            tool_calls=None,
+                        ),
+                        finish_reason="stop",
+                    )
+                ],
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+            )
+
+        return _gen()
+
+    import litellm
+
+    monkeypatch.setattr(litellm, "acompletion", _fake_acompletion)
+    client = LLMClient(
+        Settings(
+            _env_file=None,
+            llm_provider="openai",
+            llm_base_url="https://api.siliconflow.cn/v1",
+            llm_model="Qwen/Qwen3.5-35B-A3B",
+            llm_api_key="sk-test",
+        )
+    )
+    request = ModelRequest(
+        messages=(AgentMessage(role="user", content="Ping"),),
+        tools=(),
+        metadata={"enable_thinking": True, "thinking_budget": 512},
+    )
+    chunks = [chunk async for chunk in client.stream_turn(request, CancellationToken())]
+    assert attempts == 2
+    assert any(c.reasoning_delta == "Recovered reasoning." for c in chunks)
+    assert any(c.text_delta == "Recovered answer." for c in chunks)
+
 
 

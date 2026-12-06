@@ -318,73 +318,132 @@ class LLMClient:
                 bool(req_enable_thinking),
                 int(req_thinking_budget) if req_thinking_budget is not None else None,
             )
+        _TRANSIENT_STREAM_ERRORS = {
+            "MidStreamFallbackError",
+            "APIConnectionError",
+            "APITimeoutError",
+            "Timeout",
+            "TimeoutError",
+            "ReadTimeout",
+            "RemoteProtocolError",
+            "ServiceUnavailableError",
+            "BadGatewayError",
+            "GatewayTimeoutError",
+            "InternalServerError",
+        }
+        first_chunk_timeout = min(45.0, max(10.0, self._settings.llm_timeout_ms / 1000))
+        max_attempts = 2
         try:
-            stream = await self._create_completion(
-                serialized_messages,
-                tools=list(request.tools) or None,
-                tool_choice=request.tool_choice if request.tools else None,
-                stream=True,
-                temperature=(float(req_temperature) if req_temperature is not None else None),
-                max_tokens=(int(req_max_tokens) if req_max_tokens is not None else None),
-                thinking_override=thinking_override,
-            )
-            async for chunk in stream:
-                cancellation.raise_if_cancelled()
-                choices = _attr(chunk, "choices", []) or []
-                if choices:
-                    choice = choices[0]
-                    finish_reason = _attr(choice, "finish_reason") or finish_reason
-                    delta = _attr(choice, "delta", {})
-                    reasoning_tok = _attr(delta, "reasoning_content")
-                    if reasoning_tok:
-                        reasoning_str = str(reasoning_tok)
-                        reasoning_parts.append(reasoning_str)
-                        yield ModelChunk(reasoning_delta=reasoning_str)
-                    token = _attr(delta, "content")
-                    if token:
-                        collected_parts.append(token)
-                        yield ModelChunk(text_delta=token)
-                    for fallback_index, tool_delta in enumerate(_attr(delta, "tool_calls") or []):
-                        index = _attr(tool_delta, "index")
-                        index = fallback_index if index is None else int(index)
-                        part = tool_parts.setdefault(
-                            index, {"id": "", "name": "", "arguments": ""}
-                        )
-                        tool_id = _attr(tool_delta, "id")
-                        if tool_id:
-                            part["id"] += str(tool_id)
-                        function = _attr(tool_delta, "function")
-                        if function is not None:
-                            name = _attr(function, "name")
-                            arguments = _attr(function, "arguments")
-                            if name:
-                                part["name"] += str(name)
-                            if arguments:
-                                part["arguments"] += (
-                                    arguments
-                                    if isinstance(arguments, str)
-                                    else json.dumps(arguments, ensure_ascii=False)
+            for attempt in range(max_attempts):
+                try:
+                    stream = await self._create_completion(
+                        serialized_messages,
+                        tools=list(request.tools) or None,
+                        tool_choice=request.tool_choice if request.tools else None,
+                        stream=True,
+                        temperature=(float(req_temperature) if req_temperature is not None else None),
+                        max_tokens=(int(req_max_tokens) if req_max_tokens is not None else None),
+                        thinking_override=thinking_override,
+                    )
+                    stream_iter = stream.__aiter__()
+                    received_any_chunk = False
+                    while True:
+                        cancellation.raise_if_cancelled()
+                        try:
+                            if not received_any_chunk and attempt + 1 < max_attempts:
+                                chunk = await asyncio.wait_for(
+                                    stream_iter.__anext__(),
+                                    timeout=first_chunk_timeout,
                                 )
-                raw_usage = _attr(chunk, "usage")
-                if raw_usage is not None:
-                    latest_raw_usage = raw_usage
-                    prompt_details = _attr(raw_usage, "prompt_tokens_details")
-                    completion_details = _attr(raw_usage, "completion_tokens_details")
-                    raw_reasoning_tokens = int(
-                        _attr(completion_details, "reasoning_tokens", 0) or 0
-                    )
-                    if raw_reasoning_tokens == 0 and reasoning_parts:
-                        from sag_api.core.token_usage import estimate_tokens
+                            else:
+                                chunk = await stream_iter.__anext__()
+                        except StopAsyncIteration:
+                            break
+                        received_any_chunk = True
+                        cancellation.raise_if_cancelled()
+                        choices = _attr(chunk, "choices", []) or []
+                        if choices:
+                            choice = choices[0]
+                            finish_reason = _attr(choice, "finish_reason") or finish_reason
+                            delta = _attr(choice, "delta", {})
+                            reasoning_tok = _attr(delta, "reasoning_content")
+                            if reasoning_tok:
+                                reasoning_str = str(reasoning_tok)
+                                reasoning_parts.append(reasoning_str)
+                                yield ModelChunk(reasoning_delta=reasoning_str)
+                            token = _attr(delta, "content")
+                            if token:
+                                collected_parts.append(token)
+                                yield ModelChunk(text_delta=token)
+                            for fallback_index, tool_delta in enumerate(_attr(delta, "tool_calls") or []):
+                                index = _attr(tool_delta, "index")
+                                index = fallback_index if index is None else int(index)
+                                part = tool_parts.setdefault(
+                                    index, {"id": "", "name": "", "arguments": ""}
+                                )
+                                tool_id = _attr(tool_delta, "id")
+                                if tool_id:
+                                    part["id"] += str(tool_id)
+                                function = _attr(tool_delta, "function")
+                                if function is not None:
+                                    name = _attr(function, "name")
+                                    arguments = _attr(function, "arguments")
+                                    if name:
+                                        part["name"] += str(name)
+                                    if arguments:
+                                        part["arguments"] += (
+                                            arguments
+                                            if isinstance(arguments, str)
+                                            else json.dumps(arguments, ensure_ascii=False)
+                                        )
+                        raw_usage = _attr(chunk, "usage")
+                        if raw_usage is not None:
+                            latest_raw_usage = raw_usage
+                            prompt_details = _attr(raw_usage, "prompt_tokens_details")
+                            completion_details = _attr(raw_usage, "completion_tokens_details")
+                            raw_reasoning_tokens = int(
+                                _attr(completion_details, "reasoning_tokens", 0) or 0
+                            )
+                            if raw_reasoning_tokens == 0 and reasoning_parts:
+                                from sag_api.core.text_utils import estimate_tokens
 
-                        raw_reasoning_tokens = estimate_tokens("".join(reasoning_parts))
-                    yield ModelChunk(
-                        usage=Usage(
-                            input_tokens=int(_attr(raw_usage, "prompt_tokens", 0) or 0),
-                            output_tokens=int(_attr(raw_usage, "completion_tokens", 0) or 0),
-                            cached_tokens=int(_attr(prompt_details, "cached_tokens", 0) or 0),
-                            reasoning_tokens=raw_reasoning_tokens,
+                                raw_reasoning_tokens = estimate_tokens("".join(reasoning_parts))
+                            yield ModelChunk(
+                                usage=Usage(
+                                    input_tokens=int(_attr(raw_usage, "prompt_tokens", 0) or 0),
+                                    output_tokens=int(_attr(raw_usage, "completion_tokens", 0) or 0),
+                                    cached_tokens=int(_attr(prompt_details, "cached_tokens", 0) or 0),
+                                    reasoning_tokens=raw_reasoning_tokens,
+                                )
+                            )
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except Exception as stream_err:  # noqa: BLE001
+                    can_retry = (
+                        attempt + 1 < max_attempts
+                        and not collected_parts
+                        and not reasoning_parts
+                        and not tool_parts
+                        and (
+                            type(stream_err).__name__ in _TRANSIENT_STREAM_ERRORS
+                            or isinstance(stream_err, (TimeoutError, ConnectionError))
                         )
                     )
+                    if not can_retry:
+                        raise
+                    log.warning(
+                        "LLM stream_turn stalled/failed before first output (%s); retrying once on fresh connection.",
+                        type(stream_err).__name__,
+                    )
+                    if stream is not None:
+                        try:
+                            await self._close_stream(stream)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        stream = None
+                    finish_reason = None
+                    latest_raw_usage = None
 
             if latest_raw_usage is not None or collected_parts or reasoning_parts or tool_parts:
                 tool_completion_text = (
