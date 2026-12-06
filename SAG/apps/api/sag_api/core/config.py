@@ -237,13 +237,15 @@ class Settings(BaseSettings):
     # 部署方可显式锁定 LLM 接入配置；普通 SAG_LLM_* 仅作为首次启动默认值。
     lock_llm_config: bool = False
     # 透传给 chat/completions 的额外请求体（JSON），如 {"enable_thinking": false}；
-    # 未配置时对 qwen 系模型通过 LiteLLM reasoning_effort=none 统一关闭思考。
+    # 未显式指定时按 llm_default_thinking 配置决定是否开启思考（默认 False，供后台非对话调用低延迟）。
     llm_extra_body: dict | None = None
+    llm_default_thinking: bool = False
     # ── Cognitive Brain (OODA + Hierarchical Tools + Surgical Repair) ───────
     cognitive_max_ooda_iterations: int = Field(default=2, ge=1, le=4)
-    cognitive_gear2_max_turns: int = Field(default=4, ge=1, le=8)
-    # Bounded interleaved thinking budget for Gear 2 turns on Qwen3.5-35B-A3B (0 disables thinking)
+    cognitive_gear2_max_turns: int = Field(default=8, ge=1, le=16)
+    # Bounded interleaved thinking budget for non-Tier-0 grounded turns (0 disables thinking)
     cognitive_thinking_budget: int = Field(default=4096, ge=0, le=16384)
+    cognitive_voice_thinking_budget_cap: int = Field(default=256, ge=0, le=4096)
     cognitive_stream_verified_mode: Literal[
         "buffered_with_progress", "progressive_then_verify"
     ] = "progressive_then_verify"

@@ -272,26 +272,20 @@ def _fast_meeting_route_decision(
     # Substantive meeting turns run on the unified workspace cognitive plane (`project` scope when
     # documents or open-ended project context apply, `application` when pure command/entity action)
     # so both `execute_code` and `search_context` remain available without brittle keyword blindfolds.
-    from sag_api.services.cognitive_router import _COMPLEX_QUERY_RE
-
-    is_deep_analytical = bool(_COMPLEX_QUERY_RE.search(q))
-    retrieval_hint = "multi_hop" if is_deep_analytical else "auto"
     mem_scope = "hybrid_both" if has_session_context else "project_documents"
 
-    if has_doc or is_deep_analytical or not has_op_entity:
+    if has_doc or not has_op_entity:
         return {
             "coarse_intent": "COMMAND" if has_write else "KNOWLEDGE",
             "question_scope": "project",
             "memory_scope": mem_scope,
             "temporal_mode": "current_effective",
             "answer_shape": "fact_answer",
-            "retrieval_mode_hint": retrieval_hint,
+            "retrieval_mode_hint": "auto",
             "confidence": 0.92,
             "is_chitchat": False,
             "intent_flags": base_flags,
-            "reason_codes": [
-                "MEETING_FAST_COGNITIVE_DEEP" if is_deep_analytical else "MEETING_FAST_HYBRID"
-            ],
+            "reason_codes": ["MEETING_FAST_HYBRID"],
         }
 
     return {
@@ -300,7 +294,7 @@ def _fast_meeting_route_decision(
         "memory_scope": "hybrid_both" if has_session_context else "none",
         "temporal_mode": "current_effective",
         "answer_shape": "fact_answer",
-        "retrieval_mode_hint": retrieval_hint,
+        "retrieval_mode_hint": "auto",
         "confidence": 0.94,
         "is_chitchat": False,
         "intent_flags": base_flags,

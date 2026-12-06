@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import re
+import unicodedata
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from typing import Any
@@ -19,10 +20,13 @@ from sag_api.tools.sandbox import SandboxRunner, redact_secrets
 
 _MAX_RAW_EVIDENCE_SUMMARY_CHARS = 3000
 _HEX24_ID_RE = re.compile(r"^[a-fA-F0-9]{24}$")
-_ACTOR_PERSONAL_TOOLS = frozenset({"continuum_get_context", "continuum_notifications"})
-_ROOM_RESTRICTED_PERSONAL_TOOLS = frozenset({"continuum_notifications"})
 _ASYNCIO_USAGE_RE = re.compile(r"\basyncio\s*\.")
 _ASYNCIO_IMPORT_RE = re.compile(r"(?m)^\s*(?:import\s+asyncio\b|from\s+asyncio\s+import\b)")
+
+
+def _strip_vi_accents(text: str) -> str:
+    norm = unicodedata.normalize("NFD", text.lower().replace("đ", "d"))
+    return "".join(ch for ch in norm if unicodedata.category(ch) != "Mn")
 
 
 class _MontyNextCompatTransformer(ast.NodeTransformer):
@@ -147,11 +151,13 @@ def _extract_operational_project_ids(
     args: Mapping[str, Any],
     raw: Any,
     default_project_id: str | None = None,
+    *,
+    actor_personal: bool = False,
 ) -> list[str]:
     """Collect every Continuum projectId that contributed to an operational tool call."""
     found: set[str] = set()
     _collect_hex24(args.get("projectId"), found)
-    if tool_name not in _ACTOR_PERSONAL_TOOLS:
+    if not actor_personal:
         _collect_hex24(default_project_id, found)
     if isinstance(raw, Mapping):
         _collect_hex24(raw.get("projectId"), found)
@@ -189,41 +195,51 @@ _DEGRADED_IPC_CODES = frozenset(
     }
 )
 
-# Interrogative, read-only, or negated framings that MUST NEVER auto-commit writes.
+# Interrogative, deliberative, read-only, or negated framings (matched on accent-stripped text)
+# that MUST NEVER auto-commit writes.
 _READ_OR_NEGATED_QUERY_RE = re.compile(
     r"(?:"
-    r"^\s*(?:ai\s+(?:là|đã|tạo|viết)|xem|cho\s+(?:tôi|mình)\s+xem|liệt\s+kê|tìm|kiểm\s+tra|"
-    r"lịch\s+sử|quy\s+trình|tóm\s+tắt|thống\s+kê|có\s+(?:bao\s+nhiêu|mấy|thêm|những)|"
+    r"^\s*(?:ai\s+(?:la|da|tao|viet)|xem|cho\s+(?:toi|minh)\s+xem|liet\s+ke|tim|kiem\s+tra|"
+    r"lich\s+su|quy\s+trinh|tom\s+tat|thong\s+ke|co\s+(?:bao\s+nhieu|may|them|nhung)|"
     r"show|list|who|what|when|where|why|how\s+many|view|get|check|find|summarize)\b"
-    r"|\b(?:đừng|không\s+(?:được\s+)?(?:tạo|thêm|lưu|viết|bình\s+luận|comment|create|add|save|post)|"
+    r"|\b(?:dung|khong\s+(?:duoc\s+)?(?:tao|them|luu|viet|binh\s+luan|comment|create|add|save|post)|"
     r"do\s+not|don't|never\s+(?:create|add|save|post|comment))\b"
-    r"|\?\s*$"
+    r"|\b(?:co\s+nen|khi\s+nao|lam\s+sao|lam\s+the\s+nao|tai\s+sao|vi\s+sao|bao\s+gio|"
+    r"should\s+we|how\s+to|how\s+do\s+i|whether\s+to)\b"
     r")",
+    re.IGNORECASE,
+)
+
+# Polite request cues that allow a trailing '?' when paired with explicit imperative write intent.
+_POLITE_REQUEST_CUE_RE = re.compile(
+    r"\b(?:giup\s+(?:toi|minh)|duoc\s+khong|dc\s+khong|duoc\s+k|nhe|nha|vui\s+long|lam\s+on|"
+    r"please|can\s+you|could\s+you|would\s+you)\b",
     re.IGNORECASE,
 )
 
 # Passive / read-only modifiers that precede a verb when asking about existing state.
 _PASSIVE_PREFIX_RE = re.compile(
-    r"(?:đã|được|bị|chờ|đang\s+chờ|mới|vừa|chưa|người|lịch\s+sử|quy\s+trình|các|những|was|were|been|pending|recently|newly|last|latest)\s+$",
+    r"(?:da|duoc|bi|cho|dang\s+cho|moi|vua|chua|nguoi|lich\s+su|quy\s+trinh|cac|nhung|"
+    r"was|were|been|pending|recently|newly|last|latest)\s+$",
     re.IGNORECASE,
 )
 
-# Tool-scoped imperative write intent patterns for the 4 allowlisted safe_write tools.
+# Tool-scoped imperative write intent patterns (matched on accent-stripped text) for the 4 allowlisted safe_write tools.
 _SAFE_WRITE_INTENT_BY_TOOL: dict[str, re.Pattern[str]] = {
     "continuum_create_task": re.compile(
-        r"(?<!\w)(?:tạo|thêm|lập|create|add)\s+(?:giúp\s+(?:tôi|mình)\s+)?(?:một\s+|1\s+|a\s+|an\s+)?(?:new\s+)?(?:task|công\s+việc|nhiệm\s+vụ|bug|story|subtask)\b",
+        r"(?<!\w)(?:tao|them|lap|create|add)\s+(?:giup\s+(?:toi|minh)\s+)?(?:mot\s+|1\s+|a\s+|an\s+)?(?:new\s+)?(?:task|cong\s+viec|nhiem\s+vu|bug|story|subtask)\b",
         re.IGNORECASE,
     ),
     "continuum_add_task_comment": re.compile(
-        r"(?<!\w)(?:thêm\s+bình\s+luận|bình\s+luận|ghi\s+chú\s+bình\s+luận|nhận\s+xét|add\s+(?:a\s+)?comment|post\s+(?:a\s+)?comment|comment\s+on)\b",
+        r"(?<!\w)(?:them\s+binh\s+luan|binh\s+luan|ghi\s+chu\s+binh\s+luan|nhan\s+xet|add\s+(?:a\s+)?comment|post\s+(?:a\s+)?comment|comment\s+on)\b",
         re.IGNORECASE,
     ),
     "continuum_create_work_note": re.compile(
-        r"(?<!\w)(?:tạo|viết|ghi|lưu|create|add|write)\s+(?:giúp\s+(?:tôi|mình)\s+)?(?:một\s+|1\s+)?(?:work\s*note|ghi\s+chú\s+công\s+việc|nhật\s+ký\s+công\s+việc)\b",
+        r"(?<!\w)(?:tao|viet|ghi|luu|create|add|write)\s+(?:giup\s+(?:toi|minh)\s+)?(?:mot\s+|1\s+)?(?:work\s*note|ghi\s+chu\s+cong\s+viec|nhat\s+ky\s+cong\s+viec)\b",
         re.IGNORECASE,
     ),
     "continuum_save_work_report_draft": re.compile(
-        r"(?<!\w)(?:lưu|tạo|viết|save|draft)\s+(?:giúp\s+(?:tôi|mình)\s+)?(?:nháp\s+)?(?:báo\s+cáo|work\s*report)\b",
+        r"(?<!\w)(?:luu|tao|viet|save|draft)\s+(?:giup\s+(?:toi|minh)\s+)?(?:nhap\s+)?(?:bao\s+cao|work\s*report)\b",
         re.IGNORECASE,
     ),
 }
@@ -237,13 +253,18 @@ _ANY_SAFE_WRITE_INTENT_RE = re.compile(
 def has_explicit_write_intent(user_query: str, tool_name: str | None = None) -> bool:
     """Return True only if the literal user message explicitly asks to perform the target safe write.
 
-    Rejects interrogative/read-only framing, negations, passive past participles, and
-    cross-tool verb mismatches so indirect prompt injection cannot trigger auto-commit.
+    Supports both accented and accent-stripped Vietnamese as well as polite trailing '?' requests
+    after explicit imperative write intent, while rejecting interrogative/deliberative/read-only
+    framing, negations, passive past participles, and cross-tool verb mismatches.
     """
     text = (user_query or "").strip()
     if not text:
         return False
-    if _READ_OR_NEGATED_QUERY_RE.search(text):
+    norm = _strip_vi_accents(text)
+    if _READ_OR_NEGATED_QUERY_RE.search(norm):
+        return False
+    ends_with_question = norm.rstrip().endswith("?")
+    if ends_with_question and not _POLITE_REQUEST_CUE_RE.search(norm):
         return False
     pattern = (
         _SAFE_WRITE_INTENT_BY_TOOL.get(tool_name)
@@ -252,8 +273,8 @@ def has_explicit_write_intent(user_query: str, tool_name: str | None = None) -> 
     )
     if pattern is None:
         return False
-    for match in pattern.finditer(text):
-        prefix = text[max(0, match.start() - 24) : match.start()]
+    for match in pattern.finditer(norm):
+        prefix = norm[max(0, match.start() - 24) : match.start()]
         if _PASSIVE_PREFIX_RE.search(prefix):
             continue
         return True
@@ -319,11 +340,12 @@ class ExecuteCodeTool(Tool):
         catalog: OperationalCatalog,
         ipc_client: OperationalIpcClient,
         sandbox_runner: SandboxRunner,
+        allow_personal: bool = True,
     ) -> None:
         self._catalog = catalog
         self._ipc = ipc_client
         self._sandbox = sandbox_runner
-        compact_index = catalog.render_compact_index()
+        compact_index = catalog.render_compact_index(allow_personal=allow_personal)
         self.meta = ToolMeta(
             name="execute_code",
             description=(
@@ -406,7 +428,7 @@ class ExecuteCodeTool(Tool):
                     "project_ids": list(default_pids),
                     "operational_scope": "no_data",
                 }
-            if not pids and local_tool_names.issubset(_ACTOR_PERSONAL_TOOLS):
+            if not pids and all(self._catalog.is_actor_personal(tn) for tn in local_tool_names):
                 return {
                     "project_ids": [],
                     "operational_scope": "actor_personal",
@@ -428,18 +450,15 @@ class ExecuteCodeTool(Tool):
             tool_name = str(name or "").strip()
             if tool_name in OPERATIONAL_TOOL_DENYLIST:
                 raise ValueError(f"Tool '{tool_name}' is denied on the operational plane.")
-            if (
-                getattr(ctx, "channel_profile", None) == "meeting_voice"
-                and tool_name in _ROOM_RESTRICTED_PERSONAL_TOOLS
-            ):
-                raise PermissionError(
-                    f"Tool '{tool_name}' accesses actor-personal data and is restricted in shared ROOM meeting scope; "
-                    "ask in Private ('Only you') mode instead."
-                )
             spec = self._catalog.get(tool_name)
             if spec is None:
                 raise ValueError(
                     f"Tool '{tool_name}' is not available. Call search_tools to inspect available operational tools."
+                )
+            if getattr(ctx, "channel_profile", None) == "meeting_voice" and spec.actor_personal:
+                raise PermissionError(
+                    f"Tool '{tool_name}' accesses actor-personal data and is restricted in shared ROOM meeting scope; "
+                    "ask in Private ('Only you') mode instead."
                 )
 
             merged: dict[str, Any] = dict(tool_args) if isinstance(tool_args, dict) else {}
@@ -519,12 +538,16 @@ class ExecuteCodeTool(Tool):
                 ref = f"R{ctx.next_operational_evidence_index}"
                 ctx.next_operational_evidence_index += 1
                 pids = _extract_operational_project_ids(
-                    tool_name, merged, data, ctx.operational_project_id
+                    tool_name,
+                    merged,
+                    data,
+                    ctx.operational_project_id,
+                    actor_personal=spec.actor_personal,
                 )
                 local_project_ids.update(pids)
                 op_scope = (
                     "actor_personal"
-                    if not pids and tool_name in _ACTOR_PERSONAL_TOOLS
+                    if not pids and spec.actor_personal
                     else "project"
                 )
                 ctx.operational_evidence[ref] = {
@@ -667,10 +690,7 @@ class ExecuteCodeTool(Tool):
             # 2) Zero prior commits or open proposals in this run
             # 3) Zero untrusted operational/document data fetched before staging (prompt-injection defense)
             # 4) Allowlisted safe_write policy AND explicit tool-matched user intent
-            is_meeting_voice = getattr(ctx, "channel_profile", None) in {
-                "meeting_voice",
-                "meeting_private_text",
-            }
+            is_meeting_voice = getattr(ctx, "channel_profile", None) == "meeting_voice"
             voice_allows_auto_commit = (
                 not is_meeting_voice
                 or (
@@ -715,7 +735,11 @@ class ExecuteCodeTool(Tool):
                 for w in local_staged:
                     write_project_ids.update(
                         _extract_operational_project_ids(
-                            w["name"], w["args"], None, ctx.operational_project_id
+                            w["name"],
+                            w["args"],
+                            None,
+                            ctx.operational_project_id,
+                            actor_personal=self._catalog.is_actor_personal(w["name"]),
                         )
                     )
                 local_project_ids.update(write_project_ids)
@@ -729,6 +753,7 @@ class ExecuteCodeTool(Tool):
                     all_succeeded = isinstance(commit_results, list) and bool(commit_results) and all(
                         isinstance(r, dict) and bool(r.get("ok")) for r in commit_results
                     )
+                    staged_personal = self._catalog.is_actor_personal(local_staged[0]["name"])
                     commit_pids = sorted(
                         write_project_ids
                         | set(
@@ -737,13 +762,14 @@ class ExecuteCodeTool(Tool):
                                 local_staged[0]["args"],
                                 commit_resp,
                                 ctx.operational_project_id,
+                                actor_personal=staged_personal,
                             )
                         )
                     )
                     local_project_ids.update(commit_pids)
                     op_scope = (
                         "actor_personal"
-                        if not commit_pids and local_staged[0]["name"] in _ACTOR_PERSONAL_TOOLS
+                        if not commit_pids and staged_personal
                         else "project"
                     )
                     if all_succeeded:
@@ -781,7 +807,7 @@ class ExecuteCodeTool(Tool):
                     prop_scope = (
                         "actor_personal"
                         if not prop_pids
-                        and all(w["name"] in _ACTOR_PERSONAL_TOOLS for w in local_staged)
+                        and all(self._catalog.is_actor_personal(w["name"]) for w in local_staged)
                         else "project"
                     )
                     ctx.pending_proposal_id = proposal_id
@@ -898,7 +924,8 @@ class SearchToolsTool(Tool):
             name="search_tools",
             description=(
                 "Search Continuum operational tools by Vietnamese or English keywords and return "
-                "full typed parameter signatures and return-shape hints for up to 5 matching tools."
+                "full typed parameter signatures and return-shape hints for up to 12 matching tools "
+                "(configurable up to 30 via `limit`)."
             ),
             parameters={
                 "type": "object",
@@ -906,7 +933,14 @@ class SearchToolsTool(Tool):
                     "query": {
                         "type": "string",
                         "description": "Keywords or tool name fragment (e.g. 'task overdue', 'bàn giao', 'work note').",
-                    }
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 30,
+                        "default": 12,
+                        "description": "Maximum number of tool signatures to return (default 12, max 30).",
+                    },
                 },
                 "required": ["query"],
             },
@@ -914,10 +948,17 @@ class SearchToolsTool(Tool):
 
     async def invoke(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         query = str(args.get("query") or "").strip()
-        matches = self._catalog.search(query, limit=5)
+        raw_limit = args.get("limit")
+        try:
+            limit = max(1, min(30, int(raw_limit))) if raw_limit is not None else 12
+        except (TypeError, ValueError):
+            limit = 12
+        allow_personal = getattr(ctx, "channel_profile", None) != "meeting_voice"
+        matches = self._catalog.search(query, limit=limit, allow_personal=allow_personal)
         if not matches:
             return ToolResult(
-                content=f"No operational tools matched query {query!r}. Review the compact index in execute_code."
+                content=f"No operational tools matched query {query!r}. Review the compact index in execute_code.",
+                data={"matched_tools": []},
             )
         lines = [self._catalog.render_tool_signature(spec) for spec in matches]
         return ToolResult(

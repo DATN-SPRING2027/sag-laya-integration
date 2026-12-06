@@ -42,7 +42,15 @@ from sag_api.services.source_service import get_authorized_source_ids, search_so
 _log = get_logger("sag.agent_domain")
 
 _DEFAULT_TITLES = {"New chat", "Cuộc trò chuyện mới"}
-_KNOWLEDGE_TOOL_NAMES = frozenset({"search_context", "get_entity"})
+KNOWLEDGE_TOOLS: tuple[str, ...] = (
+    "search_context",
+    "expand_evidence",
+    "read_document_section",
+    "list_documents",
+    "get_entity",
+)
+KNOWLEDGE_TOOL_NAMES: frozenset[str] = frozenset(KNOWLEDGE_TOOLS)
+_KNOWLEDGE_TOOL_NAMES = KNOWLEDGE_TOOL_NAMES
 THREAD_PAGE_DEFAULT = 6
 THREAD_PAGE_MAX = 100
 MESSAGE_PAGE_DEFAULT = 40
@@ -1534,11 +1542,16 @@ async def prepare_ask(
     if route_decision is None:
         from sag_api.services.decision_router import route_query_async
 
+        resolved_has_sources = (
+            bool(source_ids)
+            if source_ids is not None
+            else bool(await resolve_sources(session, agent, None, principal=principal))
+        )
         routed = await route_query_async(
             query,
             prior_turns=history,
             has_thread_history=bool(history),
-            has_sources=(source_ids is None or bool(source_ids)),
+            has_sources=resolved_has_sources,
             web_enabled=web_enabled,
             scoped=bool(source_ids),
             llm_client=llm if settings.decision_provider == "llm" else None,

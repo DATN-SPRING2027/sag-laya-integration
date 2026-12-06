@@ -91,15 +91,34 @@ def _sec(
 
 
 def test_entry_triage_catches_impact_causal_and_evaluates_gear2_escalation() -> None:
-    """Decisions 1 & 3: 0ms structural cues catch impact/causal queries even at high router confidence;
-    evaluate_gear2_escalation triggers on the 4 locked SAG v2 signals."""
+    """Decisions 1 & 3: Structured router signals enter Gear 2 directly (zero regex gating),
+    while Tier 1 enables bounded thinking + auto-escalation on the 4 locked SAG v2 signals."""
     from sag_api.services.cognitive_router import (
         evaluate_gear2_escalation,
         select_cognitive_plan,
     )
 
-    # Kev-4b returned hint="auto" with high confidence=0.89 on an impact query -> MUST still enter Gear 2!
+    # Structured router signal (requires_deep_reasoning / multi_hop) enters Gear 2 directly
     plan_impact = select_cognitive_plan(
+        "Đổi quy định idempotency key ở checkout thì ảnh hưởng những module nào?",
+        {
+            "coarse_intent": "KNOWLEDGE",
+            "confidence": 0.89,
+            "question_scope": "project",
+            "memory_scope": "project_documents",
+            "answer_shape": "fact_answer",
+            "retrieval_mode_hint": "multi_hop",
+            "intent_flags": {"needs_retrieval": True},
+        },
+        has_sources=True,
+        knowledge_only=True,
+        session_grounded=False,
+    )
+    assert plan_impact.tier == "tier2_deep_ooda"
+    assert plan_impact.enable_bounded_thinking is True
+
+    # Without a structured deep hint, Tier 1 still enables bounded thinking & auto-escalates in 0ms
+    plan_t1 = select_cognitive_plan(
         "Đổi quy định idempotency key ở checkout thì ảnh hưởng những module nào?",
         {
             "coarse_intent": "KNOWLEDGE",
@@ -114,8 +133,9 @@ def test_entry_triage_catches_impact_causal_and_evaluates_gear2_escalation() -> 
         knowledge_only=True,
         session_grounded=False,
     )
-    assert plan_impact.tier == "tier2_deep_ooda"
-    assert plan_impact.enable_bounded_thinking is True
+    assert plan_t1.tier == "tier1_fast_grounded"
+    assert plan_t1.enable_bounded_thinking is True
+    assert plan_t1.allow_auto_escalate is True
 
     # Clean 1-hop result -> no escalation
     clean_sec = _sec("u1", "DOC-REL-009.md", "Ngưỡng rollback khi lỗi 5xx vượt 1.5% trong 5 phút.")
@@ -553,9 +573,11 @@ async def test_unified_generate_stream_gear1_auto_escalates_to_gear2_and_skips_r
             )
         ]
 
-    # Turn 1 started in Gear 1 (enable_thinking=False); Turn 2 escalated to Gear 2 (enable_thinking=True, budget=4096)!
+    # Turn 1 starts in Gear 1 with bounded thinking enabled (enable_thinking=True, budget=4096);
+    # Turn 2 escalates cognitive_tier to Gear 2 (tier2_deep_ooda) on IMPACT_DOWNSTREAM!
     assert len(turn_metadatas) == 2
-    assert turn_metadatas[0].get("enable_thinking") is False
+    assert turn_metadatas[0].get("enable_thinking") is True
+    assert turn_metadatas[0].get("thinking_budget") == 4096
     assert turn_metadatas[1].get("enable_thinking") is True
     assert turn_metadatas[1].get("thinking_budget") == 4096
 

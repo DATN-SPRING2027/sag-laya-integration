@@ -402,7 +402,7 @@ def test_cognitive_router_enables_deep_ooda_for_open_diagnostic_and_channel_budg
         select_cognitive_plan,
     )
 
-    # 1) Simple operational count query stays fast in tier1_fast_grounded with auto-escalate enabled
+    # 1) Simple operational count query stays in tier1_fast_grounded with bounded thinking & auto-escalate enabled
     simple_op = select_cognitive_plan(
         "Tôi có mấy task quá hạn?",
         {
@@ -418,16 +418,18 @@ def test_cognitive_router_enables_deep_ooda_for_open_diagnostic_and_channel_budg
         operational_available=True,
     )
     assert simple_op.tier == "tier1_fast_grounded"
+    assert simple_op.enable_bounded_thinking is True
     assert simple_op.operational_plane is True
     assert simple_op.allow_auto_escalate is True
 
-    # 2) Open-ended project overview ("dự án hiện tại đang làm gì?") enters tier2_deep_ooda with bounded thinking
+    # 2) Structured deep-reasoning operational query enters tier2_deep_ooda with bounded thinking (zero regex gating)
     open_overview = select_cognitive_plan(
         "Dự án hiện tại đang làm gì?",
         {
             "coarse_intent": "KNOWLEDGE",
             "question_scope": "application",
             "memory_scope": "none",
+            "requires_deep_reasoning": True,
             "intent_flags": {"needs_retrieval": True},
             "confidence": 0.92,
         },
@@ -440,13 +442,14 @@ def test_cognitive_router_enables_deep_ooda_for_open_diagnostic_and_channel_budg
     assert open_overview.enable_bounded_thinking is True
     assert open_overview.operational_plane is True
 
-    # 3) Diagnostic bottleneck/priority query inside an active meeting (session_grounded=True) still enters tier2_deep_ooda!
+    # 3) Diagnostic multi-hop query inside an active meeting (session_grounded=True) still enters tier2_deep_ooda!
     meeting_diag = select_cognitive_plan(
         "Phân tích giúp mình hiện tại nhóm đang nghẽn ở đâu và tuần này nên ưu tiên việc gì?",
         {
             "coarse_intent": "KNOWLEDGE",
             "question_scope": "project",
             "memory_scope": "hybrid_both",
+            "retrieval_mode_hint": "multi_hop",
             "intent_flags": {"needs_retrieval": True},
             "confidence": 0.90,
         },
