@@ -41,6 +41,7 @@ class EvidencePack:
     input_tokens: int
     reserved_output_tokens: int
     context_window_tokens: int
+    missing_exact_anchors: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,13 +135,38 @@ def _section_contains_query_anchor(
     return any(variant in evidence_text for group in groups for variant in group)
 
 
+def _find_missing_exact_anchors(
+    required_groups: tuple[tuple[str, ...], ...],
+    raw_anchor_groups: tuple[tuple[str, ...], ...],
+    sections: list[RetrievedSection],
+) -> tuple[str, ...]:
+    if not required_groups:
+        return ()
+    evidence_text = normalize_lexical_text(
+        "\n".join(
+            f"{section.document_name or ''}\n{section.section_path or ''}\n{section.heading}\n{section.content}"
+            for section in sections
+        )
+    )
+    missing: list[str] = []
+    for idx_grp, group in enumerate(required_groups):
+        if not any(variant in evidence_text for variant in group):
+            raw_label = (
+                raw_anchor_groups[idx_grp][0]
+                if idx_grp < len(raw_anchor_groups) and raw_anchor_groups[idx_grp]
+                else group[0]
+            )
+            missing.append(raw_label)
+    return tuple(missing)
+
+
 def build_tool_evidence_pack(
     sections: list[RetrievedSection],
     *,
     query: str,
     render,
     context_budget_tokens: int | None,
-    soft_anchors: bool = False,
+    soft_anchors: bool = True,
 ) -> ToolEvidencePack:
     """Pack whole traceable tool evidence blocks into the runtime's remaining budget."""
 
@@ -151,7 +177,6 @@ def build_tool_evidence_pack(
         return ToolEvidencePack([], "(No traceable evidence available to answer.)", "weak", "weak_evidence", 0)
     required_groups = _query_anchor_groups(query)
     raw_anchor_groups = extract_query_features(query).anchor_groups if (required_groups and soft_anchors) else ()
-    missing_anchors: list[str] = []
     if required_groups:
         anchor_hits = [section for section in eligible if _section_contains_query_anchor(required_groups, section)]
         if soft_anchors:
@@ -160,20 +185,6 @@ def build_tool_evidence_pack(
                 section for section in eligible if not _section_contains_query_anchor(required_groups, section)
             ]
             eligible = [*anchor_hits, *non_anchor_hits]
-            evidence_text = normalize_lexical_text(
-                "\n".join(
-                    f"{section.document_name or ''}\n{section.section_path or ''}\n{section.heading}\n{section.content}"
-                    for section in eligible
-                )
-            )
-            for idx_grp, group in enumerate(required_groups):
-                if not any(variant in evidence_text for variant in group):
-                    raw_label = (
-                        raw_anchor_groups[idx_grp][0]
-                        if idx_grp < len(raw_anchor_groups) and raw_anchor_groups[idx_grp]
-                        else group[0]
-                    )
-                    missing_anchors.append(raw_label)
         else:
             eligible = anchor_hits
             if not eligible or not _sections_cover_query_anchors(required_groups, eligible):
@@ -223,13 +234,18 @@ def build_tool_evidence_pack(
             "weak_evidence",
             0,
         )
+    missing_anchors = (
+        _find_missing_exact_anchors(required_groups, raw_anchor_groups, selected)
+        if (required_groups and soft_anchors)
+        else ()
+    )
     return ToolEvidencePack(
         selected,
         content,
         "sufficient",
         None,
         token_estimate,
-        tuple(missing_anchors),
+        missing_anchors,
     )
 
 
@@ -464,10 +480,13 @@ def build_evidence_pack(
     *,
     context_window_tokens: int | None = None,
     reserved_output_tokens: int | None = None,
+    soft_anchors: bool = True,
 ) -> EvidencePack:
     """Select complete traceable evidence under the active model context budget."""
 
-    raw_context_window = settings.llm_context_window if context_window_tokens is None else context_window_tokens
+    raw_context_window = (
+        settings.effective_llm_context_window if context_window_tokens is None else context_window_tokens
+    )
     context_window = max(0, int(raw_context_window))
     requested_reserve = settings.llm_max_tokens if reserved_output_tokens is None else reserved_output_tokens
     output_reserve = max(0, min(context_window, int(requested_reserve)))
@@ -481,16 +500,26 @@ def build_evidence_pack(
     if not eligible:
         return EvidencePack([], [], "weak", "weak_evidence", base_tokens, output_reserve, context_window)
     required_groups = _query_anchor_groups(query)
+    raw_anchor_groups = extract_query_features(query).anchor_groups if (required_groups and soft_anchors) else ()
     if required_groups:
         anchor_hits = [section for section in eligible if _section_contains_query_anchor(required_groups, section)]
-        if not anchor_hits or not _sections_cover_query_anchors(required_groups, eligible):
-            return EvidencePack([], [], "weak", "weak_evidence", base_tokens, output_reserve, context_window)
-        non_anchor_hits = [
-            section
-            for section in eligible
-            if not _section_contains_query_anchor(required_groups, section)
-        ]
-        eligible = [*anchor_hits, *non_anchor_hits]
+        if soft_anchors:
+            # Prioritize exact anchor matches first while preserving semantically retrieved chunks.
+            non_anchor_hits = [
+                section
+                for section in eligible
+                if not _section_contains_query_anchor(required_groups, section)
+            ]
+            eligible = [*anchor_hits, *non_anchor_hits]
+        else:
+            if not anchor_hits or not _sections_cover_query_anchors(required_groups, eligible):
+                return EvidencePack([], [], "weak", "weak_evidence", base_tokens, output_reserve, context_window)
+            non_anchor_hits = [
+                section
+                for section in eligible
+                if not _section_contains_query_anchor(required_groups, section)
+            ]
+            eligible = [*anchor_hits, *non_anchor_hits]
 
     selected: list[RetrievedSection] = []
     selected_messages = base_messages
@@ -506,8 +535,13 @@ def build_evidence_pack(
 
     if not selected:
         return EvidencePack([], [], "weak", "context_budget", base_tokens, output_reserve, context_window)
-    if not _sections_cover_query_anchors(required_groups, selected):
+    if not soft_anchors and not _sections_cover_query_anchors(required_groups, selected):
         return EvidencePack([], [], "weak", "weak_evidence", base_tokens, output_reserve, context_window)
+    missing_anchors = (
+        _find_missing_exact_anchors(required_groups, raw_anchor_groups, selected)
+        if (required_groups and soft_anchors)
+        else ()
+    )
     return EvidencePack(
         selected,
         selected_messages,
@@ -516,6 +550,7 @@ def build_evidence_pack(
         selected_tokens,
         output_reserve,
         context_window,
+        missing_anchors,
     )
 
 

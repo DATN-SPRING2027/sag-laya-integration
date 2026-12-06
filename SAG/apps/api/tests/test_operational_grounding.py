@@ -482,16 +482,34 @@ def test_operational_numeric_verifier_deoverfitted_percentages_and_zero_buckets(
     )
     assert ok_vi is True and bad_vi == ()
 
-    # 2. Exact rounded 1-decimal percentage derived from real corpus integers (74/114=64.9%, 35/114=30.7%, 5/114=4.4%)
+    # 2. Exact rounded 1-decimal percentage derived from real corpus integers (74/114=64.9%, 35/114=30.7%, 5/114=4.4%).
+    #    S04-016: non-empty "byStatus" MUST NOT rubber-stamp ungrounded "0" without an explicit 0 or empty container [].
     ev_summary = {
         "R1": '{"total": 114, "byStatus": [{"key": "DONE", "count": 74}, {"key": "TODO", "count": 35}, {"key": "IN_PROGRESS", "count": 5}]}'
     }
     ok_derived, bad_derived = verify_operational_numeric_claims(
-        answer="### 1. Phân bố trạng thái\nHoàn thành 64.9% (74 task), TODO 30.7% (35 task), đang làm 4.4% (5 task), bị chặn 0 task [R1].",
+        answer="### 1. Phân bố trạng thái\nHoàn thành 64.9% (74 task), TODO 30.7% (35 task), đang làm 4.4% (5 task) [R1].",
         operational_evidence_by_ref=ev_summary,
         check_all_sentences=True,
     )
     assert ok_derived is True and bad_derived == ()
+
+    ok_ungrounded_zero, bad_ungrounded_zero = verify_operational_numeric_claims(
+        answer="Bị chặn 0 task [R1].",
+        operational_evidence_by_ref=ev_summary,
+        check_all_sentences=True,
+    )
+    assert ok_ungrounded_zero is False and "0" in bad_ungrounded_zero
+
+    ev_summary_with_zero = {
+        "R1": '{"total": 114, "blocked": 0, "byStatus": [{"key": "DONE", "count": 74}, {"key": "TODO", "count": 35}, {"key": "IN_PROGRESS", "count": 5}]}'
+    }
+    ok_explicit_zero, bad_explicit_zero = verify_operational_numeric_claims(
+        answer="### 1. Phân bố trạng thái\nHoàn thành 64.9% (74 task), TODO 30.7% (35 task), đang làm 4.4% (5 task), bị chặn 0 task [R1].",
+        operational_evidence_by_ref=ev_summary_with_zero,
+        check_all_sentences=True,
+    )
+    assert ok_explicit_zero is True and bad_explicit_zero == ()
 
     # 3. Fabricated round percentages (50%, 80%, 6%) MUST STILL be strictly rejected!
     ok_fab_pct, bad_fab_pct = verify_operational_numeric_claims(
@@ -518,13 +536,13 @@ def test_operational_numeric_verifier_deoverfitted_percentages_and_zero_buckets(
     assert ok_lie_zero is False
     assert "0" in bad_lie_zero
 
-    # 5. Small-denominator exact percentages (2/3=66.7%/67%, 1/3=33.3%/33%, 0/3=0%) AND exact ISO date
-    #    calendar-day differences (2026-12-06 - 2026-11-15 = 21 days, 2026-12-06 - 2026-11-22 = 14 days)
+    # 5. Small-denominator exact percentages (2/3=66.7%/67%, 1/3=33.3%/33%, 0/3=0% with explicit done=0) AND exact ISO
+    #    date calendar-day differences (2026-12-06 - 2026-11-15 = 21 days, 2026-12-06 - 2026-11-22 = 14 days)
     #    must pass cleanly without hardcoded b>=5 caps, while fabricated days (25) & pcts (80%) still fail!
     ev_small = {
         "R1": (
             'fetched_date=2026-12-06\n'
-            '{"total": 3, "overdue": 2, "unassignedOpen": 1, '
+            '{"total": 3, "overdue": 2, "unassignedOpen": 1, "done": 0, '
             '"byStatus": [{"key": "IN_PROGRESS", "count": 1}, {"key": "TODO", "count": 2}]}'
         ),
         "R2": (

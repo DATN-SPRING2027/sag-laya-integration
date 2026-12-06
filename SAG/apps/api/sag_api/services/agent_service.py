@@ -53,7 +53,10 @@ from sag_api.services.agent_domain import (
 from sag_api.services.decision_router import CHAT_HIGH_CONFIDENCE, IntentFlags, route_query_async
 from sag_api.services.evidence_service import no_answer_text
 from sag_api.services.rag_evidence_trace import RagEvidenceCapture
-from sag_api.services.temporal_metadata_format import format_evidence_metadata_suffix
+from sag_api.services.temporal_metadata_format import (
+    format_evidence_metadata_suffix,
+    has_risky_evidence_metadata,
+)
 from sag_api.tools import ToolContext as HostToolContext
 from sag_api.tools import ToolRegistry
 from sag_api.tools.builtin import WebSearchTool
@@ -2578,6 +2581,7 @@ async def _stream_tier2_ooda_run(
             evidence_by_n=ev_by_n,
             evidence_meta_by_n=ev_meta_by_n,
             session_evidence_by_ref=sess_ev,
+            structured_meta_by_n=verifier_meta_by_n,
             expand_unit_callback=_expand_cb if host_context.unit_alias_map else None,
             search_more_callback=_search_cb if sources else None,
         )
@@ -4025,11 +4029,15 @@ async def generate_stream(
                         host_context.pending_proposal is not None and canonical_answer
                     )
                     # If the model wrote a substantive answer over retrieved citations
-                    # but omitted [n] brackets entirely (not hallucinated out-of-range markers),
-                    # run 1 strict attribution pass before deciding no_answer.
+                    # but omitted [n]/[R#] brackets (or wrote stray doc brackets like [1]
+                    # instead of [R1] when operational evidence exists), run 1 strict
+                    # attribution pass before deciding no_answer.
                     if (
                         requires_grounded_answer
-                        and initial_citation_marker_count == 0
+                        and (
+                            initial_citation_marker_count == 0
+                            or bool(host_context.operational_evidence)
+                        )
                         and not has_internal_claim
                         and not has_session_grounding
                         and not has_operational_claim
@@ -4504,9 +4512,10 @@ async def generate_stream(
                                     query=plan.query,
                                 )
                                 has_conflict_meta = any(
-                                    any(
-                                        marker in str(ev_meta_by_n.get(n) or "").lower()
-                                        for marker in ("active_conflict", "superseded", "xung đột", "bản cũ")
+                                    has_risky_evidence_metadata(
+                                        verifier_meta_by_n[n]
+                                        if n in verifier_meta_by_n and verifier_meta_by_n[n] is not None
+                                        else ev_meta_by_n.get(n)
                                     )
                                     for n in hyb_pre.valid_citation_numbers
                                 )
@@ -4528,6 +4537,7 @@ async def generate_stream(
                                         answer=canonical_answer,
                                         evidence_by_n=ev_by_n,
                                         evidence_meta_by_n=ev_meta_by_n,
+                                        structured_meta_by_n=verifier_meta_by_n,
                                         session_evidence_by_ref=sess_ev_by_ref,
                                         search_context_called=(
                                             host_context.search_context_called
@@ -4561,6 +4571,7 @@ async def generate_stream(
                                     evidence_meta_by_n=ev_meta_by_n,
                                     session_evidence_by_ref=sess_ev_by_ref,
                                     operational_evidence_by_ref=op_ev_by_ref,
+                                    structured_meta_by_n=verifier_meta_by_n,
                                     expand_unit_callback=_expand_for_repair if host_context.unit_alias_map else None,
                                     search_more_callback=_search_more_for_repair if host_context.sources else None,
                                 )
