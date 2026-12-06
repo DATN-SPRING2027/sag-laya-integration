@@ -62,7 +62,10 @@ from sag_api.sag.dto import (
     UniverseTimelineInfo,
 )
 from sag_api.sag.errors import map_sag_errors
-from sag_api.sag.incremental_processor import IncrementalDocumentProcessor
+from sag_api.sag.incremental_processor import (
+    IncrementalDocumentProcessor,
+    ensure_scoped_prompt_manager,
+)
 
 if TYPE_CHECKING:
     from sag_api.db.models import Source
@@ -743,6 +746,7 @@ class EngineManager:
                         await self._ensure_engine_schema(engine)
                         self._configure_embedding_request_dimensions(engine)
                         await engine.start()
+                        ensure_scoped_prompt_manager(engine)
                         self._configure_embedding_request_dimensions(engine)
                         await self._configure_sqlite_document_store(engine)
                     try:
@@ -1063,6 +1067,8 @@ class EngineManager:
                         extraction_profile=self._settings.document_extraction_profile,
                         document_version_id=document_version_id,
                         extract_events=self._settings.document_event_extraction_enabled,
+                        configured_language=self._settings.sag_language,
+                        concise_max_events_per_chunk=self._settings.document_concise_max_events_per_chunk,
                     )
                     if self._settings.sag_relational_provider in (None, "sqlite"):
                         async with self._sqlite_document_mutation_lock:

@@ -29,6 +29,8 @@ zleap 职责(0.8.2 已内置,不再由 SAG 实现):实体数契约
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import threading
 import unicodedata
 from collections.abc import Awaitable, Callable
 from hashlib import sha256
@@ -72,10 +74,13 @@ _VIETNAMESE_DIACRITICS = frozenset(
     "àáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ"
     "ÀÁẢÃẠẰẮẲẴẶẦẤẨẪẬÈÉẺẼẸỀẾỂỄỆÌÍỈĨỊÒÓỎÕỌỒỐỔỖỘỜỚỞỠỢÙÚỦŨỤỪỨỬỮỰỲÝỶỸỴ"
 )
+_VIETNAMESE_EXCLUSIVE_DIACRITICS = _VIETNAMESE_DIACRITICS - frozenset(
+    "àáâèéêìíòóôùúýÀÁÂÈÉÊÌÍÒÓÔÙÚÝ"
+)
 
 
 def detect_document_language(text: str, configured: str | None = None) -> str:
-    """Resolve extraction prompt language from explicit setting or NFC-normalized text."""
+    """Resolve extraction prompt language from explicit setting or NFC-normalized script ratios."""
     if configured is not None:
         normalized_cfg = str(configured).strip().lower()
         if normalized_cfg in {"en", "zh", "vi"}:
@@ -83,11 +88,144 @@ def detect_document_language(text: str, configured: str | None = None) -> str:
         if normalized_cfg and normalized_cfg != "auto":
             raise ValueError(f"Unsupported sag_language: {configured!r}")
     normalized_text = unicodedata.normalize("NFC", text or "")
-    if any(ch in _VIETNAMESE_DIACRITICS for ch in normalized_text):
-        return "vi"
-    if any("\u4e00" <= ch <= "\u9fff" for ch in normalized_text):
+    cjk_count = 0
+    vi_diacritic_count = 0
+    vi_exclusive_count = 0
+    latin_alpha_count = 0
+    for ch in normalized_text:
+        if "\u4e00" <= ch <= "\u9fff" or "\u3400" <= ch <= "\u4dbf":
+            cjk_count += 1
+        elif ch.isalpha():
+            latin_alpha_count += 1
+            if ch in _VIETNAMESE_DIACRITICS:
+                vi_diacritic_count += 1
+                if ch in _VIETNAMESE_EXCLUSIVE_DIACRITICS:
+                    vi_exclusive_count += 1
+    total_alpha = cjk_count + latin_alpha_count
+    if total_alpha == 0:
+        return "en"
+    cjk_ratio = cjk_count / total_alpha
+    vi_diacritic_ratio = vi_diacritic_count / total_alpha
+    has_zh_signal = cjk_ratio >= 0.05 or (cjk_count >= 2 and cjk_ratio >= 0.02)
+    has_vi_signal = (
+        vi_diacritic_ratio >= 0.05
+        or (vi_exclusive_count >= 1 and vi_diacritic_ratio >= 0.02)
+    )
+    if has_zh_signal and has_vi_signal:
+        return "zh" if cjk_ratio >= vi_diacritic_ratio else "vi"
+    if has_zh_signal:
         return "zh"
+    if has_vi_signal:
+        return "vi"
     return "en"
+
+
+_PROMPT_MANAGER_OVERRIDE: contextvars.ContextVar[Any | None] = contextvars.ContextVar(
+    "sag_extract_prompt_manager", default=None
+)
+_PROMPT_MANAGER_CACHE_LOCK = threading.Lock()
+_PROMPT_MANAGER_CACHE: dict[tuple[str, str], Any] = {}
+_SCOPED_PROMPT_INSTALL_LOCK = threading.Lock()
+
+
+class ScopedPromptManager:
+    """Coroutine-safe PromptManager facade backed by immutable per-language instances.
+
+    Reads from the current asyncio task's ContextVar override when active and otherwise
+    delegates to the wrapped base PromptManager without ever mutating shared caches.
+    """
+
+    def __init__(self, base: Any) -> None:
+        object.__setattr__(self, "_base", base)
+
+    @property
+    def _active(self) -> Any:
+        override = _PROMPT_MANAGER_OVERRIDE.get()
+        return override if override is not None else object.__getattribute__(self, "_base")
+
+    @property
+    def base(self) -> Any:
+        return object.__getattribute__(self, "_base")
+
+    @property
+    def language(self) -> str:
+        return str(self._active.language)
+
+    @property
+    def prompts_dir(self) -> Any:
+        return self._active.prompts_dir
+
+    @property
+    def templates(self) -> dict[str, Any]:
+        return self._active.templates
+
+    @property
+    def template_data(self) -> dict[str, Any]:
+        return self._active.template_data
+
+    def get(self, name: str) -> Any:
+        return self._active.get(name)
+
+    def render(self, name: str, **kwargs: Any) -> str:
+        return self._active.render(name, **kwargs)
+
+    def has(self, name: str) -> bool:
+        return self._active.has(name)
+
+    def list_templates(self) -> list[str]:
+        return self._active.list_templates()
+
+    def get_template_config(self, name: str, *, test_mode: bool = False) -> dict[str, Any]:
+        return self._active.get_template_config(name, test_mode=test_mode)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._active, name)
+
+
+def ensure_scoped_prompt_manager(engine: Any) -> ScopedPromptManager | None:
+    """Idempotently wrap engine.resources.prompts (and engine._extractor.prompt_manager)
+    in a coroutine-isolated ScopedPromptManager without mutating the base PromptManager.
+    """
+    resources = getattr(engine, "resources", None)
+    if resources is None:
+        return None
+    current = getattr(resources, "prompts", None)
+    if current is None:
+        return None
+    with _SCOPED_PROMPT_INSTALL_LOCK:
+        current = getattr(resources, "prompts", None)
+        if current is None:
+            return None
+        if isinstance(current, ScopedPromptManager):
+            scoped = current
+        else:
+            scoped = ScopedPromptManager(current)
+            resources.prompts = scoped
+        extractor = getattr(engine, "_extractor", None)
+        if extractor is not None and getattr(extractor, "prompt_manager", None) is not scoped:
+            extractor.prompt_manager = scoped
+        return scoped
+
+
+def _get_immutable_prompt_manager(base_pm: Any, language: str) -> Any:
+    """Return a cached immutable PromptManager for (prompts_dir, language) without mutating base_pm."""
+    if getattr(base_pm, "language", None) == language:
+        return base_pm
+    prompts_dir = getattr(base_pm, "prompts_dir", None)
+    cache_key = (str(prompts_dir or ""), language)
+    with _PROMPT_MANAGER_CACHE_LOCK:
+        cached = _PROMPT_MANAGER_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+    from zleap.sag.core.prompt.manager import PromptManager
+
+    created = (
+        PromptManager(prompts_dir=prompts_dir, language=language)
+        if isinstance(prompts_dir, Path)
+        else PromptManager(language=language)
+    )
+    with _PROMPT_MANAGER_CACHE_LOCK:
+        return _PROMPT_MANAGER_CACHE.setdefault(cache_key, created)
 
 
 _KNOWLEDGE_EVENT_REQUIREMENTS = {
@@ -102,6 +240,18 @@ _KNOWLEDGE_EVENT_REQUIREMENTS = {
         "（法律、规范、任务、指标或概念请使用 'topic' 或 'other'）。\n"
         "禁止把实体类型写成字段名，例如不能输出\n"
         '{"location":"中东","name":"中东","description":"地区"}。'
+    ),
+    "vi": (
+        'Đối với sách, báo cáo, tài liệu kỹ thuật không phải tin tức, một "sự kiện" (event) cũng bao gồm '
+        "các quan điểm, dữ kiện, định nghĩa, cơ chế, quan hệ nhân quả, lập luận và kết luận có thể hiểu độc lập, "
+        "không bắt buộc phải chứa ngày tháng hay hành động nhân vật.\n"
+        "Chỉ mục lục, đầu/chân trang, quảng cáo, văn bản lỗi mã hóa, liên kết rời rạc hoặc đoạn hoàn toàn không liên quan "
+        "mới được trả về rỗng; bất kỳ đoạn chính nào chứa tri thức tái sử dụng đều phải giữ lại ít nhất một sự kiện hợp lệ.\n"
+        "Giữ nội dung mỗi sự kiện súc tích (1 đến 3 câu sự thật, bảo toàn chính xác số liệu, chỉ số và mã định danh), không sao chép nguyên văn cả đoạn.\n"
+        'Mỗi thực thể bắt buộc dùng đúng cấu trúc {"type":"loại thực thể","name":"tên thực thể","description":"mô tả vai trò"}.\n'
+        "Các loại thực thể hợp lệ: person, organization, location, topic, product, time, event, other "
+        "(dùng 'topic' hoặc 'other' cho quy định, chính sách, nhiệm vụ, chỉ số hoặc khái niệm).\n"
+        'Không dùng tên loại thực thể làm tên trường, ví dụ không xuất {"location":"Hà Nội","name":"Hà Nội","description":"thành phố"}.'
     ),
     "en": (
         'For books, reports, papers, and other non-news documents, an "event" also includes\n'
@@ -119,6 +269,22 @@ _KNOWLEDGE_EVENT_REQUIREMENTS = {
         "(use 'topic' or 'other' for laws, regulations, tasks, metrics, or concepts).\n"
         "Do not use an entity type as a field name. For example, do not output\n"
         '{"location":"Middle East","name":"Middle East","description":"region"}.'
+    ),
+}
+
+_CONCISE_RULES = {
+    "zh": (
+        "每个分块最多提取 {max_events} 个高价值事项，每个事项最多包含 {max_entities} 个核心实体；"
+        "事项内容保持精炼（1-2 句），实体说明简明扼要（不超过 15 字）。"
+    ),
+    "vi": (
+        "Trích xuất tối đa {max_events} sự kiện có giá trị thông tin cao cho mỗi đoạn và tối đa "
+        "{max_entities} thực thể cốt lõi cho mỗi sự kiện; giữ nội dung sự kiện ngắn gọn (1-2 câu) "
+        "và mô tả thực thể súc tích (dưới 15 từ)."
+    ),
+    "en": (
+        "Extract at most {max_events} high-signal events per chunk and at most {max_entities} core entities per event; "
+        "keep event content brief (1-2 sentences) and entity descriptions concise (under 15 words)."
     ),
 }
 
@@ -143,6 +309,7 @@ class IncrementalDocumentProcessor:
         document_version_id: str | None = None,
         extract_events: bool = False,
         configured_language: str | None = None,
+        concise_max_events_per_chunk: int = 3,
     ) -> None:
         self._engine = engine
         self._source_config_id = source_config_id
@@ -156,6 +323,7 @@ class IncrementalDocumentProcessor:
         self._document_version_id = document_version_id
         self._extract_events = extract_events
         self._configured_language = configured_language
+        self._concise_max_events_per_chunk = max(1, min(20, int(concise_max_events_per_chunk)))
         self._detected_language: str | None = None
 
         # 0.8.2 已内置契约与修复重试:
@@ -522,34 +690,38 @@ class IncrementalDocumentProcessor:
         on_checkpoint: CheckpointCallback,
     ) -> tuple[bool, Any]:
         """整批抽取;暂停由 CancellationToken + 后台轮询驱动,进度经 observer 透出。"""
-        prompt_manager = getattr(self._engine.resources, "prompts", None)
+        scoped_pm = ensure_scoped_prompt_manager(self._engine)
+        base_pm = (
+            scoped_pm.base
+            if scoped_pm is not None
+            else getattr(getattr(self._engine, "resources", None), "prompts", None)
+        )
         detected = (
             self._detected_language
             or self._configured_language
-            or getattr(prompt_manager, "language", None)
+            or getattr(base_pm, "language", None)
             or "en"
         )
         # zleap-sag==0.12.0 PromptManager._normalize_language only accepts
         # Literal["zh", "en"] and raises PromptError on "vi"; map "vi" -> "en"
         # strictly at this third-party adapter boundary.
         prompt_lang = "zh" if detected == "zh" else "en"
-        if (
-            prompt_manager is not None
-            and getattr(prompt_manager, "language", None) != prompt_lang
-            and hasattr(prompt_manager, "templates")
-            and hasattr(prompt_manager, "template_data")
-            and hasattr(prompt_manager, "load_templates")
-        ):
-            prompt_manager.language = prompt_lang
-            prompt_manager.templates.clear()
-            prompt_manager.template_data.clear()
-            prompt_manager.load_templates()
-        requirements = _KNOWLEDGE_EVENT_REQUIREMENTS[prompt_lang]
+        override_pm = (
+            _get_immutable_prompt_manager(base_pm, prompt_lang)
+            if base_pm is not None
+            and hasattr(base_pm, "prompts_dir")
+            and hasattr(base_pm, "language")
+            else None
+        )
+        rule_lang = detected if detected in _CONCISE_RULES else prompt_lang
+        requirements = _KNOWLEDGE_EVENT_REQUIREMENTS.get(
+            rule_lang, _KNOWLEDGE_EVENT_REQUIREMENTS[prompt_lang]
+        )
 
         is_concise = self._extraction_profile == "concise"
-        concise_rule = (
-            "Extract at most 3 high-signal events per chunk and at most 8 core entities per event; "
-            "keep event content brief (1-2 sentences) and entity descriptions concise (under 15 words)."
+        concise_rule = _CONCISE_RULES[rule_lang].format(
+            max_events=self._concise_max_events_per_chunk,
+            max_entities=self._max_entities_per_event,
         )
         rules = (requirements, concise_rule) if is_concise else (requirements,)
         options = ExtractionOptions(
@@ -602,6 +774,11 @@ class IncrementalDocumentProcessor:
                 last_committed_progress = completed
                 await on_checkpoint(current.model_copy(deep=True))
 
+        prompt_token = (
+            _PROMPT_MANAGER_OVERRIDE.set(override_pm)
+            if override_pm is not None
+            else None
+        )
         try:
             events = await self._engine.extract(
                 chunk_set,
@@ -615,6 +792,8 @@ class IncrementalDocumentProcessor:
         except asyncio.CancelledError:
             raise
         finally:
+            if prompt_token is not None:
+                _PROMPT_MANAGER_OVERRIDE.reset(prompt_token)
             poller.cancel()
             try:
                 await poller

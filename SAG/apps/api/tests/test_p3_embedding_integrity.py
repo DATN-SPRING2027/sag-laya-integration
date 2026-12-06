@@ -314,6 +314,7 @@ async def test_all_seven_cache_callers_isolate_same_dim_models(p3_emb_db, monkey
         await search_index_service.index_search_units_to_qdrant(
             q_client,
             project_id="proj-cache",
+            tenant_id="tenant-cache",
             units=[su],
             version=ver,
             embedder=emb4,
@@ -817,6 +818,7 @@ async def test_qdrant_refuses_unknown_or_invalid_vector_dimensions():
             await index_search_units_to_qdrant(
                 client,
                 project_id="proj-bad",
+                tenant_id="tenant-bad",
                 units=[su],
                 version=ver,
                 embedder=EmptyEmbedder(),

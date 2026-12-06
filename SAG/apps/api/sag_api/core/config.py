@@ -140,6 +140,7 @@ class Settings(BaseSettings):
     document_chunk_max_tokens: int = Field(default=1_000, ge=100, le=100_000)
     document_chunk_mode: Literal["standard", "heading_strict"] = "standard"
     document_extraction_profile: Literal["standard", "concise"] = "concise"
+    document_concise_max_events_per_chunk: int = Field(default=3, ge=1, le=20)
     document_write_event_entity_vectors: bool = False
     document_event_entity_attempts: int = Field(default=2, ge=1, le=3)
     job_max_attempts: int = 3  # 可重试失败的最大尝试次数（含首次）

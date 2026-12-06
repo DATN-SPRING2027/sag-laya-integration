@@ -595,7 +595,11 @@ async def _process_document_unlocked(
                     qdrant_headers = {}
                     if getattr(settings, "sag_qdrant_api_key", None):
                         qdrant_headers["api-key"] = settings.sag_qdrant_api_key
-                    async with httpx.AsyncClient(base_url=qdrant_url, headers=qdrant_headers, timeout=30.0) as qdrant_client:
+                    async with httpx.AsyncClient(
+                        base_url=qdrant_url,
+                        headers=qdrant_headers,
+                        timeout=_reconcile_qdrant_timeout(),
+                    ) as qdrant_client:
                         search_units = await run_search_indexing_stage(
                             session,
                             project_id=ing_run.project_id,
@@ -1130,7 +1134,11 @@ async def _delete_qdrant_points_for_versions(
     qdrant_headers = {}
     if getattr(settings, "sag_qdrant_api_key", None):
         qdrant_headers["api-key"] = settings.sag_qdrant_api_key
-    async with httpx.AsyncClient(base_url=qdrant_url, headers=qdrant_headers, timeout=30.0) as qdrant_client:
+    async with httpx.AsyncClient(
+        base_url=qdrant_url,
+        headers=qdrant_headers,
+        timeout=_reconcile_qdrant_timeout(),
+    ) as qdrant_client:
         for pid in project_ids:
             await delete_document_points_from_qdrant(
                 qdrant_client,
@@ -1443,8 +1451,14 @@ async def _reprocess_document_task_unlocked(
     if document.storage_path and "storage_path" not in process_job_payload:
         process_job_payload["storage_path"] = document.storage_path
     if latest_ver and document.project_id:
+        from sag_api.services.search_index_service import resolve_required_tenant_id
+
         new_run_id = str(uuid.uuid4())
-        tenant_id = document.tenant_id or "tenant_default"
+        tenant_id = resolve_required_tenant_id(
+            document.tenant_id,
+            context="document reprocess",
+            project_id=document.project_id,
+        )
         idempotency_key = f"reprocess:{document.id}:{latest_ver.version_no}:{new_run_id[:8]}"
         payload_hash = latest_ver.file_hash or "reprocess"
         document.is_active = True
@@ -1463,7 +1477,7 @@ async def _reprocess_document_task_unlocked(
             current_stage="RECEIVE",
             status="QUEUED",
             attempt_count=1,
-            max_attempts=3,
+            max_attempts=max(1, int(getattr(settings, "job_max_attempts", 3) or 3)),
         )
         session.add(ing_run)
         await session.flush()

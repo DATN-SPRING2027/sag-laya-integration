@@ -964,12 +964,66 @@ def build_search_units_from_blocks(
     return units
 
 
+_LOCAL_SINGLE_USER_TENANT_ID = "tenant_default"
+_UNMAPPED_DEFAULT_TENANT_SENTINELS = frozenset(
+    {"tenant_default", "tenant_continuum_default"}
+)
+
+
+def resolve_required_tenant_id(
+    tenant_id: str | None,
+    *,
+    context: str,
+    project_id: str | None = None,
+    fallback_candidates: Sequence[str | None] = (),
+) -> str:
+    """Resolve an authoritative tenant_id; fail closed in multi-tenant/Continuum deployments.
+
+    Permits an explicit single-user local fallback (with warning log) ONLY when
+    ``settings.auth_mode != "continuum"``. Under ``auth_mode == "continuum"``, missing,
+    blank, or unmapped default placeholder ``tenant_id`` values raise ``ValueError`` so
+    vectors never leak into a shared default tenant partition.
+    """
+    from sag_api.core.config import settings as runtime_settings
+
+    auth_mode = str(getattr(runtime_settings, "auth_mode", "local") or "local").strip().lower()
+    is_continuum = auth_mode == "continuum"
+
+    for candidate in (tenant_id, *fallback_candidates):
+        if isinstance(candidate, str):
+            cleaned = candidate.strip()
+            if not cleaned:
+                continue
+            if is_continuum and cleaned.lower() in _UNMAPPED_DEFAULT_TENANT_SENTINELS:
+                continue
+            return cleaned
+
+    if is_continuum:
+        raise ValueError(
+            f"tenant_id is required for {context}"
+            + (f" (project_id={project_id})" if project_id else "")
+            + "; fail closed"
+        )
+    log.warning(
+        "Missing tenant_id during %s (project_id=%s, auth_mode=%s); "
+        "using single-user local fallback %s",
+        context,
+        project_id or "",
+        auth_mode,
+        _LOCAL_SINGLE_USER_TENANT_ID,
+    )
+    return _LOCAL_SINGLE_USER_TENANT_ID
+
+
+_resolve_required_tenant_id = resolve_required_tenant_id
+
+
 def build_qdrant_payload(
     unit: SearchUnit,
     *,
     version: DocumentVersion,
     project_id: str = "",
-    tenant_id: str = "tenant_default",
+    tenant_id: str | None = None,
     content: str | None = None,
     source_id: str | None = None,
     document_id: str | None = None,
@@ -980,6 +1034,11 @@ def build_qdrant_payload(
     embedding_model_signature: str | None = None,
 ) -> dict[str, Any]:
     """Build Qdrant point payload including pre-provisioned tree routing fields and retrieval locators."""
+    resolved_tenant_id = resolve_required_tenant_id(
+        tenant_id,
+        context="search indexing payload",
+        project_id=project_id,
+    )
     valid_from_utc = _as_utc(version.valid_from)
     valid_to_utc = _as_utc(version.valid_to)
     effective_from_utc = _as_utc(getattr(version, "effective_from", None))
@@ -995,7 +1054,7 @@ def build_qdrant_payload(
     return {
         "_sag_id": unit.id,
         "search_unit_id": unit.id,
-        "tenant_id": tenant_id,
+        "tenant_id": resolved_tenant_id,
         "project_id": project_id,
         "source_id": source_id,
         "document_id": document_id or getattr(version, "document_id", None),
@@ -1150,7 +1209,7 @@ async def index_search_units_to_qdrant(
     project_id: str,
     units: Sequence[SearchUnit],
     version: DocumentVersion,
-    tenant_id: str = "tenant_default",
+    tenant_id: str | None = None,
     embedder: Any | None = None,
     blocks_by_id: dict[str, CanonicalBlock] | None = None,
     source_id: str | None = None,
@@ -1167,6 +1226,11 @@ async def index_search_units_to_qdrant(
     )
     from sag_api.parsing.canonical import estimate_unicode_tokens
 
+    tenant_id = resolve_required_tenant_id(
+        tenant_id,
+        context="search indexing",
+        project_id=project_id,
+    )
     collection_name = f"search_units_{project_id}"
     if not units:
         return 0
@@ -1966,13 +2030,15 @@ async def run_search_indexing_stage(
 
     doc = await session.get(Document, document_version.document_id)
     ing_run = await session.get(IngestionRun, run_id) if run_id else None
-    if not tenant_id:
-        if doc and doc.tenant_id:
-            tenant_id = doc.tenant_id
-        elif ing_run and ing_run.tenant_id:
-            tenant_id = ing_run.tenant_id
-    if not tenant_id:
-        tenant_id = "tenant_default"
+    tenant_id = resolve_required_tenant_id(
+        tenant_id,
+        context="search indexing",
+        project_id=project_id,
+        fallback_candidates=(
+            doc.tenant_id if doc else None,
+            ing_run.tenant_id if ing_run else None,
+        ),
+    )
 
     # 1. Fetch canonical blocks
     blocks = (
