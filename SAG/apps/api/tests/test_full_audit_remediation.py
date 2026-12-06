@@ -475,13 +475,26 @@ def test_retrieval_plan_executes_constraints_and_order_with_safe_fallback() -> N
     assert meta_filt["filtered_out"] == 1
     assert meta_filt["constraints_fallback"] is False
 
-    # Over-constrained filter safely falls back instead of emptying results
-    fallback_res, meta_fb = apply_plan_constraints_and_order(
+    # 05b-001: Over-constrained filter returns [] honestly by default (never leaks wrong-scope chunks)
+    miss_res, meta_miss = apply_plan_constraints_and_order(
         [s_old, s_new],
         _dummy_plan(constraints=(FieldPredicate("document_name", "contains", "nonexistent"),)),
     )
+    assert miss_res == []
+    assert meta_miss["constraints_applied"] is True
+    assert meta_miss["constraints_fallback"] is False
+    assert meta_miss["constraint_miss"] is True
+    assert meta_miss["filtered_out"] == 2
+
+    # Explicit opt-in fallback still works when requested and marks degraded=True
+    fallback_res, meta_fb = apply_plan_constraints_and_order(
+        [s_old, s_new],
+        _dummy_plan(constraints=(FieldPredicate("document_name", "contains", "nonexistent"),)),
+        allow_constraint_fallback=True,
+    )
     assert len(fallback_res) == 2
     assert meta_fb["constraints_fallback"] is True
+    assert meta_fb["degraded"] is True
 
 
 def test_universe_tree_production_config_enforces_non_vacuous_gates_for_real_corpora() -> None:

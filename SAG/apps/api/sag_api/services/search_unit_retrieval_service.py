@@ -203,6 +203,7 @@ class _ReadyVersion:
     scope_tags: tuple[str, ...] = ()
     logical_source_id: str | None = None
     supersedes_id: str | None = None
+    filename: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -577,6 +578,7 @@ async def _load_current_ready_versions_checked(
                 DocumentVersion.scope_tags_json.label("scope_tags_json"),
                 DocumentVersion.supersedes_id.label("supersedes_id"),
                 Document.logical_source_id.label("logical_source_id"),
+                Document.filename.label("filename"),
                 Document.source_id,
                 Document.project_id,
                 Document.tenant_id,
@@ -730,6 +732,7 @@ async def _load_current_ready_versions_checked(
             scope_tags=norm_tags,
             logical_source_id=(str(getattr(row, "logical_source_id", "") or "").strip() or None),
             supersedes_id=(str(getattr(row, "supersedes_id", "") or "").strip() or None),
+            filename=str(getattr(row, "filename", "") or ""),
         )
     return versions
 
@@ -795,10 +798,18 @@ def _interleave_hit_lists(hit_lists: list[list[SearchUnitHit]], *, limit: int) -
     if not non_empty:
         return []
     if len(non_empty) == 1:
-        return non_empty[0][:limit]
+        return [
+            SearchUnitHit(
+                point_id=h.point_id,
+                score=h.score,
+                payload=h.payload,
+                raw_score=h.raw_score if h.raw_score is not None else float(h.score),
+            )
+            for h in non_empty[0][:limit]
+        ]
     list_maxes = [max((max(0.0, float(h.score)) for h in lst), default=0.0) for lst in non_empty]
     base_scale = max(list_maxes, default=1.0) or 1.0
-    by_point: dict[str, tuple[int, float, SearchUnitHit]] = {}
+    by_point: dict[str, tuple[int, float, float, SearchUnitHit]] = {}
     max_len = max(len(lst) for lst in non_empty)
     out_order = 0
     for rank_idx in range(max_len):
@@ -806,20 +817,38 @@ def _interleave_hit_lists(hit_lists: list[list[SearchUnitHit]], *, limit: int) -
             if rank_idx >= len(lst):
                 continue
             hit = lst[rank_idx]
+            orig_raw = float(hit.raw_score) if hit.raw_score is not None else float(hit.score)
             l_max = list_maxes[lst_idx]
             scaled_score = (max(0.0, float(hit.score)) / l_max) * base_scale if l_max > 0.0 else 0.0
-            scaled_hit = (
-                SearchUnitHit(point_id=hit.point_id, score=scaled_score, payload=hit.payload)
-                if scaled_score != hit.score
-                else hit
-            )
             prev = by_point.get(hit.point_id)
             if prev is None:
-                by_point[hit.point_id] = (out_order, scaled_score, scaled_hit)
+                scaled_hit = SearchUnitHit(
+                    point_id=hit.point_id,
+                    score=scaled_score,
+                    payload=hit.payload,
+                    raw_score=orig_raw,
+                )
+                by_point[hit.point_id] = (out_order, scaled_score, orig_raw, scaled_hit)
                 out_order += 1
-            elif scaled_score > prev[1]:
-                by_point[hit.point_id] = (prev[0], scaled_score, scaled_hit)
-    merged = [item[2] for item in sorted(by_point.values(), key=lambda entry: (entry[0], -entry[1]))]
+            else:
+                best_raw = max(prev[2], orig_raw)
+                if scaled_score > prev[1]:
+                    scaled_hit = SearchUnitHit(
+                        point_id=hit.point_id,
+                        score=scaled_score,
+                        payload=hit.payload,
+                        raw_score=best_raw,
+                    )
+                    by_point[hit.point_id] = (prev[0], scaled_score, best_raw, scaled_hit)
+                elif best_raw > prev[2]:
+                    updated_prev = SearchUnitHit(
+                        point_id=prev[3].point_id,
+                        score=prev[3].score,
+                        payload=prev[3].payload,
+                        raw_score=best_raw,
+                    )
+                    by_point[hit.point_id] = (prev[0], prev[1], best_raw, updated_prev)
+    merged = [item[3] for item in sorted(by_point.values(), key=lambda entry: (entry[0], -entry[1]))]
     return merged[: max(limit, min(limit * 2, len(merged)))]
 
 
@@ -2470,12 +2499,19 @@ async def _hydrate_sibling_sections_for_top_versions(
 
 
 _CONTINUOUS_ENTITY_CHAR_RE = re.compile(
-    r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\u0e00-\u0eff\u1780-\u17ff\u1000-\u109f]"
+    r"[\u3040-\u30ff\u3400-\u9fff\u0e00-\u0eff\u1780-\u17ff\u1000-\u109f]"
 )
 
 
 def _is_cjk_or_continuous_entity(text: str) -> bool:
     return bool(_CONTINUOUS_ENTITY_CHAR_RE.search(text))
+
+
+def _propagation_seed_dense_floor() -> float:
+    """Resolve configurable dense floor for propagation seeds without hardcoded 0.45/0.48 clamps (S05a-001)."""
+    if settings.search_propagation_seed_dense_floor is not None:
+        return float(settings.search_propagation_seed_dense_floor)
+    return float(settings.search_propagation_ood_min_score)
 
 
 async def _expand_multi_hop_sections(
@@ -2519,6 +2555,7 @@ async def _expand_multi_hop_sections(
     seed_ranges: list[tuple[str, int, int, float]] = []
     ordered_seeds = sorted(seed_sections, key=lambda s: -float(s.score or 0.0))
     top_anchor_score = max((float(s.score or 0.5) for s in ordered_seeds[:1]), default=0.5)
+    seed_dense_floor = _propagation_seed_dense_floor()
     for idx_s, section in enumerate(ordered_seeds[:limit]):
         s_val = max(0.05, float(section.score or 0.5))
         if idx_s == 1 and s_val < 0.82 * top_anchor_score:
@@ -2530,7 +2567,7 @@ async def _expand_multi_hop_sections(
             and settings.search_propagation_v2_enabled
             and not lineage_only
             and section.raw_dense_score is not None
-            and float(section.raw_dense_score) < 0.48
+            and float(section.raw_dense_score) < seed_dense_floor
         ):
             continue
         unit_id = str(section.search_unit_id or section.chunk_id or "")
@@ -2733,9 +2770,11 @@ async def _expand_multi_hop_sections(
                 # Channel Artifact 2-Hop (explicit cross-reference chains like PR-19422 -> SUP-18510)
                 art_cands: list[PropagatedCandidate] = []
                 hop1_art_versions: set[str] = set()
+                hop1_max_df = max(1, int(settings.search_propagation_artifact_hop1_max_df))
+                hop2_max_df = max(1, int(settings.search_propagation_artifact_hop2_max_df))
                 for art_code, a_score in seed_artifact_codes.items():
                     target_vers = k_index.ent_exact_versions.get(art_code, set()) - seed_version_ids
-                    if 1 <= len(target_vers) <= 4:
+                    if 1 <= len(target_vers) <= hop1_max_df:
                         hop1_art_versions.update(target_vers)
                         for v_id in target_vers:
                             for ku in k_index.ku_by_version.get(v_id, ()):
@@ -2761,7 +2800,7 @@ async def _expand_multi_hop_sections(
                             for ent_norm in ku.entities_norm:
                                 if _ARTIFACT_CODE_RE.fullmatch(ent_norm) and ent_norm not in seed_artifact_codes:
                                     t2_vers = k_index.ent_exact_versions.get(ent_norm, set()) - seed_version_ids - {v_id}
-                                    if 1 <= len(t2_vers) <= 3:
+                                    if 1 <= len(t2_vers) <= hop2_max_df:
                                         for v2 in t2_vers:
                                             for ku2 in k_index.ku_by_version.get(v2, ()):
                                                 if ent_norm in ku2.entities_norm or ent_norm in ku2.sec_path_norm:
@@ -2825,13 +2864,20 @@ async def _expand_multi_hop_sections(
                             for ent in ku.entities_raw:
                                 ent_clean = re.sub(r"[\s_-]+", " ", normalize_text(ent or "").lower()).strip()
                                 is_cont = _is_cjk_or_continuous_entity(ent_clean)
-                                if len(ent_clean) < (2 if is_cont else 3):
+                                ent_stripped = (ent or "").strip()
+                                is_upper_acronym = (
+                                    2 <= len(ent_stripped) <= 12
+                                    and ent_stripped.isalpha()
+                                    and ent_stripped.isupper()
+                                )
+                                if not is_upper_acronym and len(ent_clean) < (2 if is_cont else 3):
                                     continue
                                 if re.fullmatch(r"\d+(?:\.\d+)?%?(?:\s*[a-z]{1,6})?", ent_clean):
                                     continue
                                 # Single non-digit words already in the user query are direct lexical terms, not Hop-1->Hop-2 bridges
                                 if (
                                     not is_cont
+                                    and not is_upper_acronym
                                     and " " not in ent_clean
                                     and not any(c.isdigit() for c in ent_clean)
                                     and ent_clean in query_single_words
@@ -2839,10 +2885,11 @@ async def _expand_multi_hop_sections(
                                     continue
                                 if (
                                     not is_cont
+                                    and not is_upper_acronym
                                     and " " not in ent_clean
                                     and not any(c.isdigit() for c in ent_clean)
                                     and not any(c.isupper() for c in ent[1:])
-                                    and len(ent_clean) < 6
+                                    and len(ent_clean) < 4
                                 ):
                                     continue
                                 top_seed_entities[ent_clean] = max(
@@ -3044,9 +3091,10 @@ async def _expand_multi_hop_sections(
                                 hop2_artifact_entities[ent_norm] = max(
                                     hop2_artifact_entities.get(ent_norm, 0.0), n_score
                                 )
+                    hop2_max_df_v1 = max(1, int(settings.search_propagation_artifact_hop2_max_df))
                     for art_code, h1_score in hop2_artifact_entities.items():
                         target_vers = k_index.ent_exact_versions.get(art_code, set()) - seed_version_ids
-                        if 1 <= len(target_vers) <= 3:
+                        if 1 <= len(target_vers) <= hop2_max_df_v1:
                             for v_id in target_vers:
                                 for ku in k_index.ku_by_version.get(v_id, ()):
                                     if art_code in ku.entities_norm or art_code in ku.sec_path_norm:
@@ -3235,6 +3283,17 @@ async def retrieve_search_unit_sections(
         if stop:
             elapsed = round((time.perf_counter() - started) * 1000, 2)
             timings["total_retrieval"] = elapsed
+            pool_after_filter_count = int(
+                outcome.stats.get(
+                    "pool_after_filter_count",
+                    outcome.stats.get("relevant", len(outcome.sections)),
+                )
+                or 0
+            )
+            has_more = bool(
+                pool_after_filter_count > len(outcome.sections)
+                or stop in {"candidate_budget", "deadline"}
+            )
             return SearchOutcome(query=outcome.query, sections=outcome.sections, stats={
                 **outcome.stats,
                 "automatic_top_k": top_k is None and plan.retrieval_plan.cardinality.count_source.value != "DEFAULT",
@@ -3243,7 +3302,7 @@ async def retrieve_search_unit_sections(
                 "retrieval_plan": plan.retrieval_plan.as_trace(),
                 "adaptive_waves": waves,
                 "retrieval_stop_reason": stop, "budget_exhausted": stop in {"candidate_budget", "deadline"},
-                "has_more": False,
+                "has_more": has_more,
                 "stage_latencies_ms": dict(timings), "latency_total_ms": elapsed,
             })
         candidate_limit = min(budget, candidate_limit * 2)
@@ -3716,7 +3775,16 @@ async def _retrieve_search_unit_sections(
         for channel_hits, channel in ((semantic_hits, "dense"), (lexical_hits, "sparse")):
             max_score = max((max(0.0, hit.score) for hit in channel_hits), default=0.0)
             if channel == "dense":
-                max_dense_raw_score = max(max_dense_raw_score, max_score)
+                max_dense_raw_score = max(
+                    max_dense_raw_score,
+                    max(
+                        (
+                            max(0.0, float(hit.raw_score if hit.raw_score is not None else hit.score))
+                            for hit in channel_hits
+                        ),
+                        default=0.0,
+                    ),
+                )
             else:
                 max_sparse_raw_score = max(max_sparse_raw_score, max_score)
             for rank, hit in enumerate(channel_hits):
@@ -4074,7 +4142,8 @@ async def _retrieve_search_unit_sections(
             )
             sections_by_key[section_key] = section
         if channel == "dense":
-            raw_dense_val = float(hit.score) if math.isfinite(float(hit.score)) else None
+            orig_hit_score = hit.raw_score if hit.raw_score is not None else hit.score
+            raw_dense_val = float(orig_hit_score) if math.isfinite(float(orig_hit_score)) else None
             if raw_dense_val is not None and section.raw_dense_score != raw_dense_val:
                 section = section.model_copy(update={"raw_dense_score": raw_dense_val})
                 sections_by_key[section_key] = section
@@ -4112,6 +4181,48 @@ async def _retrieve_search_unit_sections(
     scope_k_index_holder: list[_ScopeKnowledgeIndex] = []
     diversity_stats: dict[str, Any] = {}
     initial_pool: list[RetrievedSection] = []
+    constrained_pool: list[RetrievedSection] = []
+    pool_after_filter_count = 0
+    pre_plan_execution: dict[str, Any] | None = None
+    catalog_backfill_degraded = False
+    from sag_api.services.retrieval_plan import (
+        OrderMode,
+        apply_plan_constraints_and_order,
+        group_sections_by_document,
+    )
+
+    plan_for_filter = strategy_plan.retrieval_plan
+    has_non_relevance_order = plan_for_filter.order != OrderMode.RELEVANCE
+
+    def _cap_per_doc(items: list[RetrievedSection], cap: int | None) -> list[RetrievedSection]:
+        if cap is None:
+            return items
+        if cap == 1:
+            grouped = group_sections_by_document(
+                items,
+                limit=len(items),
+                temporal_mode=effective_temporal_mode,
+            )
+            if plan_for_filter.order != OrderMode.RELEVANCE:
+                grouped, _ = apply_plan_constraints_and_order(grouped, plan_for_filter)
+            return grouped
+        out_capped: list[RetrievedSection] = []
+        counts_by_doc: dict[str, int] = {}
+        for item in items:
+            d_key = str(
+                item.document_id
+                or item.document_version_id
+                or item.document_name
+                or item.chunk_id
+                or ""
+            )
+            if d_key and counts_by_doc.get(d_key, 0) >= cap:
+                continue
+            if d_key:
+                counts_by_doc[d_key] = counts_by_doc.get(d_key, 0) + 1
+            out_capped.append(item)
+        return out_capped
+
     if rerank_remaining <= settings.search_rerank_min_remaining_seconds:
         from sag_api.services.query_analysis import analyze_query
         from sag_api.services.retrieval_service import (
@@ -4140,11 +4251,9 @@ async def _retrieve_search_unit_sections(
                 continue
             if not allows_superseded and _is_superseded_section(sec, reference_time=reference_time):
                 continue
-            eff_dense = (
-                float(sec.raw_dense_score)
-                if sec.raw_dense_score is not None
-                else float(sec.score or 0.0)
-            )
+            # S05a-011: Never fabricate eff_dense from normalized BM25 score for sparse-only hits;
+            # sparse-only candidates (raw_dense_score is None) MUST pass _passes_lexical_floor_bypass.
+            eff_dense = float(sec.raw_dense_score) if sec.raw_dense_score is not None else 0.0
             if eff_dense < min_dense and not (
                 in_lexical
                 and _passes_lexical_floor_bypass(query, sec, analysis=fallback_analysis)
@@ -4152,16 +4261,13 @@ async def _retrieve_search_unit_sections(
                 continue
             fallback_pool.append(sec)
         initial_pool = fallback_pool
-        if per_doc_limit == 1 and selection_limit is not None:
-            from sag_api.services.retrieval_plan import group_sections_by_document
-
-            selected = group_sections_by_document(
-                fallback_pool,
-                limit=selection_limit,
-                temporal_mode=effective_temporal_mode,
-            )
-        else:
-            selected = fallback_pool[:selection_limit]
+        constrained_pool, pre_plan_execution = apply_plan_constraints_and_order(
+            fallback_pool,
+            plan_for_filter,
+        )
+        ordered_fallback = _cap_per_doc(constrained_pool, per_doc_limit)
+        pool_after_filter_count = len(ordered_fallback)
+        selected = ordered_fallback[:selection_limit] if selection_limit is not None else ordered_fallback
         rerank_stats = {
             "candidates": len(raw_fallback_pool),
             "relevant": len(fallback_pool),
@@ -4228,31 +4334,53 @@ async def _retrieve_search_unit_sections(
             else []
         )
         initial_pool = fused.sections + sibling_sections
-        try:
-            selected, diversity_stats = await _select_diverse_sections(
-                query,
-                initial_pool,
-                limit=selection_limit,
-                deadline=selection_deadline,
-                per_document_limit=per_doc_limit,
-                multi_hop=is_multi_hop_query,
-                entities=strategy_plan.retrieval_plan.entities,
-                temporal_mode=effective_temporal_mode,
-            )
-        except TimeoutError:
-            selection_fallback_reason = "diversity_budget_exhausted"
-            if per_doc_limit == 1 and selection_limit is not None:
-                from sag_api.services.retrieval_plan import group_sections_by_document
-
-                selected = group_sections_by_document(
-                    fused.sections,
+        # V2-MISS-01: Apply plan constraints & ordering BEFORE diversity selection / truncation!
+        constrained_pool, pre_plan_execution = apply_plan_constraints_and_order(
+            initial_pool,
+            plan_for_filter,
+        )
+        if not constrained_pool:
+            selected = []
+            diversity_stats = {
+                "candidate_count": 0,
+                "deduplicated_count": 0,
+                "anchor_coverage": "not_required",
+            }
+            pool_after_filter_count = 0
+        elif has_non_relevance_order:
+            ordered_pool = _cap_per_doc(constrained_pool, per_doc_limit)
+            pool_after_filter_count = len(ordered_pool)
+            selected = ordered_pool[:selection_limit] if selection_limit is not None else ordered_pool
+            diversity_stats = {
+                "candidate_count": len(constrained_pool),
+                "deduplicated_count": max(0, len(constrained_pool) - len(ordered_pool)),
+                "anchor_coverage": "not_required",
+            }
+        else:
+            try:
+                selected, diversity_stats = await _select_diverse_sections(
+                    query,
+                    constrained_pool,
                     limit=selection_limit,
+                    deadline=selection_deadline,
+                    per_document_limit=per_doc_limit,
+                    multi_hop=is_multi_hop_query,
+                    entities=strategy_plan.retrieval_plan.entities,
                     temporal_mode=effective_temporal_mode,
                 )
+            except TimeoutError:
+                selection_fallback_reason = "diversity_budget_exhausted"
+                ordered_fb = _cap_per_doc(constrained_pool, per_doc_limit)
+                selected = ordered_fb[:selection_limit] if selection_limit is not None else ordered_fb
+                diversity_stats = {"candidate_count": len(constrained_pool), "deduplicated_count": 0,
+                                   "anchor_coverage": "unknown", "reason": selection_fallback_reason}
+            if per_doc_limit == 1:
+                pool_after_filter_count = len(_cap_per_doc(constrained_pool, 1))
             else:
-                selected = fused.sections[:selection_limit]
-            diversity_stats = {"candidate_count": len(initial_pool), "deduplicated_count": 0,
-                               "anchor_coverage": "unknown", "reason": selection_fallback_reason}
+                pool_after_filter_count = max(
+                    len(selected),
+                    len(constrained_pool) - int(diversity_stats.get("deduplicated_count", 0) or 0),
+                )
         t_diversity_ms = round((time.perf_counter() - t_div_start) * 1000, 2)
         coverage = {
             **diversity_stats,
@@ -4285,12 +4413,18 @@ async def _retrieve_search_unit_sections(
     is_multi_hop_mode = (
         effective_plan.primary_strategy.value == "MULTI_HOP" or effective_plan.multi_hop_eligible
     )
-    seed_pool_preview = selected if selected else (fused.sections if selection_fallback_reason is None else [])
+    seed_pool_preview = selected if selected else (constrained_pool if selection_fallback_reason is None else [])
     adaptive_v2_trigger = False
     has_mode3_trigger = bool(suppressed_stage1_losers) or (
         bool(superseded_units)
         and any(str(s.search_unit_id or s.chunk_id or "") in superseded_units for s in seed_pool_preview)
     )
+    has_active_conflict_seed = any(
+        str(s.search_unit_id or s.chunk_id or "") in active_conflict_unit_ids
+        or getattr(s, "conflict_status", None) == "ACTIVE_CONFLICT"
+        for s in seed_pool_preview
+    )
+    seed_dense_floor = _propagation_seed_dense_floor()
     if (
         settings.search_propagation_v2_enabled
         and not strategy_plan.retrieval_plan.is_unfiltered_catalog
@@ -4299,17 +4433,16 @@ async def _retrieve_search_unit_sections(
         if is_multi_hop_mode:
             adaptive_v2_trigger = True
         elif selected and requested_limit > 1:
-            # Strict OOD / Abstention floor: NEVER fire speculative Coverage-Gap propagation on weak/OOD Stage 1 seeds!
+            # S05a-001: Honor configurable seed_dense_floor directly (no hardcoded 0.45 / 0.48 cliff).
             raw_dense_vals = [float(s.raw_dense_score) for s in selected if s.raw_dense_score is not None]
             max_seed_raw_dense = max(raw_dense_vals) if raw_dense_vals else None
-            seed_dense_floor = max(0.45, float(settings.search_propagation_ood_min_score))
             passes_ood_floor = max_seed_raw_dense is None or max_seed_raw_dense >= seed_dense_floor
             if passes_ood_floor:
                 # Assess coverage gap on high-confidence Stage-1 seeds only so weak distractors never mask Hop-1 gaps.
                 high_conf_seeds = [
                     s
                     for s in selected[:3]
-                    if s.raw_dense_score is None or float(s.raw_dense_score) >= 0.48
+                    if s.raw_dense_score is None or float(s.raw_dense_score) >= seed_dense_floor
                 ] or selected[:1]
                 distinct_preview_docs = len({str(s.document_id or "") for s in high_conf_seeds if s.document_id})
                 quick_gap = assess_coverage_gap(
@@ -4341,9 +4474,10 @@ async def _retrieve_search_unit_sections(
         is_multi_hop_mode
         or adaptive_v2_trigger
         or has_mode3_trigger
+        or has_active_conflict_seed
         or (requested_limit > 1 and not strategy_plan.retrieval_plan.is_unfiltered_catalog)
     )
-    if should_run_expansion:
+    if should_run_expansion and not (pre_plan_execution and pre_plan_execution.get("constraint_miss")):
         if selection_fallback_reason is not None or (deadline - loop.time()) <= 0.08:
             if is_multi_hop_mode or adaptive_v2_trigger:
                 graph_skip_reason = "budget_exhausted"
@@ -4359,14 +4493,17 @@ async def _retrieve_search_unit_sections(
             }
             existing_pool_scores = {
                 str(s.search_unit_id or s.chunk_id or ""): float(s.score or 0.0)
-                for s in initial_pool
+                for s in constrained_pool
                 if (s.search_unit_id or s.chunk_id)
             }
             from sag_api.services.retrieval_plan import AnswerShape
 
             has_required_anchors = int((diversity_stats or {}).get("required_anchor_count", 0) or 0) > 0
+            # S05a-012: Always allow CONTRADICTS edges when ANY retrieved seed has active conflicts
+            # (never require regex exact anchors to surface policy conflicts).
             allow_contradiction = bool(
                 has_required_anchors
+                or has_active_conflict_seed
                 or effective_temporal_mode == "change_lineage"
                 or effective_plan.retrieval_plan.answer_shape == AnswerShape.MULTI_FACET_COMPARE
                 or effective_plan.primary_strategy.value in {"ENTITY_RELATIONAL", "MULTI_HOP"}
@@ -4428,7 +4565,7 @@ async def _retrieve_search_unit_sections(
                 expanded_by_id = {str(s.search_unit_id or s.chunk_id or ""): s for s in expanded_sections}
                 boosted_fused: list[RetrievedSection] = []
                 seen_exp_ids: set[str] = set()
-                for f_sec in initial_pool:
+                for f_sec in constrained_pool:
                     f_id = str(f_sec.search_unit_id or f_sec.chunk_id or "")
                     exp_match = expanded_by_id.get(f_id)
                     if exp_match is not None:
@@ -4454,16 +4591,20 @@ async def _retrieve_search_unit_sections(
                 strong_stage1_scores = [
                     float(s.score or 0.0)
                     for s in selected
-                    if s.raw_dense_score is None or float(s.raw_dense_score) >= 0.48
+                    if s.raw_dense_score is None or float(s.raw_dense_score) >= seed_dense_floor
                 ]
                 unconfirmed_cap = min(
                     hop2_cap,
                     max(0.05, top_seed_score * (0.92 if settings.search_propagation_v2_enabled else (0.90 if not is_multi_hop_mode else 0.85))),
                 )
-                # Protect strong Stage-1 verified docs (>= 0.48 raw_dense) from eviction by speculative bridges.
+                # Protect strong Stage-1 verified docs (>= seed_dense_floor) from eviction by speculative bridges.
                 if settings.search_propagation_v2_enabled and len(strong_stage1_scores) >= 2:
                     unconfirmed_cap = min(unconfirmed_cap, max(0.05, strong_stage1_scores[1] - 0.005))
-                min_admit_ratio = 0.72 if settings.search_propagation_v2_enabled else 0.78
+                min_admit_ratio = (
+                    float(settings.search_multihop_admission_ratio)
+                    if settings.search_propagation_v2_enabled
+                    else 0.78
+                )
                 authority_expanded: list[RetrievedSection] = []
                 bridge_expanded: list[RetrievedSection] = []
                 for s in expanded_sections:
@@ -4479,24 +4620,51 @@ async def _retrieve_search_unit_sections(
                             s.model_copy(update={"score": round(min(unconfirmed_cap, float(s.score or 0.0)), 6)})
                         )
                 if settings.search_propagation_v2_enabled:
-                    max_new_bridges = min(3, max(2, requested_limit - min(len(strong_stage1_scores), 2)))
+                    max_bridges_cfg = max(1, int(settings.search_propagation_max_new_bridges))
+                    max_new_bridges = min(
+                        max_bridges_cfg,
+                        max(2, requested_limit - min(len(strong_stage1_scores), 2)),
+                    )
                     bridge_expanded = bridge_expanded[:max_new_bridges]
                 new_expanded = authority_expanded + bridge_expanded
                 combined_pool = boosted_fused + new_expanded
-                try:
-                    selected, diversity_stats = await _select_diverse_sections(
-                        query,
-                        combined_pool,
-                        limit=selection_limit,
-                        deadline=selection_deadline,
-                        per_document_limit=per_doc_limit,
-                        multi_hop=(is_multi_hop_mode or adaptive_v2_trigger),
-                        entities=effective_plan.retrieval_plan.entities,
-                        temporal_mode=effective_temporal_mode,
+                constrained_combined, _ = apply_plan_constraints_and_order(
+                    combined_pool,
+                    effective_plan.retrieval_plan,
+                )
+                if not constrained_combined:
+                    selected = []
+                    pool_after_filter_count = 0
+                elif has_non_relevance_order:
+                    ordered_combined = _cap_per_doc(constrained_combined, per_doc_limit)
+                    pool_after_filter_count = len(ordered_combined)
+                    selected = (
+                        ordered_combined[:selection_limit]
+                        if selection_limit is not None
+                        else ordered_combined
                     )
-                except TimeoutError:
-                    diversity_stats = {**diversity_stats, "reason": "diversity_budget_exhausted"}
-                    selection_fallback_reason = "diversity_budget_exhausted"
+                else:
+                    try:
+                        selected, diversity_stats = await _select_diverse_sections(
+                            query,
+                            constrained_combined,
+                            limit=selection_limit,
+                            deadline=selection_deadline,
+                            per_document_limit=per_doc_limit,
+                            multi_hop=(is_multi_hop_mode or adaptive_v2_trigger),
+                            entities=effective_plan.retrieval_plan.entities,
+                            temporal_mode=effective_temporal_mode,
+                        )
+                    except TimeoutError:
+                        diversity_stats = {**diversity_stats, "reason": "diversity_budget_exhausted"}
+                        selection_fallback_reason = "diversity_budget_exhausted"
+                    if per_doc_limit == 1:
+                        pool_after_filter_count = len(_cap_per_doc(constrained_combined, 1))
+                    else:
+                        pool_after_filter_count = max(
+                            len(selected),
+                            len(constrained_combined) - int(diversity_stats.get("deduplicated_count", 0) or 0),
+                        )
                 t_diversity_ms = round(t_diversity_ms + (time.perf_counter() - t_div_start) * 1000, 2)
                 coverage = {
                     **diversity_stats,
@@ -4549,11 +4717,16 @@ async def _retrieve_search_unit_sections(
         represented_vids = {str(section.document_version_id or "") for section in selected}
         backfill_slots = max(0, max_catalog_slots - len(selected))
         superseded_buffer = len(superseded_units) if not include_unit_superseded else 0
+        # S05a-013: Sort using real attributes on _ReadyVersion (filename, document_id, version_id)
         missing_vids = [
             vid
             for vid in sorted(
                 current_versions,
-                key=lambda v: (str(getattr(current_versions[v], "document_name", "") or ""), v),
+                key=lambda v: (
+                    (current_versions[v].filename or current_versions[v].document_id).casefold(),
+                    current_versions[v].document_id,
+                    v,
+                ),
             )
             if vid not in represented_vids
         ][: backfill_slots + superseded_buffer]
@@ -4618,13 +4791,40 @@ async def _retrieve_search_unit_sections(
                             break
                         if chosen_section is not None:
                             selected.append(chosen_section)
-            except (TimeoutError, SQLAlchemyError, SearchIndexUnavailable):
-                pass
-    from sag_api.services.retrieval_plan import apply_plan_constraints_and_order
+            except (TimeoutError, SQLAlchemyError, SearchIndexUnavailable) as exc:
+                catalog_backfill_degraded = True
+                log.warning(
+                    "Canonical catalog backfill degraded (%s) for %d missing versions",
+                    type(exc).__name__,
+                    len(missing_vids),
+                )
+        pool_after_filter_count = max(pool_after_filter_count, len(selected))
 
-    selected, plan_execution = apply_plan_constraints_and_order(
+    selected, final_plan_execution = apply_plan_constraints_and_order(
         selected, effective_plan.retrieval_plan
     )
+    if pre_plan_execution is not None:
+        plan_execution = {
+            **final_plan_execution,
+            "constraints_applied": bool(
+                pre_plan_execution.get("constraints_applied") or final_plan_execution.get("constraints_applied")
+            ),
+            "constraints_fallback": bool(
+                pre_plan_execution.get("constraints_fallback") or final_plan_execution.get("constraints_fallback")
+            ),
+            "constraint_miss": bool(
+                pre_plan_execution.get("constraint_miss") or final_plan_execution.get("constraint_miss")
+            ),
+            "degraded": bool(
+                pre_plan_execution.get("degraded") or final_plan_execution.get("degraded")
+            ),
+            "filtered_out": max(
+                int(pre_plan_execution.get("filtered_out", 0) or 0),
+                int(final_plan_execution.get("filtered_out", 0) or 0),
+            ),
+        }
+    else:
+        plan_execution = final_plan_execution
     selected_version_ids = {str(section.document_version_id or "") for section in selected}
     selected_unit_ids = {
         str(section.search_unit_id or section.chunk_id or "")
@@ -4670,6 +4870,10 @@ async def _retrieve_search_unit_sections(
             raise ServiceUnavailableError("Search scope could not be revalidated") from error
     _schedule_routed_query_demand(groups, decisions)
     total_retrieval_ms = round((time.perf_counter() - t_start) * 1000, 2)
+    degraded_reason = (
+        selection_fallback_reason
+        or ("catalog_backfill_degraded" if catalog_backfill_degraded else None)
+    )
     return SearchOutcome(
         query=query,
         sections=selected,
@@ -4680,7 +4884,8 @@ async def _retrieve_search_unit_sections(
             **retrieval_stats,
             "semantic_candidates": semantic_candidate_count,
             "lexical_candidates": lexical_candidate_count,
-                **rerank_stats,
+            "pool_after_filter_count": pool_after_filter_count,
+            **rerank_stats,
             "fusion_method": (
                 "rank_interleave_fallback" if selection_fallback_reason == "rerank_budget_exhausted" else "rrf"
             ),
@@ -4690,8 +4895,9 @@ async def _retrieve_search_unit_sections(
             "routing": routing,
             "plan_execution": plan_execution,
             "selection_fallback_reason": selection_fallback_reason,
-            "degraded": bool(selection_fallback_reason),
-            "degraded_reason": selection_fallback_reason,
+            "catalog_backfill_degraded": catalog_backfill_degraded,
+            "degraded": bool(degraded_reason),
+            "degraded_reason": degraded_reason,
             "stage_latencies_ms": {
                 "auth_scope": t_auth_ms,
                 "tree_route": t_route_ms,

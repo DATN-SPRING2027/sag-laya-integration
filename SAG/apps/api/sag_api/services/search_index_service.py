@@ -608,7 +608,10 @@ def _segment_section_body_blocks_dp(
     mean_adj = sum(adj_cos) / len(adj_cos)
     var_adj = sum((c - mean_adj) ** 2 for c in adj_cos) / len(adj_cos)
     std_adj = math.sqrt(max(0.0, var_adj))
-    tau = max(0.62, min(0.78, mean_adj - 0.35 * std_adj))
+    tau_floor = float(settings.search_dp_tau)
+    tau_ceil = max(tau_floor, 0.78)
+    min_adj_floor = float(settings.search_dp_min_adj)
+    tau = max(tau_floor, min(tau_ceil, mean_adj - 0.35 * std_adj))
 
     prefix_toks = [0] * (m + 1)
     for i, t_cnt in enumerate(body_tokens):
@@ -635,7 +638,7 @@ def _segment_section_body_blocks_dp(
             else:
                 min_adj = min(adj_cos[a : b - 1])
                 has_micro = any(body_tokens[k] < 40 for k in range(a, b))
-                if min_adj < 0.52 or (not has_micro and min_adj < tau):
+                if min_adj < min_adj_floor or (not has_micro and min_adj < tau):
                     continue
 
                 centroid = [0.0] * dim
@@ -653,7 +656,7 @@ def _segment_section_body_blocks_dp(
                     for k in range(a, b)
                 ]
                 min_mem = min(mem_sims)
-                if not ((min_adj >= tau and min_mem >= tau) or (has_micro and min_adj >= 0.52 and seg_toks <= 384)):
+                if not ((min_adj >= tau and min_mem >= tau) or (has_micro and min_adj >= min_adj_floor and seg_toks <= 384)):
                     continue
 
                 cohesion_gain = sum(
@@ -742,11 +745,18 @@ def build_search_units_from_blocks(
     *,
     document_version_id: str,
     security_partition_id: str,
-    max_tokens_per_unit: int = 512,
+    max_tokens_per_unit: int | None = None,
     block_vectors: dict[str, list[float]] | None = None,
 ) -> list[SearchUnit]:
     """Group canonical blocks into search units using section boundaries and semantic vector cohesion."""
     from sag_api.parsing.canonical import _split_atomic_spans, estimate_unicode_tokens
+
+    effective_max_tokens = (
+        int(max_tokens_per_unit)
+        if max_tokens_per_unit is not None
+        else max(64, int(settings.document_chunk_max_tokens))
+    )
+    max_tokens_per_unit = effective_max_tokens
 
     units: list[SearchUnit] = []
     filtered_blocks = [b for b in blocks if not bool(getattr(b, "is_boilerplate", False))]

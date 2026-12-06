@@ -316,6 +316,7 @@ class Settings(BaseSettings):
     # legacy zleap-sag 引擎在 vector store 不支持 lexical 时自动降级为 vector）。
     search_strategy: SearchStrategy = "multi"
     search_top_k: int = Field(default=8, ge=1)  # Initial adaptive search breadth, not a final result cap.
+    search_open_document_default_chunks: int = Field(default=6, ge=1, le=50)
     # Optional scope budget rejects oversized scopes instead of silently truncating sources.
     search_source_candidate_limit: int = Field(default=0, ge=0)  # 0 = all authorized sources.
     search_source_concurrency: int = Field(default=4, ge=1, le=32)
@@ -335,6 +336,15 @@ class Settings(BaseSettings):
     search_propagation_ppr_alpha: float = Field(default=0.45, gt=0.05, lt=0.95)
     search_propagation_ppr_epsilon: float = Field(default=5e-4, gt=1e-6, le=1e-1)
     search_propagation_ood_min_score: float = Field(default=0.22, ge=0.0, le=1.0)
+    # Optional explicit dense floor for propagation seeds; when None, falls back directly to search_propagation_ood_min_score.
+    search_propagation_seed_dense_floor: float | None = Field(default=None, ge=0.0, le=1.0)
+    search_propagation_artifact_hop1_max_df: int = Field(default=8, ge=1, le=200)
+    search_propagation_artifact_hop2_max_df: int = Field(default=6, ge=1, le=200)
+    search_propagation_max_new_bridges: int = Field(default=5, ge=1, le=20)
+    search_propagation_hub_min_df: int = Field(default=8, ge=2, le=200)
+    # Semantic DP chunking cosine cohesion floors (S06-014)
+    search_dp_tau: float = Field(default=0.62, ge=0.0, le=1.0)
+    search_dp_min_adj: float = Field(default=0.52, ge=0.0, le=1.0)
     # Exact, profile-content-addressed route decisions only.
     search_route_decision_cache_enabled: bool = True
     # Reject Qdrant points missing embedding_model_signature when enabled (mismatched signatures are always rejected).
@@ -343,6 +353,7 @@ class Settings(BaseSettings):
     search_mmr_diversity_weight: float = Field(default=0.5, ge=0.0, le=1.0)
     search_near_duplicate_similarity: float = Field(default=0.98, ge=0.9, le=1.0)
     search_doc_admission_ratio: float = Field(default=0.75, ge=0.0, le=1.0)
+    search_multihop_admission_ratio: float = Field(default=0.72, ge=0.0, le=1.0)
     search_same_doc_penalty_weight: float = Field(default=0.06, ge=0.0, le=0.5)
     search_chinese_segmentation_enabled: bool = False
     # 精确模式（multi）含查询侧 LLM 往返；超时/失败/空结果自动回退快速模式（vector）。

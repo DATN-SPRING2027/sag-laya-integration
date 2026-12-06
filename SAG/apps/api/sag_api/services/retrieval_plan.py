@@ -19,8 +19,10 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
-from sag_api.core.config import FIXED_SEARCH_TOP_K
+from sag_api.core.config import FIXED_SEARCH_TOP_K, settings
+from sag_api.core.logging import get_logger
 
+log = get_logger("retrieval_plan")
 RETRIEVAL_PLAN_VERSION = "qsp-v2"
 
 
@@ -92,7 +94,9 @@ FIELD_REGISTRY: dict[str, tuple[str, ...]] = {
     "node_id": ("eq", "in"),
 }
 
-# Default and maximum slot caps per (TargetUnit, OutputMode)
+# Static base slot caps per (TargetUnit, OutputMode); dynamic settings-backed defaults
+# are resolved via _default_cardinality_bounds() so settings.search_top_k and
+# settings.search_open_document_default_chunks take effect without import-time pinning.
 _CARDINALITY_BOUNDS: dict[tuple[TargetUnit, OutputMode], tuple[int, int]] = {
     (TargetUnit.PASSAGE, OutputMode.ANSWER): (FIXED_SEARCH_TOP_K, 20),
     (TargetUnit.PASSAGE, OutputMode.COMPARE): (8, 15),
@@ -100,7 +104,7 @@ _CARDINALITY_BOUNDS: dict[tuple[TargetUnit, OutputMode], tuple[int, int]] = {
     (TargetUnit.PASSAGE, OutputMode.LIST): (8, 25),
     (TargetUnit.PASSAGE, OutputMode.COUNT): (20, 50),
     (TargetUnit.PASSAGE, OutputMode.OPEN): (1, 5),
-    (TargetUnit.DOCUMENT, OutputMode.OPEN): (1, 50),
+    (TargetUnit.DOCUMENT, OutputMode.OPEN): (6, 50),
     (TargetUnit.DOCUMENT, OutputMode.LIST): (10, 50),
     (TargetUnit.DOCUMENT, OutputMode.SUMMARIZE): (10, 50),
     (TargetUnit.DOCUMENT, OutputMode.COMPARE): (6, 20),
@@ -116,6 +120,23 @@ _CARDINALITY_BOUNDS: dict[tuple[TargetUnit, OutputMode], tuple[int, int]] = {
     (TargetUnit.TURN, OutputMode.LIST): (15, 50),
     (TargetUnit.TURN, OutputMode.SUMMARIZE): (20, 50),
 }
+
+
+def _default_cardinality_bounds(target: TargetUnit, output: OutputMode) -> tuple[int, int]:
+    """Resolve (default_n, max_cap) dynamically honoring settings.search_top_k and open-document chunk budget."""
+    base_top_k = max(1, int(settings.search_top_k))
+    if (target, output) in {
+        (TargetUnit.PASSAGE, OutputMode.ANSWER),
+        (TargetUnit.FACT, OutputMode.ANSWER),
+    }:
+        return (base_top_k, max(20, base_top_k))
+    if (target, output) == (TargetUnit.DOCUMENT, OutputMode.OPEN):
+        open_chunks = max(1, int(settings.search_open_document_default_chunks))
+        return (open_chunks, max(50, open_chunks))
+    bounds = _CARDINALITY_BOUNDS.get((target, output))
+    if bounds is not None:
+        return bounds
+    return (base_top_k, max(20, base_top_k))
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,8 +209,23 @@ class RetrievalPlan:
 
     @property
     def per_document_limit(self) -> int | None:
-        """When target is DOCUMENT, return at most 1 representative section per document."""
-        return 1 if self.target == TargetUnit.DOCUMENT else None
+        """Return max sections per document.
+
+        LIST / COUNT / SUMMARIZE / COMPARE over TargetUnit.DOCUMENT select 1 representative
+        section per distinct document. OPEN_DOCUMENT allows multi-chunk reading of a single
+        opened document by default while preserving per_document_limit=1 when a query
+        explicitly requests N documents (CountSource.QUERY).
+        """
+        if self.target != TargetUnit.DOCUMENT:
+            return None
+        if self.output == OutputMode.OPEN:
+            if self.cardinality.count_source == CountSource.QUERY and self.cardinality.requested_n is not None:
+                return 1
+            return max(
+                int(settings.search_open_document_default_chunks),
+                int(self.cardinality.effective_n),
+            )
+        return 1
 
     def as_trace(self) -> dict[str, Any]:
         return {
@@ -265,7 +301,7 @@ def _shape_to_target_output(
         resolved_target = target_unit if target_unit in allowed_sum_targets else TargetUnit.DOCUMENT
         return resolved_target, OutputMode.SUMMARIZE, CardinalityMode.N
     if answer_shape == AnswerShape.OPEN_DOCUMENT:
-        card = CardinalityMode.ONE if (explicit_count is None or explicit_count == 1) else CardinalityMode.N
+        card = CardinalityMode.ONE if explicit_count == 1 else CardinalityMode.N
         return TargetUnit.DOCUMENT, OutputMode.OPEN, card
     if answer_shape == AnswerShape.MULTI_FACET_COMPARE:
         allowed_cmp_targets = {TargetUnit.PASSAGE, TargetUnit.DOCUMENT}
@@ -352,10 +388,7 @@ def build_retrieval_plan(
         decomp = DecompositionSpec(mode=DecompositionMode.NONE, subqueries=())
 
     # Resolve CardinalitySpec with strict precedence: API > QUERY > DEFAULT
-    default_n, max_cap = _CARDINALITY_BOUNDS.get(
-        (target, output),
-        (FIXED_SEARCH_TOP_K, 20),
-    )
+    default_n, max_cap = _default_cardinality_bounds(target, output)
     if (
         target == TargetUnit.PASSAGE
         and output == OutputMode.COMPARE
@@ -445,10 +478,7 @@ def rebuild_retrieval_plan_with_top_k(
         return plan
     if requested_top_k < 1:
         raise ValueError("top_k must be positive")
-    _, base_max_cap = _CARDINALITY_BOUNDS.get(
-        (plan.target, plan.output),
-        (FIXED_SEARCH_TOP_K, 20),
-    )
+    _, base_max_cap = _default_cardinality_bounds(plan.target, plan.output)
     if (
         plan.target == TargetUnit.PASSAGE
         and plan.output == OutputMode.COMPARE
@@ -643,12 +673,22 @@ def _matches_predicate(section: Any, predicate: FieldPredicate) -> bool:
 def apply_plan_constraints_and_order(
     sections: list[Any],
     plan: RetrievalPlan | None,
+    *,
+    allow_constraint_fallback: bool = False,
 ) -> tuple[list[Any], dict[str, Any]]:
-    """Execute RetrievalPlan.constraints (FieldPredicate) and RetrievalPlan.order deterministically (SAG-RET-001)."""
+    """Execute RetrievalPlan.constraints (FieldPredicate) and RetrievalPlan.order deterministically (SAG-RET-001).
+
+    By default, active constraints are enforced honestly: if zero sections satisfy all active
+    constraints, returns ``[]`` with ``constraint_miss=True`` and ``constraints_fallback=False``
+    rather than leaking wrong-scope / wrong-year chunks. Callers may explicitly opt in via
+    ``allow_constraint_fallback=True``, which logs a warning and sets ``degraded=True``.
+    """
     if not sections or plan is None:
         return list(sections), {
             "constraints_applied": False,
             "constraints_fallback": False,
+            "constraint_miss": False,
+            "degraded": False,
             "filtered_out": 0,
             "order_applied": plan.order.value if plan is not None else OrderMode.RELEVANCE.value,
         }
@@ -659,6 +699,8 @@ def apply_plan_constraints_and_order(
     ]
     constraints_applied = bool(active_constraints)
     constraints_fallback = False
+    constraint_miss = False
+    degraded = False
     filtered_out = 0
 
     if active_constraints:
@@ -668,9 +710,18 @@ def apply_plan_constraints_and_order(
         if matched:
             filtered_out = len(result) - len(matched)
             result = matched
-        else:
-            # Safe fallback when over-constrained: preserve recall and record fallback in stats.
+        elif allow_constraint_fallback:
+            log.warning(
+                "RetrievalPlan constraints matched 0/%d sections; returning degraded fallback because allow_constraint_fallback=True",
+                len(result),
+            )
             constraints_fallback = True
+            constraint_miss = True
+            degraded = True
+        else:
+            filtered_out = len(result)
+            result = []
+            constraint_miss = True
 
     order_mode = plan.order
     if order_mode == OrderMode.TIME_DESC:
@@ -711,6 +762,8 @@ def apply_plan_constraints_and_order(
     return reranked, {
         "constraints_applied": constraints_applied,
         "constraints_fallback": constraints_fallback,
+        "constraint_miss": constraint_miss,
+        "degraded": degraded,
         "filtered_out": filtered_out,
         "order_applied": order_mode.value,
     }

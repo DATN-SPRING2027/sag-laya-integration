@@ -25,7 +25,9 @@ from datetime import UTC, datetime
 from typing import Any
 
 import numpy as np
+import regex
 
+from sag_api.core.config import settings
 from sag_api.services.unit_supersession_overlay import (
     SupersededUnitInfo,
     resolve_transitive_winner,
@@ -90,9 +92,12 @@ _GENERIC_STRUCTURAL_HEADING_RE = re.compile(
     r"tổng quan|giới thiệu|kết luận|ghi chú|tài liệu tham khảo)$",
     re.IGNORECASE,
 )
-_ARTIFACT_LIKE_RE = re.compile(r"^[a-z]{2,8}[\s_#-]+\d{2,6}[a-z0-9]*$", re.IGNORECASE)
+_ARTIFACT_LIKE_RE = regex.compile(
+    r"^[\p{L}]{2,8}(?:[\s_#/-]+\d{1,6}[\p{L}\d]*)+$",
+    regex.IGNORECASE,
+)
 _CONTINUOUS_SCRIPT_RE = re.compile(
-    r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\u0e00-\u0eff\u1780-\u17ff\u1000-\u109f]"
+    r"[\u3040-\u30ff\u3400-\u9fff\u0e00-\u0eff\u1780-\u17ff\u1000-\u109f]"
 )
 
 _CAUSAL_INTENT_RE = re.compile(
@@ -356,10 +361,19 @@ def _entity_word_tokens(ent_norm: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(toks))
 
 
-def _is_valid_bridge_entity(ent_norm: str) -> bool:
+def _is_valid_bridge_entity(ent_norm: str, *, raw_ent: str | None = None) -> bool:
     if not ent_norm:
         return False
     is_cont = bool(_CONTINUOUS_SCRIPT_RE.search(ent_norm))
+    raw_stripped = unicodedata.normalize("NFC", str(raw_ent or "")).strip(" \t\r\n.,;:!?\"'()[]{}")
+    is_upper_acronym = (
+        bool(raw_stripped)
+        and 2 <= len(raw_stripped) <= 12
+        and raw_stripped.isalpha()
+        and raw_stripped.isupper()
+    )
+    if is_upper_acronym:
+        return ent_norm not in _GENERIC_SINGLE_WORD_ENTITIES
     if len(ent_norm) < (2 if is_cont else 3):
         return False
     if re.fullmatch(r"\d+(?:\.\d+)?%?", ent_norm) or _NUMERIC_QUANTIFIER_RE.match(ent_norm):
@@ -370,9 +384,9 @@ def _is_valid_bridge_entity(ent_norm: str) -> bool:
     parts = [p.strip() for p in re.split(r"[,;\s]+", ent_norm) if p.strip()]
     if parts and all(_OPAQUE_ID_RE.fullmatch(p) for p in parts):
         return False
-    # Single non-CJK words without digits/codes must be specific (>= 5 chars, non-generic)
+    # Single non-CJK words without digits/codes must be specific (>= 4 chars, non-generic)
     if not is_cont and " " not in ent_norm and not any(c.isdigit() for c in ent_norm):
-        if len(ent_norm) < 5 or ent_norm in _GENERIC_SINGLE_WORD_ENTITIES:
+        if len(ent_norm) < 4 or ent_norm in _GENERIC_SINGLE_WORD_ENTITIES:
             return False
     return True
 
@@ -449,7 +463,7 @@ def build_scope_propagation_graph(
         raw_entity_sources = (*heading_anchors, *ku.entities, *((ls_anchor,) if ls_anchor else ()))
         for raw_ent in raw_entity_sources:
             norm = normalize_entity_label(raw_ent)
-            if not _is_valid_bridge_entity(norm) or norm in seen_local:
+            if not _is_valid_bridge_entity(norm, raw_ent=raw_ent) or norm in seen_local:
                 continue
             seen_local.add(norm)
             local_norms.append(norm)
@@ -485,7 +499,12 @@ def build_scope_propagation_graph(
     )
 
     # 3. Hub filtering + Deterministic Soft-Alias linking over candidate entities
-    max_hub_df = max(6, min(16, int(0.12 * num_docs))) if num_docs >= 30 else max(6, int(0.25 * num_docs))
+    hub_min_df = max(2, int(settings.search_propagation_hub_min_df))
+    max_hub_df = (
+        max(hub_min_df, min(24, int(0.20 * num_docs)))
+        if num_docs >= 30
+        else max(hub_min_df, int(0.35 * num_docs))
+    )
     candidate_ent_norms = sorted(
         norm
         for norm, vers in ent_versions.items()
@@ -500,8 +519,8 @@ def build_scope_propagation_graph(
             for tok in toks:
                 tok_to_cands[tok].append(norm)
 
-    rare_tok_limit = max(6, int(0.04 * max(1, len(candidate_ent_norms))))
-    max_alias_df = min(max_hub_df, 6)
+    rare_tok_limit = max(hub_min_df, int(0.04 * max(1, len(candidate_ent_norms))))
+    max_alias_df = min(max_hub_df, hub_min_df)
     alias_links_norm: dict[str, dict[str, float]] = defaultdict(dict)
     checked_pairs: set[tuple[str, str]] = set()
     for _tok, ents in tok_to_cands.items():
