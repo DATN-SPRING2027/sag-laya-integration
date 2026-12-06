@@ -15,6 +15,7 @@ from sag_api.api.v1 import (
     insights,
     jobs,
     knowledge,
+    meeting_javis,
     mind_map,
     octx,
     openai,
@@ -50,6 +51,7 @@ api_router.include_router(conflicts.router)
 api_router.include_router(conflicts.web_router)
 api_router.include_router(handover.router)
 api_router.include_router(dm_assistant.router)
+api_router.include_router(meeting_javis.router)
 api_router.include_router(mind_map.router)
 api_router.include_router(answer_actions.project_share_router)
 api_router.include_router(answer_actions.platform_feedback_router)

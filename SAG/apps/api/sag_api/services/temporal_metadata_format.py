@@ -138,3 +138,63 @@ def format_evidence_metadata_suffix(
     if len(out) > _MAX_SUFFIX_LEN:
         out = f"{out[: _MAX_SUFFIX_LEN - 1].rstrip(' ·')})"
     return out
+
+
+_MAX_PROPAGATION_CLUE_LEN = 60
+_BRIDGE_ROLE_SHORT_LABELS: dict[str, str] = {
+    "IMPACT_DOWNSTREAM": "Xuôi",
+    "CAUSAL_UPSTREAM": "Ngược",
+    "LINEAGE_SUPERSEDED": "Kế thừa",
+    "ENTITY_BRIDGE": "Cầu thực thể",
+    "RESIDUAL_BRIDGE": "Bổ trợ",
+}
+
+
+def _looks_truncated_structure(content: str) -> bool:
+    stripped = (content or "").rstrip()
+    if not stripped:
+        return False
+    lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    last_line = lines[-1]
+    if last_line.startswith("|") and "|" in last_line[1:]:
+        return True
+    if stripped.endswith((":", "…", "...")):
+        return True
+    return False
+
+
+def format_propagation_clue_suffix(
+    item: RetrievedSection | Mapping[str, Any] | None,
+) -> str:
+    """Render a compact, bracket-free SAG v2 propagation/truncation clue (<= 60 chars) or ''."""
+    if item is None:
+        return ""
+    raw_role = _extract_field(item, "evidence_role")
+    role_key = raw_role.strip().upper() if isinstance(raw_role, str) else ""
+    role_label = _BRIDGE_ROLE_SHORT_LABELS.get(role_key)
+
+    raw_trace = _extract_field(item, "propagation_trace")
+    trace_hop = ""
+    if isinstance(raw_trace, (list, tuple)) and raw_trace:
+        first_hop = " ".join(str(raw_trace[0] or "").split())
+        first_hop = _sanitize_brackets(first_hop).replace("(", "").replace(")", "")
+        if len(first_hop) > 44:
+            first_hop = first_hop[:43].rstrip() + "…"
+        trace_hop = first_hop
+
+    raw_content = str(_extract_field(item, "content") or "")
+    trunc_hint = "cắt, expand_evidence" if _looks_truncated_structure(raw_content) else ""
+
+    parts = [p for p in (role_label, trace_hop, trunc_hint) if p]
+    if not parts:
+        return ""
+    out = _sanitize_brackets(f"({' · '.join(parts)})")
+    if len(out) > _MAX_PROPAGATION_CLUE_LEN:
+        # Preserve trace_hop + trunc_hint first if combined role_label pushes past 60 chars
+        compact_parts = [p for p in (trace_hop, trunc_hint) if p] or parts
+        out = _sanitize_brackets(f"({' · '.join(compact_parts)})")
+        if len(out) > _MAX_PROPAGATION_CLUE_LEN:
+            out = f"{out[: _MAX_PROPAGATION_CLUE_LEN - 1].rstrip(' ·')})"
+    return out

@@ -367,6 +367,12 @@ class AgentRuntime:
     async def _drive(self, agent: Agent, handle: RunHandle, tools: ToolRegistry) -> None:
         ctx = handle.context
         result: RunResult | None = None
+        def _sanitized_messages() -> tuple[AgentMessage, ...]:
+            return tuple(
+                replace(m, reasoning_content=None) if m.reasoning_content is not None else m
+                for m in ctx.messages
+            )
+
         try:
             try:
                 await self.store.create(ctx.run_id)
@@ -378,7 +384,7 @@ class AgentRuntime:
                 run_id=ctx.run_id,
                 status=RunStatus.COMPLETED,
                 output=output,
-                messages=tuple(ctx.messages),
+                messages=_sanitized_messages(),
                 usage=ctx.usage,
                 metadata=dict(ctx.metadata),
             )
@@ -398,7 +404,7 @@ class AgentRuntime:
                 run_id=ctx.run_id,
                 status=RunStatus.CANCELLED,
                 output="",
-                messages=tuple(ctx.messages),
+                messages=_sanitized_messages(),
                 usage=ctx.usage,
                 error=AgentError(code="cancelled", message="Run cancelled"),
                 metadata=dict(ctx.metadata),
@@ -425,7 +431,7 @@ class AgentRuntime:
                 run_id=ctx.run_id,
                 status=RunStatus.FAILED,
                 output="",
-                messages=tuple(ctx.messages),
+                messages=_sanitized_messages(),
                 usage=ctx.usage,
                 error=error,
                 metadata=dict(ctx.metadata),
@@ -437,6 +443,7 @@ class AgentRuntime:
                 tolerate_store_error=True,
             )
         finally:
+            ctx.messages[:] = list(_sanitized_messages())
             try:
                 if result is not None:
                     result = replace(result, metadata=dict(ctx.metadata))
@@ -455,7 +462,7 @@ class AgentRuntime:
                         run_id=ctx.run_id,
                         status=RunStatus.FAILED,
                         output="",
-                        messages=tuple(ctx.messages),
+                        messages=_sanitized_messages(),
                         usage=ctx.usage,
                         error=AgentError(code="run_aborted", message="Run aborted unexpectedly"),
                         metadata=dict(ctx.metadata),
@@ -464,11 +471,26 @@ class AgentRuntime:
                 self._active.pop(ctx.run_id, None)
 
     async def _execute_loop(self, agent: Agent, handle: RunHandle, tools: ToolRegistry) -> str:
-        max_turns = agent.max_turns if agent.max_turns is not None else self.config.max_turns
-        if max_turns < 1:
+        base_max_turns = agent.max_turns if agent.max_turns is not None else self.config.max_turns
+        if base_max_turns < 1:
             raise ValueError("agent.max_turns must be at least 1")
 
-        for turn in range(1, max_turns + 1):
+        def _effective_tool_turn_cap() -> tuple[int, int]:
+            dyn = handle.context.metadata.get("max_turns")
+            total_cap = (
+                int(dyn)
+                if isinstance(dyn, int) and not isinstance(dyn, bool) and dyn >= 1
+                else base_max_turns
+            )
+            if agent.finalize_on_max_turns and handle.context.metadata.get("cap_includes_final_turn"):
+                return max(1, total_cap - 1), total_cap
+            return total_cap, total_cap
+
+        turn = 1
+        while True:
+            tool_turn_cap, _ = _effective_tool_turn_cap()
+            if turn > tool_turn_cap:
+                break
             assistant, duration_ms = await self._model_turn(agent, handle, tools, turn)
             if not assistant.tool_calls:
                 await self._emit(
@@ -515,7 +537,9 @@ class AgentRuntime:
             )
             if any(outcome.result and outcome.result.terminate for outcome in outcomes):
                 return str(assistant.content or "") or "\n".join(outcome.model_content for outcome in outcomes)
+            turn += 1
 
+        _, total_cap = _effective_tool_turn_cap()
         if agent.finalize_on_max_turns:
             handle.context.messages.append(
                 AgentMessage(
@@ -528,16 +552,16 @@ class AgentRuntime:
                 agent,
                 handle,
                 ToolRegistry(),
-                max_turns + 1,
+                turn,
             )
             await self._emit(
                 handle,
                 EventType.TURN_COMPLETED,
-                turn=max_turns + 1,
+                turn=turn,
                 payload={"tool_call_ids": [], "duration_ms": duration_ms, "forced_final": True},
             )
             return str(assistant.content or "")
-        raise MaxTurnsExceeded(f"agent exceeded the maximum of {max_turns} turns")
+        raise MaxTurnsExceeded(f"agent exceeded the maximum of {total_cap} turns")
 
     async def _model_turn(
         self,
@@ -576,29 +600,110 @@ class AgentRuntime:
 
         started = time.perf_counter()
         content: list[str] = []
+        reasoning_parts: list[str] = []
+        pending_ws: list[str] = []
+        emitted_non_ws = False
+        in_inline_think = False
+        think_buf = ""
         calls: dict[str, ToolCall] = {}
         ctx.usage = ctx.usage.plus(Usage(requests=1))
-        async for chunk in agent.model.stream_turn(request, ctx.cancellation):
-            ctx.cancellation.raise_if_cancelled()
-            if chunk.usage is not None:
-                ctx.usage = ctx.usage.plus(chunk.usage)
-            if chunk.text_delta:
-                content.append(chunk.text_delta)
+
+        async def _emit_visible_text(vis_text: str) -> None:
+            nonlocal emitted_non_ws
+            if not vis_text:
+                return
+            if emitted_non_ws:
+                content.append(vis_text)
                 await self._emit(
                     handle,
                     EventType.MESSAGE_DELTA,
                     turn=turn,
-                    payload={"role": "assistant", "delta": chunk.text_delta},
+                    payload={"role": "assistant", "delta": vis_text},
                 )
+            elif vis_text.strip():
+                emitted_non_ws = True
+                flushed = "".join(pending_ws) + vis_text
+                pending_ws.clear()
+                content.append(flushed)
+                await self._emit(
+                    handle,
+                    EventType.MESSAGE_DELTA,
+                    turn=turn,
+                    payload={"role": "assistant", "delta": flushed},
+                )
+            else:
+                pending_ws.append(vis_text)
+
+        async def _emit_reasoning_delta(reason_text: str) -> None:
+            if not reason_text:
+                return
+            reasoning_parts.append(reason_text)
+            await self._emit(
+                handle,
+                EventType.REASONING_DELTA,
+                turn=turn,
+                payload={"role": "assistant", "delta": reason_text},
+            )
+
+        async for chunk in agent.model.stream_turn(request, ctx.cancellation):
+            ctx.cancellation.raise_if_cancelled()
+            if chunk.usage is not None:
+                ctx.usage = ctx.usage.plus(chunk.usage)
+            if chunk.reasoning_delta:
+                await _emit_reasoning_delta(chunk.reasoning_delta)
+            if chunk.text_delta:
+                think_buf += chunk.text_delta
+                while think_buf:
+                    lower_buf = think_buf.lower()
+                    if in_inline_think:
+                        end_idx = lower_buf.find("</think>")
+                        if end_idx != -1:
+                            await _emit_reasoning_delta(think_buf[:end_idx])
+                            think_buf = think_buf[end_idx + 8 :]
+                            in_inline_think = False
+                            continue
+                        # Hold trailing '<' prefix in case '</think>' splits across chunks
+                        keep = 0
+                        for k in range(min(7, len(lower_buf)), 0, -1):
+                            if "</think>".startswith(lower_buf[-k:]):
+                                keep = k
+                                break
+                        if keep < len(think_buf):
+                            await _emit_reasoning_delta(think_buf[: len(think_buf) - keep])
+                            think_buf = think_buf[len(think_buf) - keep :]
+                        break
+                    start_idx = lower_buf.find("<think>")
+                    if start_idx != -1:
+                        await _emit_visible_text(think_buf[:start_idx])
+                        think_buf = think_buf[start_idx + 7 :]
+                        in_inline_think = True
+                        continue
+                    keep = 0
+                    for k in range(min(6, len(lower_buf)), 0, -1):
+                        if "<think>".startswith(lower_buf[-k:]):
+                            keep = k
+                            break
+                    if keep < len(think_buf):
+                        await _emit_visible_text(think_buf[: len(think_buf) - keep])
+                        think_buf = think_buf[len(think_buf) - keep :]
+                    break
             for call in chunk.tool_calls:
                 call_id = call.id or f"call-{turn}-{len(calls) + 1}"
                 calls[call_id] = call if call.id else replace(call, id=call_id)
 
+        if think_buf:
+            if in_inline_think:
+                await _emit_reasoning_delta(think_buf)
+            else:
+                await _emit_visible_text(think_buf)
+
         duration_ms = int((time.perf_counter() - started) * 1000)
+        full_reasoning = "".join(reasoning_parts).strip()
         assistant = AgentMessage(
             role="assistant",
             content="".join(content),
             tool_calls=tuple(calls.values()),
+            reasoning_content=(full_reasoning or None),
         )
         ctx.messages.append(assistant)
         await self._emit(
@@ -606,9 +711,10 @@ class AgentRuntime:
             EventType.MESSAGE_COMPLETED,
             turn=turn,
             payload={
-                "message": assistant.to_model_dict(),
+                "message": assistant.to_model_dict(include_reasoning=False),
                 "duration_ms": duration_ms,
                 "has_tool_calls": bool(assistant.tool_calls),
+                **({"thought": full_reasoning} if full_reasoning else {}),
             },
         )
         return assistant, duration_ms

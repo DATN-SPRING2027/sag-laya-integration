@@ -7,10 +7,12 @@ import json
 import re
 import secrets
 import unicodedata
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from datetime import UTC, datetime
+from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
+from uuid import uuid4
 
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -87,19 +89,117 @@ _TOOL_LABELS = {
     "get_time": "Tra cứu thời gian",
     "web_search": "Tìm kiếm Internet",
     "open_webpage": "Mở trang web",
+    "execute_code": "Thực thi truy vấn vận hành",
+    "search_tools": "Tìm công cụ vận hành",
 }
 
-# Numeric knowledge markers are plain ``[n]`` and session markers are ``[Sn]``
-# (or compound ``[1, 2]``, ``[S1, S2]``, ``[1, S1]``). A Markdown link label
-# (``[n](https://...)``) is an external link and must not be stripped.
+# Numeric knowledge markers are plain ``[n]``, session markers are ``[Sn]``,
+# and operational live-evidence markers are ``[Rn]`` (or compound ``[1, R1]``).
+# A Markdown link label (``[n](https://...)``) is an external link and must not be stripped.
 _CITATION_REFERENCE = re.compile(r"\[(\d+)](?!\(\s*(?:https?:|mailto:)|:\s*(?:https?:|mailto:))", re.IGNORECASE)
 _COMPOUND_CITATION_BRACKET = re.compile(
-    r"\[(\s*(?:\d+|S\d+)(?:\s*[,;、]\s*(?:\d+|S\d+))*)\s*](?!\(\s*(?:https?:|mailto:)|:\s*(?:https?:|mailto:))",
+    r"\[(\s*(?:\d+|[RS]\d+)(?:\s*[,;、]\s*(?:\d+|[RS]\d+))*)\s*](?!\(\s*(?:https?:|mailto:)|:\s*(?:https?:|mailto:))",
     re.IGNORECASE,
 )
 _ANSWER_URL = re.compile(r"https?://[^\s<>\"'`，。；：！？、（）【】《》]+", re.IGNORECASE)
 _MAX_EXTERNAL_CITATIONS = 12
 _URL_TRAILING_PUNCTUATION = ".,;:!?)]}，。；：！？、"
+
+
+_EXEC_SUB_TOOL_RE = re.compile(r"""call_tool\s*\(\s*["']([a-zA-Z0-9_]+)["']""")
+
+
+def _extract_execute_code_sub_tools(arguments: Mapping[str, Any] | None) -> list[str]:
+    code = str((arguments or {}).get("code") or "")
+    if not code:
+        return []
+    found: list[str] = []
+    for m in _EXEC_SUB_TOOL_RE.finditer(code):
+        name = m.group(1).strip()
+        if name and name not in found:
+            found.append(name)
+            if len(found) >= 12:
+                break
+    return found
+
+
+def _compact_tool_error_note(raw: str | None) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    concise = lines[-1] if lines else text
+    return concise[:180]
+
+
+def _summarize_operational_result(res: Any) -> str | None:
+    """Build a concise, non-secret summary from a structured execute_code result."""
+    from sag_api.tools.sandbox import redact_secrets
+
+    parts: list[str] = []
+    if isinstance(res, Mapping):
+        for k, v in list(res.items())[:6]:
+            key_clean = str(k).strip()
+            if not key_clean or ("id" in key_clean.lower() and isinstance(v, str) and len(v) == 24):
+                continue
+            if isinstance(v, list):
+                parts.append(f"{key_clean} ({len(v)})")
+            elif isinstance(v, (int, float, bool)):
+                parts.append(f"{key_clean}: {v}")
+            elif isinstance(v, str) and v.strip() and len(v.strip()) <= 48:
+                parts.append(f"{key_clean}: {v.strip()}")
+            elif isinstance(v, Mapping):
+                name_val = v.get("name") or v.get("title") or v.get("total")
+                if name_val is not None and len(str(name_val)) <= 48:
+                    parts.append(f"{key_clean}: {name_val}")
+                else:
+                    parts.append(f"{key_clean} ({len(v)} fields)")
+    elif isinstance(res, list):
+        parts.append(f"{len(res)} items")
+    summary = " · ".join(parts[:5])[:220] if parts else ""
+    return redact_secrets(summary)[:220] if summary else None
+
+
+def _build_safe_tool_result_summary(
+    tool_name: str,
+    details: Mapping[str, Any],
+) -> str | None:
+    """Produce a short, non-secret summary of what a tool step actually discovered."""
+    if details.get("error"):
+        return None
+    existing = str(details.get("result_summary") or "").strip()
+    if existing:
+        from sag_api.tools.sandbox import redact_secrets
+
+        return redact_secrets(existing)[:220]
+    if tool_name in {"search_context", "list_documents", "expand_evidence", "read_document_section"}:
+        matches = details.get("matches")
+        count = int(details.get("count") or 0)
+        if isinstance(matches, list) and matches:
+            doc_names: list[str] = []
+            for m in matches:
+                if not isinstance(m, Mapping):
+                    continue
+                dn = str(m.get("document_name") or m.get("heading") or "").strip()
+                if dn and dn not in doc_names:
+                    doc_names.append(dn[:48])
+                if len(doc_names) >= 3:
+                    break
+            if doc_names:
+                return f"{count}: " + ", ".join(doc_names)
+        return None
+    if tool_name == "execute_code":
+        preview = str(details.get("output_preview") or "").strip()
+        if not preview:
+            return None
+        try:
+            parsed = json.loads(preview)
+        except Exception:  # noqa: BLE001
+            return None
+        if not isinstance(parsed, Mapping) or parsed.get("status") != "ok":
+            return None
+        return _summarize_operational_result(parsed.get("result"))
+    return None
 
 
 def _tool_supports_research(tool: AgentTool) -> bool:
@@ -206,10 +306,17 @@ async def _initial_tool_choice(
         return "auto"
 
     if (knowledge_only or scoped or require_project_grounding) and "search_context" in names:
+        if "execute_code" in names and not scoped:
+            return "required"
         answer_shape = str(decision.get("answer_shape") or "").lower()
         if answer_shape in {"document_list", "exhaustive_count"} and "list_documents" in names:
             return _named_tool_choice("list_documents")
         return _named_tool_choice("search_context")
+
+    if question_scope == "application" and "execute_code" in names:
+        if "search_context" in names and not scoped:
+            return "required"
+        return _named_tool_choice("execute_code")
 
     if (flags.needs_retrieval or flags.needs_web or flags.needs_time) and any(
         _tool_supports_research(tool) for tool in tools
@@ -217,6 +324,123 @@ async def _initial_tool_choice(
         return "required"
 
     return "auto"
+
+
+_VI_DIACRITIC_RE = re.compile(
+    r"[àáảãạăắằẳẵặâấầẩẫậèéẻẽẹêếềểễệìíỉĩịòóỏõọôốồổỗộơớờởỡợùúủũụưứừửữựỳýỷỹỵđ]",
+    re.IGNORECASE,
+)
+_VI_WORD_CUE_RE = re.compile(
+    r"\b(?:xin\s+chao|giup|kiem\s+tra|du\s+an|cong\s+viec|nhiem\s+vu|bao\s+cao|"
+    r"thong\s+bao|tien\s+do|thanh\s+vien|tao|them|sua|hien\s+tai|cho\s+toi|cua\s+toi)\b",
+    re.IGNORECASE,
+)
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _meeting_or_default_no_answer_text(
+    *,
+    query: str | None,
+    channel_profile: str | None,
+) -> str:
+    if channel_profile in {"meeting_voice", "meeting_private_text"}:
+        lang = detect_meeting_response_language(query)
+        if lang == "en":
+            return (
+                "I couldn't find matching project data for that just yet — "
+                "could you clarify which task, sprint, or doc you'd like me to check?"
+            )
+        return (
+            "Mình chưa tìm thấy dữ liệu khớp với ý bạn vừa hỏi — "
+            "bạn nói rõ hơn giúp mình là đang cần kiểm tra công việc hay tài liệu nào nhé?"
+        )
+    return no_answer_text(query=query)
+
+
+def detect_meeting_response_language(query: str | None) -> Literal["vi", "en", "zh"]:
+    text = (query or "").strip()
+    if not text:
+        return "vi"
+    if _CJK_CHAR_RE.search(text):
+        return "zh"
+    if _VI_DIACRITIC_RE.search(text) or _VI_WORD_CUE_RE.search(text):
+        return "vi"
+    if re.search(r"[A-Za-z]{2,}", text):
+        return "en"
+    return "vi"
+
+
+def _format_meeting_room_meta(
+    meeting_title: str | None,
+    participants: Sequence[str] | None,
+) -> str:
+    bits: list[str] = []
+    if meeting_title and meeting_title.strip():
+        bits.append(f'Cuộc họp hiện tại: "{meeting_title.strip()}".')
+    clean_roster = [str(p).strip() for p in (participants or ()) if str(p).strip()]
+    if clean_roster:
+        bits.append(f"Thành viên đang có mặt trong phòng: {', '.join(clean_roster[:20])}.")
+    return (" " + " ".join(bits)) if bits else ""
+
+
+def build_meeting_voice_scene_note(
+    query: str = "",
+    *,
+    participants: Sequence[str] | None = None,
+    meeting_title: str | None = None,
+) -> str:
+    """Return dual-channel Senior Project Agent delivery formatting (concise spoken lead + adaptive side-panel depth)."""
+    lang = detect_meeting_response_language(query)
+    room_meta = _format_meeting_room_meta(meeting_title, participants)
+    if lang == "en":
+        return (
+            "[Meeting Voice Channel — Senior AI Teammate Delivery]"
+            f"{room_meta} "
+            "You are Javis, a sharp Senior PM / Tech Lead AI teammate in a live Continuum meeting. "
+            "Respond STRICTLY in natural English (NEVER output Chinese/CJK characters). "
+            "Input may come from speech-to-text (STT) — infer phonetic slips gracefully from context. "
+            "DUAL-CHANNEL DELIVERY: Open with 1 crisp spoken paragraph (tối đa 2–4 câu ngắn, <= 45 words) "
+            "stating the core conclusion directly — TTS speaks ONLY this opening paragraph aloud. "
+            "If the question is a simple lookup or confirmation, stop right after that opening paragraph. "
+            "If the question asks for overview, analysis, bottlenecks, or priorities, follow the opening paragraph "
+            "with concise `- **...**:` points on the side panel grounded strictly in `[R#]`/`[1]`/`[S#]` "
+            "(no `###` headings, and NEVER expose raw 24-hex ObjectIds)."
+        )
+    return (
+        "[Meeting Voice Channel — Chế độ Đồng nghiệp Giọng nói & Chuyên gia Dự án]"
+        f"{room_meta} "
+        "Bạn là Javis — một Senior PM / Tech Lead AI sắc bén đang ngồi họp trực tiếp cùng đội dự án Continuum. "
+        "BẮT BUỘC trả lời 100% bằng tiếng Việt tự nhiên (TUYỆT ĐỐI CẤM dùng chữ Hán / tiếng Trung dưới mọi hình thức). "
+        "Lưu ý đầu vào có thể qua nhận dạng giọng nói (STT) bị nhầm âm/dấu ('trễ' -> 'chế', 'kẹt' -> 'kẹp', 'task' -> 'tác') — luôn suy luận theo ngữ cảnh dự án. "
+        "ĐỊNH DẠNG KÉP (LOA PHÒNG HỌP & KHUNG PHẢI): Mở đầu bằng 1 đoạn văn tự nhiên (tối đa 2–4 câu ngắn, khoảng 30–50 chữ) "
+        "nêu thẳng nhận định cốt lõi nhất như một đồng nghiệp giỏi (hệ thống giọng đọc Hải Đăng CHỈ đọc đoạn mở đầu này). "
+        "Nếu câu hỏi chỉ tra cứu nhanh hoặc xác nhận thao tác, dừng ngay sau đoạn mở đầu, không viết lan man. "
+        "Nếu câu hỏi mang tính mở, hỏi tổng quan, điểm nghẽn, rủi ro hoặc định hướng ưu tiên, hãy trình bày tiếp các ý phân tích sâu "
+        "dạng `- **...**:` súc tích bên dưới cho khung phải (không dùng tiêu đề `###`), giữ đầy đủ trích dẫn `[R1]`, `[1]`, `[S1]` và TUYỆT ĐỐI KHÔNG lộ mã ObjectId 24 ký tự."
+    )
+
+
+def build_meeting_private_scene_note(
+    query: str = "",
+    *,
+    participants: Sequence[str] | None = None,
+    meeting_title: str | None = None,
+) -> str:
+    """Return private in-meeting Senior Co-Pilot delivery instructions."""
+    lang = detect_meeting_response_language(query)
+    room_meta = _format_meeting_room_meta(meeting_title, participants)
+    lang_rule = (
+        "Respond STRICTLY in English (NEVER output Chinese/CJK characters)."
+        if lang == "en"
+        else "BẮT BUỘC trả lời bằng tiếng Việt tự nhiên (TUYỆT ĐỐI CẤM sinh chữ Hán / tiếng Trung dưới mọi hình thức)."
+    )
+    return (
+        "[Meeting Private Co-Pilot — Chế độ Cố vấn Riêng tư 'Only you']"
+        f"{room_meta} "
+        f"Bạn là Javis — cố vấn AI cấp cao hỗ trợ riêng cho người hỏi ngay trong cuộc họp (chỉ mình họ thấy, không phát ra loa). {lang_rule} "
+        "Trình bày súc tích phù hợp độ sâu câu hỏi trên khung hẹp 320px; khi dàn dựng thao tác ghi (task, ghi chú, báo cáo), "
+        "nêu rõ là 'đã chuẩn bị bản nháp chờ bạn xác nhận'. Không lộ mã ObjectId 24 ký tự và BẮT BUỘC giữ đầy đủ ký hiệu trích dẫn `[R1]`, `[1]`, `[S1]`."
+    )
 
 
 def _append_current_scene(
@@ -640,7 +864,7 @@ def _finalize_answer_citations(
             return match.group(0)
         if len(raw_items) == 1:
             token = raw_items[0]
-            if token[:1].upper() == "S" and token[1:].isdigit():
+            if token[:1].upper() in {"R", "S"} and token[1:].isdigit():
                 return match.group(0)
             number = int(token)
             if number == 0:
@@ -651,10 +875,10 @@ def _finalize_answer_citations(
                 used.append(number)
             return match.group(0)
 
-        has_session_token = any(
-            item[:1].upper() == "S" and item[1:].isdigit() for item in raw_items
+        has_non_numeric_token = any(
+            item[:1].upper() in {"R", "S"} and item[1:].isdigit() for item in raw_items
         )
-        if not has_session_token:
+        if not has_non_numeric_token:
             numbers = [int(item) for item in raw_items]
             if any(num == 0 for num in numbers):
                 # Citations are 1-indexed; brackets containing 0 (e.g. [0, 1], [0, 100]) are math/index notation.
@@ -669,7 +893,7 @@ def _finalize_answer_citations(
 
         kept: list[str] = []
         for item in raw_items:
-            if item[:1].upper() == "S" and item[1:].isdigit():
+            if item[:1].upper() in {"R", "S"} and item[1:].isdigit():
                 kept.append(item)
             else:
                 num = int(item)
@@ -759,6 +983,83 @@ def _finalize_session_citations(
             }
         )
     return cleaned, returned, has_explicit
+
+
+def _format_operational_evidence_corpus(rec: Mapping[str, Any]) -> str:
+    """Format a single operational `[R#]` evidence record for deterministic verification."""
+    parts: list[str] = []
+    if rec.get("raw") is not None:
+        parts.append(json.dumps(rec["raw"], ensure_ascii=False, default=str))
+    if rec.get("sandbox_output") is not None:
+        parts.append(json.dumps(rec["sandbox_output"], ensure_ascii=False, default=str))
+    if not parts and rec.get("summary"):
+        parts.append(str(rec["summary"]))
+    fetched_raw = str(rec.get("fetched_at") or "").strip()
+    if parts and len(fetched_raw) >= 10 and re.match(r"^\d{4}-\d{2}-\d{2}", fetched_raw):
+        parts.append(f"fetched_date={fetched_raw[:10]}")
+    return "\n".join(parts)
+
+
+def _finalize_operational_citations(
+    answer: str,
+    operational_evidence: Mapping[str, Mapping[str, Any]],
+) -> tuple[str, list[dict[str, Any]], bool]:
+    """Validate `[R1]..[Rk]` operational evidence markers, strip invalid `[R99]`, and return used citations."""
+    valid_by_ref: dict[str, dict[str, Any]] = {}
+    for raw_key, rec in (operational_evidence or {}).items():
+        ref = str(rec.get("ref") or raw_key or "").strip().upper()
+        if ref.startswith("R") and ref[1:].isdigit() and int(ref[1:]) > 0:
+            canonical_ref = f"R{int(ref[1:])}"
+            valid_by_ref[canonical_ref] = {
+                "ref": canonical_ref,
+                "provenance": "operational_live",
+                "tool": str(rec.get("tool") or ""),
+                "fetched_at": str(rec.get("fetched_at") or ""),
+                "summary": str(rec.get("summary") or ""),
+                "project_ids": [
+                    str(pid).strip().lower()
+                    for pid in (rec.get("project_ids") or [])
+                    if isinstance(pid, str) and pid.strip()
+                ],
+                "operational_scope": str(rec.get("operational_scope") or "project"),
+            }
+
+    used_refs: list[str] = []
+
+    def _replace_operational_bracket(match: re.Match[str]) -> str:
+        raw_items = [part.strip() for part in re.split(r"[,;、]", match.group(1)) if part.strip()]
+        if not raw_items or not any(
+            item[:1].upper() == "R" and item[1:].isdigit() for item in raw_items
+        ):
+            return match.group(0)
+        kept: list[str] = []
+        for item in raw_items:
+            if item[:1].upper() == "R" and item[1:].isdigit():
+                num_val = int(item[1:])
+                ref = f"R{num_val}" if num_val > 0 else ""
+                if ref and ref in valid_by_ref:
+                    if ref not in used_refs:
+                        used_refs.append(ref)
+                    kept.append(ref)
+            else:
+                kept.append(item)
+        return f"[{', '.join(kept)}]" if kept else ""
+
+    cleaned = _rewrite_prose_citation_brackets(answer, _replace_operational_bracket).strip()
+    cleaned = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", cleaned)
+    if not valid_by_ref:
+        return cleaned, [], False
+
+    returned = [
+        {
+            **valid_by_ref[ref],
+            "mapped": True,
+            "claim_level": "claim",
+        }
+        for ref in used_refs
+        if ref in valid_by_ref
+    ]
+    return cleaned, returned, bool(returned)
 
 
 def _parse_entailment_verdict(raw_text: str) -> tuple[str | None, bool | None]:
@@ -1378,6 +1679,8 @@ def _adapt_tool(
         if host_tool.meta.name == "search_context":
             host_context.search_context_called = True
             host_context.search_context_no_answer_reason = None
+        if host_tool.meta.name in _CITATION_KNOWLEDGE_TOOL_SET:
+            host_context.knowledge_tool_called = True
         host_context.citation_offset = max(host_context.citation_offset, _citation_number_high_water(citations))
         try:
             result = await host_tool.invoke(dict(arguments), host_context)
@@ -1404,15 +1707,22 @@ def _adapt_tool(
                     result.content,
                     result.search_evidence,
                 )
-        if host_tool.meta.name in _CITATION_KNOWLEDGE_TOOL_SET and result.citations:
+        if host_tool.meta.name in _CITATION_KNOWLEDGE_TOOL_SET:
             call_id = str(getattr(context, "tool_call_id", "") or "").strip()
-            call_citations = {
+            fresh_citations = {
                 int(c["n"])
                 for c in result.citations
                 if isinstance(c.get("n"), int) and not isinstance(c.get("n"), bool)
             }
-            if call_id and call_citations:
-                host_context.citation_numbers_by_call_id[call_id] = call_citations
+            reused_raw = result.data.get("reused_citation_numbers") or ()
+            reused_citations = {
+                int(n) for n in reused_raw if isinstance(n, int) and not isinstance(n, bool)
+            }
+            combined_call_citations = fresh_citations | reused_citations
+            if call_id and combined_call_citations:
+                host_context.citation_numbers_by_call_id[call_id] = combined_call_citations
+            if call_id and fresh_citations:
+                host_context.fresh_citation_numbers_by_call_id[call_id] = fresh_citations
         if (verifier_content_by_n is not None or verifier_meta_by_n is not None) and result.citations:
             raw_sections = result.data.get("sections")
             section_list = raw_sections if isinstance(raw_sections, list) else []
@@ -1455,7 +1765,12 @@ def _adapt_tool(
 
             remaining_budget = settings.llm_context_window
         host_context.evidence_token_budget = max(0, remaining_budget - consumed)
-        count = int(result.data.get("section_count") or len(result.citations) or 0)
+        count = int(
+            result.data.get("section_count")
+            or result.data.get("operational_count")
+            or len(result.citations)
+            or 0
+        )
         raw_external_references = result.data.get("external_references")
         external_references = (
             [dict(reference) for reference in raw_external_references if isinstance(reference, Mapping)]
@@ -1496,6 +1811,41 @@ def _adapt_tool(
             ]
         elif host_tool.meta.name in _WEB_TOOLS:
             details["scope"] = "internet"
+        elif host_tool.meta.name == "execute_code":
+            details["scope"] = "operational"
+            sub_tools = result.data.get("sub_tools")
+            if isinstance(sub_tools, list) and sub_tools:
+                details["sub_tools"] = [str(t).strip() for t in sub_tools if str(t).strip()][:12]
+            ev_refs = result.data.get("evidence_refs")
+            if isinstance(ev_refs, list) and ev_refs:
+                details["refs"] = [str(r).strip() for r in ev_refs if str(r).strip()][:12]
+            op_status = str(result.data.get("status") or "ok")
+            if op_status != "ok":
+                err_msg = str(result.data.get("error_message") or op_status).strip()
+                details["error"] = _compact_tool_error_note(err_msg) or err_msg[:240]
+                upper_err = err_msg.upper()
+                if "MCP_INVALID_ARGUMENTS" in upper_err or "INVALID" in upper_err:
+                    details["error_category"] = "invalid_argument"
+                elif op_status in {"syntax_error", "typing_error"}:
+                    details["error_category"] = "syntax_error"
+                elif "TIMEOUT" in upper_err or op_status == "timeout":
+                    details["error_category"] = "timeout"
+                else:
+                    details["error_category"] = "runtime_error"
+            op_pids = result.data.get("project_ids")
+            if isinstance(op_pids, list):
+                details["project_ids"] = [
+                    str(pid).strip().lower()
+                    for pid in op_pids
+                    if isinstance(pid, str) and pid.strip()
+                ]
+            op_scope = result.data.get("operational_scope")
+            if isinstance(op_scope, str) and op_scope:
+                details["operational_scope"] = op_scope
+            if op_status == "ok":
+                op_summary = _summarize_operational_result(result.data.get("result"))
+                if op_summary:
+                    details["result_summary"] = op_summary
         if matches:
             details["matches"] = matches
         elif result.content:
@@ -2216,6 +2566,11 @@ async def generate_stream(
     temperature: float | None = None,
     max_tokens: int | None = None,
     evidence_capture: RagEvidenceCapture | None = None,
+    run_capability: str | None = None,
+    operational_catalog: Any | None = None,
+    operational_ipc: Any | None = None,
+    sandbox_runner: Any | None = None,
+    allow_operational_writes: bool = True,
 ) -> AsyncIterator[AgentStreamEvent]:
     """Run one request and expose the SDK event contract to the host transport."""
 
@@ -2342,6 +2697,250 @@ async def generate_stream(
     overall_degraded = bool(route_degraded or extraction_degraded)
     overall_degraded_reason = route_degraded_reason or extraction_degraded_reason
 
+    # Operational CodeMode Plane setup (only active when DATN-BE passed a Run Capability).
+    from sag_api.services.proposal_confirmation import (
+        find_latest_pending_proposal,
+        resolve_pending_proposal_turn,
+    )
+    from sag_api.tools.codemode import ExecuteCodeTool, SearchToolsTool
+    from sag_api.tools.operational_catalog import get_operational_catalog_cache
+    from sag_api.tools.operational_ipc import OperationalIpcError, get_operational_ipc_client
+    from sag_api.tools.sandbox import get_sandbox_runner
+
+    op_ipc = operational_ipc if operational_ipc is not None else get_operational_ipc_client()
+    op_sandbox = sandbox_runner if sandbox_runner is not None else get_sandbox_runner()
+    op_catalog = operational_catalog
+    op_plane_wanted = bool(run_capability) and (
+        bool(getattr(settings, "operational_plane_enabled", False))
+        or operational_catalog is not None
+    )
+    if op_plane_wanted and op_catalog is None:
+        cat_cache = get_operational_catalog_cache()
+        if cat_cache is None:
+            overall_degraded = True
+            overall_degraded_reason = overall_degraded_reason or "operational_catalog_unavailable"
+        else:
+            try:
+                op_catalog = await cat_cache.get(cap=run_capability)
+            except OperationalIpcError as exc:
+                overall_degraded = True
+                overall_degraded_reason = overall_degraded_reason or exc.code
+            except Exception as exc:  # noqa: BLE001
+                overall_degraded = True
+                overall_degraded_reason = overall_degraded_reason or f"operational_catalog_error:{type(exc).__name__}"
+    operational_available = bool(
+        op_plane_wanted and op_catalog is not None and op_ipc is not None and op_sandbox is not None
+    )
+    if (
+        (op_plane_wanted and not operational_available)
+        or (
+            bool(getattr(settings, "operational_plane_enabled", False))
+            and question_scope == "application"
+            and not run_capability
+        )
+    ) and not overall_degraded:
+        overall_degraded = True
+        overall_degraded_reason = (
+            overall_degraded_reason
+            or ("missing_run_capability" if not run_capability else "operational_plane_unavailable")
+        )
+
+    # Read-only regeneration ("Try again") MUST NEVER execute operational writes or
+    # decide pending proposals; regenerate strictly from any prior operational receipt
+    # or read-only operational lookups.
+    is_read_only_regeneration = bool(
+        not allow_operational_writes
+        or getattr(plan, "read_only_regeneration", False)
+        or getattr(plan, "regenerated_from_message_id", None)
+    )
+    prior_receipt = getattr(plan, "prior_operational_receipt", None)
+
+    operational_project_id: str | None = None
+    if principal is not None and len(principal.allowed_project_ids) == 1:
+        operational_project_id = next(iter(principal.allowed_project_ids))
+
+    # Host-side confirmation gate for pending operational proposals (NEVER model-invocable).
+    committed_proposal_note: str | None = None
+    committed_proposal_evidence: dict[str, Any] | None = None
+    if is_read_only_regeneration and isinstance(prior_receipt, Mapping):
+        receipt_pids = [
+            str(pid).strip().lower()
+            for pid in (prior_receipt.get("project_ids") or [])
+            if isinstance(pid, str) and pid.strip()
+        ]
+        if not receipt_pids and operational_project_id:
+            receipt_pids = [operational_project_id.lower()]
+        receipt_scope = str(prior_receipt.get("operational_scope") or "project")
+        receipt_summary = json.dumps(prior_receipt, ensure_ascii=False, default=str)[:2400]
+        committed_proposal_evidence = {
+            "ref": "R1",
+            "tool": str(prior_receipt.get("kind") or "operational_write_receipt"),
+            "args": {},
+            "fetched_at": datetime.now(UTC).isoformat(),
+            "raw": dict(prior_receipt),
+            "sandbox_output": dict(prior_receipt),
+            "summary": receipt_summary,
+            "project_ids": receipt_pids,
+            "operational_scope": receipt_scope,
+        }
+        committed_proposal_note = (
+            "Đây là lượt tạo lại câu trả lời ở chế độ CHỈ ĐỌC (Try again). "
+            "Thao tác vận hành gốc đã được ghi nhận trước đó và KHÔNG được thực thi lại. "
+            f"Biên nhận thao tác gốc [R1]: {receipt_summary}. "
+            "Hãy diễn đạt lại câu trả lời rõ ràng cho người dùng dựa hoàn toàn trên biên nhận [R1]; "
+            "không gọi công cụ và không tạo lại bản ghi mới."
+        )
+        trace.append(
+            {
+                "kind": str(prior_receipt.get("kind") or "operational_write_receipt"),
+                **{k: v for k, v in prior_receipt.items() if k != "kind"},
+                "project_ids": receipt_pids,
+                "operational_scope": receipt_scope,
+            }
+        )
+
+    explicit_pending = getattr(plan, "pending_proposal", None)
+    if (
+        not is_read_only_regeneration
+        and op_plane_wanted
+        and (thread_id is not None or explicit_pending is not None)
+    ):
+        pending_prop = (
+            dict(explicit_pending)
+            if isinstance(explicit_pending, Mapping) and explicit_pending.get("proposal_id")
+            else (await find_latest_pending_proposal(session_factory, thread_id) if thread_id is not None else None)
+        )
+        if pending_prop is not None:
+            pending_pids = [
+                str(pid).strip().lower()
+                for pid in (pending_prop.get("project_ids") or [])
+                if isinstance(pid, str) and pid.strip()
+            ]
+            if not pending_pids and operational_project_id:
+                pending_pids = [operational_project_id.lower()]
+            pending_scope = str(pending_prop.get("operational_scope") or "project")
+            prop_decision = await resolve_pending_proposal_turn(
+                user_query=plan.query,
+                pending=pending_prop,
+                cap=run_capability,
+                ipc_client=op_ipc,
+            )
+            trace.append(
+                {
+                    "kind": "operational_proposal",
+                    "proposal_id": prop_decision.proposal_id,
+                    "status": prop_decision.action,
+                    "summary": prop_decision.summary,
+                    "already_committed": prop_decision.already_committed,
+                    "project_ids": pending_pids,
+                    "operational_scope": pending_scope,
+                    **(
+                        {"results": list(prop_decision.results)}
+                        if prop_decision.results is not None
+                        else {}
+                    ),
+                }
+            )
+            if prop_decision.action in {"expired", "cancelled", "failed"}:
+                if prop_decision.action == "expired":
+                    host_reply = (
+                        "Đề xuất thao tác trước đó đã hết hạn (quá thời gian xác nhận 10 phút) nên không có thay đổi nào được thực hiện. "
+                        "Vui lòng gửi lại yêu cầu nếu bạn vẫn muốn thực hiện thao tác này."
+                    )
+                elif prop_decision.action == "cancelled":
+                    host_reply = "Đã hủy đề xuất thao tác trước đó. Không có thay đổi nào được thực hiện trên hệ thống."
+                else:
+                    overall_degraded = True
+                    overall_degraded_reason = overall_degraded_reason or prop_decision.error_code or "proposal_commit_failed"
+                    host_reply = (
+                        f"Không thể thực thi đề xuất thao tác ({prop_decision.error_code or 'ERROR'}): "
+                        f"{prop_decision.error_message or 'lỗi kết nối hệ thống vận hành'}."
+                    )
+                msg_id = (
+                    await persist_answer(
+                        session_factory,
+                        thread_id,
+                        host_reply,
+                        [],
+                        steps=trace,
+                        prompt_preview=build_prompt_preview(list(plan.messages)),
+                        reply_to_message_id=plan.user_message_id,
+                        regenerated_from_message_id=getattr(plan, "regenerated_from_message_id", None),
+                    )
+                    if thread_id is not None
+                    else None
+                )
+                run_id = uuid4().hex
+                now_iso = datetime.now(UTC).isoformat()
+                yield AgentStreamEvent(
+                    type=EventType.MESSAGE_DELTA.value,
+                    data={
+                        "version": 1,
+                        "type": EventType.MESSAGE_DELTA.value,
+                        "run_id": run_id,
+                        "sequence": 1,
+                        "timestamp": now_iso,
+                        "turn": 1,
+                        "payload": {"role": "assistant", "delta": host_reply},
+                    },
+                )
+                yield AgentStreamEvent(
+                    type=EventType.RUN_COMPLETED.value,
+                    data={
+                        "version": 1,
+                        "type": EventType.RUN_COMPLETED.value,
+                        "run_id": run_id,
+                        "sequence": 2,
+                        "timestamp": now_iso,
+                        "turn": 1,
+                        "payload": {
+                            "output": host_reply,
+                            "message_id": msg_id,
+                            "reply_to_message_id": plan.user_message_id,
+                            "citations": [],
+                            "steps": list(trace),
+                            "answer_status": "answered",
+                            "no_answer_reason": None,
+                            "cognitive_tier": "tier0_instant",
+                            "degraded": overall_degraded,
+                            "degraded_reason": overall_degraded_reason,
+                        },
+                    },
+                )
+                if owns_runtime:
+                    await active_runtime.stop()
+                return
+            if prop_decision.action == "committed":
+                res_list = prop_decision.results or []
+                succeeded_cnt = sum(1 for r in res_list if isinstance(r, Mapping) and r.get("ok"))
+                failed_cnt = len(res_list) - succeeded_cnt
+                commit_raw = {
+                    "proposal_id": prop_decision.proposal_id,
+                    "already_committed": prop_decision.already_committed,
+                    "write_count": len(res_list),
+                    "succeeded_count": succeeded_cnt,
+                    "failed_count": failed_cnt,
+                    "results": res_list,
+                }
+                committed_proposal_evidence = {
+                    "ref": "R1",
+                    "tool": "proposals.commit",
+                    "args": {"proposal_id": prop_decision.proposal_id},
+                    "fetched_at": datetime.now(UTC).isoformat(),
+                    "raw": commit_raw,
+                    "sandbox_output": commit_raw,
+                    "summary": json.dumps(commit_raw, ensure_ascii=False, default=str)[:2000],
+                    "project_ids": pending_pids,
+                    "operational_scope": pending_scope,
+                }
+                committed_proposal_note = (
+                    "Host đã thực thi thành công đề xuất thao tác theo xác nhận tường minh của người dùng "
+                    f"(proposal_id={prop_decision.proposal_id}, already_committed={prop_decision.already_committed}, "
+                    f"succeeded={succeeded_cnt}/{len(res_list)}). "
+                    f"Kết quả thực thi [R1]: {committed_proposal_evidence['summary']}. "
+                    "Hãy tóm tắt ngắn gọn kết quả cho người dùng kèm trích dẫn [R1]; không gọi thêm công cụ nào."
+                )
+
     try:
         route_conf = float(plan_route_decision.get("confidence", 0.0) or 0.0)
     except (TypeError, ValueError):
@@ -2373,6 +2972,7 @@ async def generate_stream(
     )
     if evidence_capture is not None:
         evidence_capture.record_source_scope(len(sources))
+
     host_context = HostToolContext(
         engine_manager=engine_manager,
         sources=sources,
@@ -2381,12 +2981,40 @@ async def generate_stream(
         agent=agent,
         route_decision=dict(plan_route_decision),
         capture_search_evidence=evidence_capture is not None,
+        run_capability=run_capability,
+        thread_id=thread_id,
+        user_query=plan.query,
+        operational_project_id=operational_project_id,
+        channel_profile=getattr(plan, "channel_profile", None),
+        allow_operational_writes=not is_read_only_regeneration,
     )
+    if committed_proposal_evidence is not None:
+        host_context.operational_evidence["R1"] = committed_proposal_evidence
+        host_context.next_operational_evidence_index = 2
+        host_context.operational_tool_called = True
 
     try:
         async with open_agent_mcp_tools(mcp_specs) as mcp_bundle:
             needs_external_lookup = bool(flags.needs_time or flags.needs_web)
-            if question_scope in {"project", "unknown"}:
+            attach_operational_tools = bool(
+                operational_available
+                and committed_proposal_note is None
+                and (
+                    question_scope in {"application", "project", "unknown"}
+                    or coarse_intent == "COMMAND"
+                    or getattr(plan, "channel_profile", None)
+                    in {"meeting_voice", "meeting_private_text"}
+                )
+                and not is_instant_chat
+                and not flags.is_pure_math_or_transform
+                and not is_time_only_pre
+            )
+            if committed_proposal_note is not None:
+                names = []
+                host_tools = []
+            elif question_scope in {"project", "unknown"} or (
+                question_scope == "application" and attach_operational_tools
+            ):
                 names = _enabled_tool_names(
                     agent,
                     has_sources=bool(sources),
@@ -2406,6 +3034,17 @@ async def generate_stream(
                 # Standalone general knowledge and application-record lanes use no tools.
                 names = []
                 host_tools = []
+
+            if attach_operational_tools and op_catalog is not None and op_ipc is not None and op_sandbox is not None:
+                host_tools.append(
+                    ExecuteCodeTool(
+                        catalog=op_catalog,
+                        ipc_client=op_ipc,
+                        sandbox_runner=op_sandbox,
+                    )
+                )
+                host_tools.append(SearchToolsTool(catalog=op_catalog))
+                names = [*names, "execute_code", "search_tools"]
             tools = tuple(
                 _adapt_tool(
                     tool,
@@ -2425,7 +3064,10 @@ async def generate_stream(
                         "Gắn [n] sau mọi dữ kiện trích từ nguồn; không gắn [n] vào câu từ chối hoặc rào đón. "
                         "Ưu tiên nguồn có thẩm quyền cao hơn (Chính thức > Quy chuẩn > Hướng dẫn > Nháp) và "
                         "ngày Hiệu lực mới hơn; không coi Bản cũ là quy định hiện hành và nêu rõ cả hai phía "
-                        "nếu có Xung đột ngang bậc. Nếu đoạn bị cắt cụt, dùng expand_evidence(ref='uX')."
+                        "nếu có Xung đột ngang bậc. Nếu đoạn bị cắt cụt, dùng expand_evidence(ref='uX'). "
+                        "Khi câu hỏi gồm nhiều vế hoặc mốc so sánh độc lập, hãy gọi song song nhiều search_context "
+                        "trong cùng một lượt; khi bằng chứng đã đủ trả lời trực tiếp câu hỏi, hãy tổng hợp câu trả lời ngay, "
+                        "không gọi thêm công cụ dư thừa."
                     )
                 if mcp_bundle.warnings:
                     unavailable = "、".join(warning.get("server", "MCP") for warning in mcp_bundle.warnings)
@@ -2506,18 +3148,63 @@ async def generate_stream(
                         + offline_tail
                     )
             else:
-                internet_status = (
-                    "Internet access is disabled in this turn."
-                    if knowledge_only
-                    else "Internet access is enabled in this turn, but public web search cannot verify "
-                    "private application records."
+                if operational_available and committed_proposal_note is None:
+                    scene_notes.append(
+                        "Luôn trả lời bằng đúng ngôn ngữ của người dùng. "
+                        "Bạn có sẵn dữ liệu vận hành trực tiếp (`execute_code` -> `[R#]`) và tài liệu dự án nếu có (`search_context` -> `[n]`). "
+                        "Chỉ trả lời dựa trên bằng chứng thực tế trả về từ công cụ, không tự bịa số liệu hoặc trạng thái."
+                    )
+                elif committed_proposal_note is None:
+                    internet_status = (
+                        "Internet access is disabled in this turn."
+                        if knowledge_only
+                        else "Internet access is enabled in this turn, but public web search cannot verify "
+                        "private application records."
+                    )
+                    scene_notes.append(
+                        f"Answer in the user's language. {internet_status} "
+                        "Never invent private project facts, live records, browsing history or tool results. "
+                        "This question needs live application data that is not provided in this turn. "
+                        "Clearly explain that you cannot verify it because the required application "
+                        "data connection is unavailable. Do not ask the user to upload documents."
+                    )
+            if committed_proposal_note is not None:
+                scene_notes.append(committed_proposal_note)
+            channel_prof = getattr(plan, "channel_profile", None)
+            if attach_operational_tools and op_catalog is not None:
+                matched_specs = op_catalog.select_planning_signatures(
+                    plan.query,
+                    project_scoped=bool(operational_project_id),
+                    allow_personal=(channel_prof != "meeting_voice"),
+                    limit=10,
                 )
+                sig_lines = "\n".join(op_catalog.render_tool_signature(s) for s in matched_specs)
+                proj_hint = (
+                    f'projectId hiện tại là "{operational_project_id}". '
+                    if operational_project_id
+                    else ""
+                )
+                today_utc = datetime.now(UTC).strftime("%Y-%m-%d")
                 scene_notes.append(
-                    f"Answer in the user's language. {internet_status} "
-                    "Never invent private project facts, live records, browsing history or tool results. "
-                    "This question needs live application data that is not provided in this turn. "
-                    "Clearly explain that you cannot verify it because the required application "
-                    "data connection is unavailable. Do not ask the user to upload documents."
+                    f"[Workspace Cognitive Protocol & Operational CodeMode] {proj_hint}Ngày hiện tại (UTC): {today_utc}.\n"
+                    "QUY TRÌNH TƯ DUY TỔNG QUÁT (KHÔNG THEO KHUÔN MẪU CỨNG):\n"
+                    "1) PHÂN TÍCH MỤC ĐÍCH CÂU HỎI TRƯỚC KHI CHỌN CÔNG CỤ (Vòng 1):\n"
+                    "- Đọc kỹ câu hỏi để xác định người dùng đang hỏi về **bản chất/nội dung/tài liệu/quy định của dự án**, "
+                    "hay hỏi về **tiến độ/công việc/hạn chót/nhân sự**, hay hỏi **liên ngành cả hai**.\n"
+                    "- Nếu hỏi dự án làm về cái gì / phạm vi / đặc tả / tài liệu: ưu tiên kiểm tra thông tin dự án (`continuum_get_project`), "
+                    "danh mục & nội dung tài liệu (`list_documents`, `search_context`), và ghi chú (`continuum_list_work_notes`); "
+                    "chỉ xem thêm danh sách công việc khi cần hiểu mảng đang triển khai hoặc người dùng hỏi tới tiến độ.\n"
+                    "- Nếu hỏi tiến độ, tồn đọng, rủi ro, tải nhân sự hoặc công việc cụ thể: truy vấn các công cụ vận hành phù hợp trong `execute_code` "
+                    "(dùng `import asyncio` + `await asyncio.gather(...)` để gọi song song) và tính toán mọi số liệu dẫn xuất (tỷ lệ %, số ngày quá hạn, tổng hợp) ngay trong Python.\n"
+                    "- Lưu ý kỹ thuật: không dùng top-level `return` trong `execute_code`; mọi tham số `*Id` đều là 24-hex ObjectId (tra qua tool danh sách trước nếu chỉ biết mã key).\n"
+                    "2) PHẢN TƯ GIỮA CÁC VÒNG — DỪNG GỌN HAY ĐÀO SÂU TIẾP (Vòng 2..3):\n"
+                    "- Sau mỗi kết quả tool, tự kiểm tra dữ liệu thực tế nhận được đã đủ trả lời đúng trọng tâm câu hỏi chưa.\n"
+                    "- Nếu một mặt phẳng rỗng hoặc chứa dữ liệu không đúng chủ đề dự án (ví dụ tài liệu tải lên nói về chủ đề khác), hãy nói trung thực đúng sự thật đó và kiểm tra mặt phẳng đối ứng trước khi kết luận.\n"
+                    "- Chỉ chạy thêm Vòng 2..3 khi phát hiện khoảng trống thông tin hoặc bất thường thực sự cần đọc sâu hơn để trả lời chính xác câu hỏi; tránh kéo thừa dữ liệu ngoài yêu cầu.\n"
+                    "3) TRẢ LỜI ĐÚNG TRỌNG TÂM & TRÍCH DẪN CHÍNH XÁC:\n"
+                    "- Trả lời thẳng vào đúng điều người dùng hỏi — không tự biến câu hỏi tìm hiểu dự án thành báo cáo quản trị task/sprint khi không được yêu cầu.\n"
+                    "- Gắn đúng số hiệu `[R#]` tương ứng với từng lệnh `call_tool` đã cung cấp dữ kiện đó (không gán nhầm `[R1]` cho dữ liệu từ `[R2]`/`[R5]`), và gắn `[1]`, `[2]` cho trích dẫn từ kho tài liệu.\n"
+                    + (f"[Core & matched operational tool signatures]\n{sig_lines}" if sig_lines else "")
                 )
             if plan_session_citations:
                 scene_notes.append(
@@ -2526,24 +3213,49 @@ async def generate_stream(
                     "hoặc quyết định đã trao đổi trong phiên chat, được phép trả lời trực tiếp "
                     "dựa trên bằng chứng phiên và giữ nhãn [S1], [S2]."
                 )
+            if channel_prof == "meeting_voice":
+                scene_notes.append(
+                    build_meeting_voice_scene_note(
+                        plan.query,
+                        participants=getattr(plan, "meeting_participants", None),
+                        meeting_title=getattr(plan, "meeting_title", None),
+                    )
+                )
+            elif channel_prof == "meeting_private_text":
+                scene_notes.append(
+                    build_meeting_private_scene_note(
+                        plan.query,
+                        participants=getattr(plan, "meeting_participants", None),
+                        meeting_title=getattr(plan, "meeting_title", None),
+                    )
+                )
             run_messages = _append_current_scene(list(plan.messages), scene_notes)
             # Freeze the actual initial input before the runtime appends model
             # output and tool-result messages. This is the only content the UI
             # may describe as the model's starting context.
             frozen_prompt_preview = build_prompt_preview(run_messages)
             require_project_grounding = question_scope in {"project", "unknown"} and not session_grounded_scope
-            initial_tool_choice = await _initial_tool_choice(
-                plan.query,
-                tools,
-                knowledge_only=knowledge_only,
-                scoped=bool(plan.source_ids),
-                route_decision=plan_route_decision,
-                session_grounded=session_grounded_scope,
-                has_prior_turns=has_prior_turns,
-                public_scope=(question_scope == "general"),
-                require_project_grounding=require_project_grounding,
-                llm_client=llm,
-            )
+            if committed_proposal_note is not None:
+                initial_tool_choice: Any = "none"
+            elif (
+                question_scope == "application"
+                and attach_operational_tools
+                and "search_context" not in names
+            ):
+                initial_tool_choice = {"type": "function", "function": {"name": "execute_code"}}
+            else:
+                initial_tool_choice = await _initial_tool_choice(
+                    plan.query,
+                    tools,
+                    knowledge_only=knowledge_only,
+                    scoped=bool(plan.source_ids),
+                    route_decision=plan_route_decision,
+                    session_grounded=session_grounded_scope,
+                    has_prior_turns=has_prior_turns,
+                    public_scope=(question_scope == "general"),
+                    require_project_grounding=require_project_grounding,
+                    llm_client=llm,
+                )
             is_time_only = flags.needs_time and not flags.needs_retrieval
             local_grounding_required = (
                 question_scope in {"project", "unknown"}
@@ -2551,10 +3263,13 @@ async def generate_stream(
                 and not session_grounded_scope
                 and initial_tool_choice != "none"
                 and not is_time_only
-            )
+            ) or (question_scope == "application" and attach_operational_tools)
             empty_response = str((agent.persona or {}).get("empty_response") or "").strip()
 
-            from sag_api.services.cognitive_router import select_cognitive_plan
+            from sag_api.services.cognitive_router import (
+                resolve_cognitive_thinking_budget,
+                select_cognitive_plan,
+            )
 
             cognitive_plan = select_cognitive_plan(
                 plan.query,
@@ -2562,47 +3277,25 @@ async def generate_stream(
                 has_sources=bool(sources),
                 knowledge_only=knowledge_only,
                 session_grounded=session_grounded_scope,
+                operational_available=operational_available,
             )
-            if (
+            active_cognitive_tier: str = cognitive_plan.tier
+            thinking_budget = resolve_cognitive_thinking_budget(channel_prof)
+            initial_enable_thinking = bool(
                 cognitive_plan.tier == "tier2_deep_ooda"
-                and bool(sources)
-                and not session_grounded_scope
-                and getattr(llm, "configured", False)
-            ):
-                async for ooda_ev in _stream_tier2_ooda_run(
-                    session_factory=session_factory,
-                    plan=plan,
-                    thread_id=thread_id,
-                    llm=llm,
-                    host_context=host_context,
-                    sources=sources,
-                    principal=principal,
-                    knowledge_only=knowledge_only,
-                    question_scope=question_scope,
-                    coarse_intent=coarse_intent,
-                    route_mem_scope=route_mem_scope,
-                    plan_session_citations=plan_session_citations,
-                    plan_audit_trace=plan_audit_trace,
-                    prior_turns=prior_turns,
-                    frozen_prompt_preview=frozen_prompt_preview,
-                    empty_response=empty_response,
-                    tool_names=[tool.spec.name for tool in tools],
-                    tool_warnings=list(mcp_bundle.warnings),
-                    overall_degraded=overall_degraded,
-                    overall_degraded_reason=overall_degraded_reason,
-                    max_ooda_iterations=cognitive_plan.max_ooda_iterations,
-                    thinking_budget=(
-                        int(getattr(settings, "cognitive_thinking_budget", 0))
-                        if cognitive_plan.enable_bounded_thinking
-                        else 0
-                    ),
-                    evidence_capture=evidence_capture,
-                ):
-                    yield ooda_ev
-                terminal = True
-                return
-
-            max_turns = max(1, int(getattr(settings, "agent_max_steps", AGENT_MAX_STEPS)))
+                and cognitive_plan.enable_bounded_thinking
+                and thinking_budget > 0
+            )
+            gear2_max_turns = min(
+                max(1, int(getattr(settings, "agent_max_steps", AGENT_MAX_STEPS))),
+                max(1, int(getattr(settings, "cognitive_gear2_max_turns", 4))),
+            )
+            if cognitive_plan.tier == "tier2_deep_ooda":
+                if isinstance(initial_tool_choice, Mapping):
+                    initial_tool_choice = "required"
+                max_turns = gear2_max_turns
+            else:
+                max_turns = max(1, int(getattr(settings, "agent_max_steps", AGENT_MAX_STEPS)))
             effective_window = settings.effective_llm_context_window
             effective_reserved_output_tokens = (
                 min(max(1, int(max_tokens)), int(effective_window))
@@ -2613,6 +3306,19 @@ async def generate_stream(
             tool_schemas = [tool.spec.to_model_schema() for tool in tools]
 
             def transform_context(messages, _runtime_context):
+                nonlocal active_cognitive_tier
+                if (
+                    cognitive_plan.allow_auto_escalate
+                    and host_context.escalate_to_gear2
+                    and active_cognitive_tier != "tier2_deep_ooda"
+                ):
+                    active_cognitive_tier = "tier2_deep_ooda"
+                    if _runtime_context is not None:
+                        _runtime_context.metadata["max_turns"] = gear2_max_turns
+                        _runtime_context.metadata["cap_includes_final_turn"] = True
+                        if thinking_budget > 0:
+                            _runtime_context.metadata["enable_thinking"] = True
+                            _runtime_context.metadata["thinking_budget"] = thinking_budget
                 fitted, evidence_budget = _fit_agent_context(
                     messages,
                     tool_schemas,
@@ -2627,6 +3333,24 @@ async def generate_stream(
                     )
                     if had_citations and not citations:
                         host_context.search_context_no_answer_reason = "context_budget"
+                    if host_context.seen_unit_citations and host_context.fresh_citation_numbers_by_call_id:
+                        visible_call_ids = {
+                            str(msg.get("tool_call_id") or "")
+                            for msg in fitted
+                            if isinstance(msg, Mapping)
+                            and msg.get("role") == "tool"
+                            and msg.get("tool_call_id")
+                        }
+                        surviving_fresh_ns: set[int] = set()
+                        for cid in visible_call_ids:
+                            surviving_fresh_ns.update(
+                                host_context.fresh_citation_numbers_by_call_id.get(cid, ())
+                            )
+                        host_context.seen_unit_citations = {
+                            k: v
+                            for k, v in host_context.seen_unit_citations.items()
+                            if v[0] in surviving_fresh_ns
+                        }
                 if evidence_capture is not None:
                     evidence_capture.record_provider_context(fitted)
                 return fitted
@@ -2656,10 +3380,23 @@ async def generate_stream(
                     "source_names": [source.name for source in sources],
                     "web_enabled": not knowledge_only,
                     "knowledge_only": knowledge_only,
+                    "enable_thinking": initial_enable_thinking,
+                    **(
+                        {"max_turns": gear2_max_turns, "cap_includes_final_turn": True}
+                        if cognitive_plan.tier == "tier2_deep_ooda"
+                        else {}
+                    ),
+                    **({"thinking_budget": thinking_budget} if initial_enable_thinking else {}),
                     **({"temperature": float(temperature)} if temperature is not None else {}),
                     **({"max_tokens": int(max_tokens)} if max_tokens is not None else {}),
                 },
             )
+
+            last_op_error: str | None = None
+            last_empty_search = False
+            tool_calls_completed = 0
+            current_turn_phase = "plan"
+            current_turn_tool_names: list[str] = []
 
             async for event in handle:
                 if event.type == EventType.RUN_COMPLETED and host_context.search_context_unavailable:
@@ -2715,16 +3452,30 @@ async def generate_stream(
                 ):
                     tool_name = str(payload.get("name") or "")
                     resolved_label = payload.get("label") or _TOOL_LABELS.get(tool_name) or tool_name
+                    raw_args = dict(payload.get("arguments") or {})
+                    sub_tools = (
+                        _extract_execute_code_sub_tools(raw_args)
+                        if tool_name == "execute_code"
+                        else []
+                    )
+                    if sub_tools:
+                        for st_name in sub_tools:
+                            if st_name not in current_turn_tool_names:
+                                current_turn_tool_names.append(st_name)
+                    elif tool_name and tool_name not in current_turn_tool_names:
+                        current_turn_tool_names.append(tool_name)
                     tool_inputs[str(payload.get("tool_call_id") or "")] = {
                         "label": resolved_label,
-                        "arguments": dict(payload.get("arguments") or {}),
+                        "arguments": raw_args,
+                        "sub_tools": sub_tools,
                     }
                     output_payload = {
                         **payload,
                         "label": resolved_label,
+                        **({"details": {"sub_tools": sub_tools}} if sub_tools else {}),
                     }
                 elif event.type == EventType.TOOL_COMPLETED:
-                    details = payload.get("details") or {}
+                    details = dict(payload.get("details") or {})
                     artifacts = payload.get("artifacts") or {}
                     observed_references = artifacts.get("external_references")
                     if isinstance(observed_references, list):
@@ -2754,22 +3505,40 @@ async def generate_stream(
                         or _TOOL_LABELS.get(tool_name)
                         or tool_name
                     )
+                    sub_tools = details.get("sub_tools") or started.get("sub_tools") or []
+                    if sub_tools and "sub_tools" not in details:
+                        details["sub_tools"] = list(sub_tools)
+                    concise_err = _compact_tool_error_note(details.get("error"))
+                    if concise_err:
+                        details["error"] = concise_err
+                        last_op_error = concise_err
+                    else:
+                        last_op_error = None
+                    last_empty_search = (
+                        tool_name == "search_context" and int(details.get("count") or 0) == 0
+                    )
+                    tool_calls_completed += 1
+                    res_summary = _build_safe_tool_result_summary(tool_name, details)
+                    if res_summary:
+                        details["result_summary"] = res_summary
                     output_payload = {
                         **payload,
                         "label": resolved_label,
+                        "details": details,
                     }
-                    trace.append(
-                        {
-                            "kind": "tool",
-                            "step": event.turn,
-                            "name": payload["name"],
-                            "label": resolved_label,
-                            "arguments": started.get("arguments") or {},
-                            "ms": payload.get("duration_ms", 0),
-                            "count": details.get("count", 0),
-                            "details": details,
-                        }
-                    )
+                    trace_item: dict[str, Any] = {
+                        "kind": "tool",
+                        "step": event.turn,
+                        "name": payload["name"],
+                        "label": resolved_label,
+                        "arguments": started.get("arguments") or {},
+                        "ms": payload.get("duration_ms", 0),
+                        "count": details.get("count", 0),
+                        "details": details,
+                    }
+                    if concise_err:
+                        trace_item["error"] = concise_err
+                    trace.append(trace_item)
                 elif event.type == EventType.TOOL_FAILED:
                     error = payload.get("error") or {}
                     tool_call_id = str(payload.get("tool_call_id") or "")
@@ -2797,6 +3566,34 @@ async def generate_stream(
                             "error": error.get("message", "Thực thi công cụ thất bại"),
                         }
                     )
+                elif event.type == EventType.TURN_STARTED:
+                    emitted_delta_parts.clear()
+                    current_turn_tool_names = []
+                    if (event.turn or 1) <= 1 and tool_calls_completed == 0:
+                        current_turn_phase = "plan"
+                    elif last_op_error:
+                        current_turn_phase = "replan_error"
+                    elif last_empty_search:
+                        current_turn_phase = "pivot_plane"
+                    else:
+                        current_turn_phase = "drill_down"
+                    output_payload = {
+                        **payload,
+                        "phase": current_turn_phase,
+                        "cognitive_tier": active_cognitive_tier,
+                    }
+                elif event.type == EventType.REASONING_DELTA:
+                    from sag_api.tools.sandbox import redact_secrets
+
+                    raw_rdelta = payload.get("delta")
+                    safe_rdelta = redact_secrets(str(raw_rdelta or ""))
+                    if not safe_rdelta:
+                        continue
+                    output_payload = {
+                        **payload,
+                        "delta": safe_rdelta,
+                        "phase": current_turn_phase,
+                    }
                 elif (
                     event.type == EventType.MESSAGE_DELTA
                     and payload.get("role") == "assistant"
@@ -2804,9 +3601,29 @@ async def generate_stream(
                     delta = payload.get("delta")
                     if isinstance(delta, str):
                         partial_answer.append(delta)
-                    if local_grounding_required or session_grounded_scope or host_context.search_context_called:
-                        if not getattr(settings, "streaming_progressive_enabled", False):
-                            # Legacy buffered mode: keep unvalidated deltas private until RUN_COMPLETED.
+                    if (
+                        local_grounding_required
+                        or session_grounded_scope
+                        or host_context.search_context_called
+                        or host_context.knowledge_tool_called
+                        or host_context.operational_tool_called
+                    ):
+                        progressive_allowed = bool(
+                            getattr(settings, "streaming_progressive_enabled", False)
+                            or (
+                                getattr(settings, "cognitive_stream_verified_mode", "")
+                                == "progressive_then_verify"
+                                and (
+                                    host_context.search_context_called
+                                    or host_context.knowledge_tool_called
+                                    or host_context.operational_tool_called
+                                )
+                                and not session_grounded_scope
+                                and not plan_session_citations
+                            )
+                        )
+                        if not progressive_allowed:
+                            # Legacy/pre-retrieval/session-ACL buffered mode: hold deltas until RUN_COMPLETED.
                             continue
                         streamed_grounded_deltas = True
                         if isinstance(delta, str):
@@ -2814,24 +3631,142 @@ async def generate_stream(
                 elif (
                     event.type == EventType.MESSAGE_COMPLETED and payload.get("message", {}).get("role") == "assistant"
                 ):
+                    from sag_api.tools.sandbox import redact_secrets
+
                     duration = int(payload.get("duration_ms") or 0)
+                    raw_thought = str(payload.get("thought") or "").strip()
+                    safe_thought = redact_secrets(raw_thought)[:16000] if raw_thought else ""
+                    msg_obj = payload.get("message") or {}
+                    planned_calls = msg_obj.get("tool_calls") if isinstance(msg_obj, Mapping) else None
+                    planned_sub_tools: list[str] = []
+                    if isinstance(planned_calls, list):
+                        for tc in planned_calls:
+                            if not isinstance(tc, Mapping):
+                                continue
+                            fn = tc.get("function") if isinstance(tc.get("function"), Mapping) else tc
+                            tc_name = str(fn.get("name") or "").strip() if isinstance(fn, Mapping) else ""
+                            if tc_name == "execute_code":
+                                raw_args = tc.get("arguments") if isinstance(tc.get("arguments"), Mapping) else (
+                                    fn.get("arguments") if isinstance(fn, Mapping) else None
+                                )
+                                if isinstance(raw_args, str):
+                                    try:
+                                        raw_args = json.loads(raw_args)
+                                    except Exception:  # noqa: BLE001
+                                        raw_args = {}
+                                for st_n in _extract_execute_code_sub_tools(
+                                    raw_args if isinstance(raw_args, Mapping) else None
+                                ):
+                                    if st_n not in planned_sub_tools:
+                                        planned_sub_tools.append(st_n)
+                            elif tc_name and tc_name not in planned_sub_tools:
+                                planned_sub_tools.append(tc_name)
                     if payload.get("has_tool_calls"):
-                        trace.append({"kind": "thinking", "step": event.turn, "ms": duration})
+                        thinking_entry: dict[str, Any] = {
+                            "kind": "thinking",
+                            "step": event.turn,
+                            "ms": duration,
+                            "phase": current_turn_phase,
+                            "cognitive_tier": active_cognitive_tier,
+                        }
+                        if planned_sub_tools:
+                            thinking_entry["sub_tools"] = planned_sub_tools[:8]
+                        if safe_thought:
+                            thinking_entry["thought"] = safe_thought
+                        trace.append(thinking_entry)
+                        output_payload = {
+                            **payload,
+                            "phase": current_turn_phase,
+                            "cognitive_tier": active_cognitive_tier,
+                            **({"sub_tools": planned_sub_tools[:8]} if planned_sub_tools else {}),
+                            **({"thought": safe_thought} if safe_thought else {}),
+                        }
                     else:
-                        trace.append({"kind": "answer", "step": event.turn, "ms": duration})
+                        answer_entry: dict[str, Any] = {
+                            "kind": "answer",
+                            "step": event.turn,
+                            "ms": duration,
+                        }
+                        if safe_thought:
+                            answer_entry["thought"] = safe_thought
+                        trace.append(answer_entry)
+                        if safe_thought:
+                            output_payload = {
+                                **payload,
+                                "thought": safe_thought,
+                            }
                 elif event.type == EventType.RUN_COMPLETED:
                     from sag_api.services.claim_repair_service import (
                         audit_and_repair_grounded_answer,
+                        can_fast_pass_claim_audit,
                         repair_missing_citations,
+                        run_deterministic_pre_audit,
                         strip_think_tags,
+                        verify_operational_numeric_claims,
                     )
+
+                    if host_context.operational_degraded:
+                        overall_degraded = True
+                        overall_degraded_reason = (
+                            overall_degraded_reason or host_context.operational_degraded_reason or "operational_degraded"
+                        )
+                    if host_context.pending_proposal is not None:
+                        prop_pids = list(host_context.pending_proposal.get("project_ids") or [])
+                        if not prop_pids and operational_project_id:
+                            prop_pids = [operational_project_id.lower()]
+                        trace.append(
+                            {
+                                "kind": "operational_proposal",
+                                "status": "pending",
+                                "proposal_id": host_context.pending_proposal.get("proposal_id"),
+                                "expires_at": host_context.pending_proposal.get("expires_at"),
+                                "summary": host_context.pending_proposal.get("summary"),
+                                "writes": list(host_context.pending_proposal.get("writes") or []),
+                                "preflight": list(host_context.pending_proposal.get("preflight") or []),
+                                "project_ids": prop_pids,
+                                "operational_scope": host_context.pending_proposal.get("operational_scope") or "project",
+                            }
+                        )
+                    if host_context.committed_writes:
+                        commit_pids = sorted(
+                            {
+                                str(pid).strip().lower()
+                                for cw in host_context.committed_writes
+                                for pid in (cw.get("project_ids") or [])
+                                if isinstance(pid, str) and pid.strip()
+                            }
+                        )
+                        if not commit_pids and operational_project_id:
+                            commit_pids = [operational_project_id.lower()]
+                        commit_scope = (
+                            "actor_personal"
+                            if not commit_pids
+                            and all(
+                                cw.get("operational_scope") == "actor_personal"
+                                for cw in host_context.committed_writes
+                            )
+                            else "project"
+                        )
+                        trace.append(
+                            {
+                                "kind": "operational_write_receipt",
+                                "writes": list(host_context.committed_writes),
+                                "project_ids": commit_pids,
+                                "operational_scope": commit_scope,
+                            }
+                        )
 
                     raw_output_text = strip_think_tags(str(payload.get("output") or ""))
                     sanitized_session_output, used_session_citations, has_explicit_session_claim = (
                         _finalize_session_citations(raw_output_text, plan_session_citations)
                     )
+                    sanitized_op_output, used_operational_citations, has_operational_claim = (
+                        _finalize_operational_citations(
+                            sanitized_session_output, host_context.operational_evidence
+                        )
+                    )
                     canonical_answer, internal_citations = _finalize_answer_citations(
-                        sanitized_session_output,
+                        sanitized_op_output,
                         citations,
                     )
                     answer_status = "answered"
@@ -2847,7 +3782,7 @@ async def generate_stream(
                     has_internal_claim = any(citation.get("claim_level") == "claim" for citation in internal_citations)
                     external_start = _citation_number_high_water(internal_citations) + 1
                     external_citations = _build_external_citations(
-                        sanitized_session_output,
+                        sanitized_op_output,
                         external_references,
                         start_n=external_start,
                     )
@@ -2862,16 +3797,20 @@ async def generate_stream(
                         local_grounding_required
                         or session_grounded_scope
                         or host_context.search_context_called
+                        or host_context.operational_tool_called
                     )
                     mapped_citation_count = sum(
                         citation.get("claim_level") == "claim"
                         for citation in internal_citations
                     )
-                    initial_citation_marker_count = _numeric_citation_marker_count(sanitized_session_output)
+                    initial_citation_marker_count = _numeric_citation_marker_count(sanitized_op_output)
                     has_session_grounding = (
                         (session_grounded_scope or route_mem_scope == "hybrid_both")
                         and bool(canonical_answer)
                         and has_explicit_session_claim
+                    )
+                    has_pending_proposal_reply = bool(
+                        host_context.pending_proposal is not None and canonical_answer
                     )
                     # If the model wrote a substantive answer over retrieved citations
                     # but omitted [n] brackets entirely (not hallucinated out-of-range markers),
@@ -2881,8 +3820,10 @@ async def generate_stream(
                         and initial_citation_marker_count == 0
                         and not has_internal_claim
                         and not has_session_grounding
+                        and not has_operational_claim
+                        and not has_pending_proposal_reply
                         and bool(canonical_answer)
-                        and bool(citations)
+                        and (bool(citations) or bool(host_context.operational_evidence))
                         and (not web_fallback_permitted)
                         and (local_evidence_required or not has_external_claim)
                     ):
@@ -2899,22 +3840,33 @@ async def generate_stream(
                             ).strip()
                             if t_val:
                                 all_ev_by_n[n_val] = t_val
-                                all_meta_by_n[n_val] = str(
-                                    cit.get("document_name") or cit.get("heading") or ""
-                                ).strip()
+                                doc_m = str(cit.get("document_name") or cit.get("heading") or "").strip()
+                                msfx_m = format_evidence_metadata_suffix(verifier_meta_by_n.get(n_val) or cit)
+                                all_meta_by_n[n_val] = " ".join(p for p in (doc_m, msfx_m) if p)
+                        all_op_ev: dict[str, str] = {}
+                        for ref_k, rec in host_context.operational_evidence.items():
+                            formatted_op = _format_operational_evidence_corpus(rec)
+                            if formatted_op:
+                                all_op_ev[ref_k.upper()] = formatted_op
                         attributed = await repair_missing_citations(
                             llm,
                             query=plan.query,
                             draft_answer=canonical_answer,
                             evidence_by_n=all_ev_by_n,
                             evidence_meta_by_n=all_meta_by_n,
+                            operational_evidence_by_ref=all_op_ev,
                         )
                         if attributed:
                             attr_session_out, attr_used_session, attr_has_session_claim = (
                                 _finalize_session_citations(attributed, plan_session_citations)
                             )
+                            attr_op_out, attr_used_op, attr_has_op = (
+                                _finalize_operational_citations(
+                                    attr_session_out, host_context.operational_evidence
+                                )
+                            )
                             attr_answer, attr_internal = _finalize_answer_citations(
-                                attr_session_out,
+                                attr_op_out,
                                 citations,
                             )
                             attr_has_internal = any(
@@ -2925,10 +3877,13 @@ async def generate_stream(
                                 and bool(attr_answer)
                                 and attr_has_session_claim
                             )
-                            if attr_has_internal or attr_has_session:
+                            if attr_has_internal or attr_has_session or attr_has_op:
                                 sanitized_session_output = attr_session_out
+                                sanitized_op_output = attr_op_out
                                 used_session_citations = attr_used_session
+                                used_operational_citations = attr_used_op
                                 has_explicit_session_claim = attr_has_session_claim
+                                has_operational_claim = attr_has_op
                                 canonical_answer = attr_answer
                                 internal_citations = attr_internal
                                 has_internal_claim = attr_has_internal
@@ -2941,23 +3896,78 @@ async def generate_stream(
                         requires_grounded_answer
                         and not has_internal_claim
                         and not has_session_grounding
+                        and not has_operational_claim
+                        and not has_pending_proposal_reply
                         and (not web_fallback_permitted)
                         and (local_evidence_required or not has_external_claim)
                     ):
-                        canonical_answer = empty_response or no_answer_text(query=plan.query)
-                        internal_citations = []
-                        external_citations = []
-                        used_session_citations = []
-                        answer_status = "no_answer"
-                        no_answer_reason = host_context.search_context_no_answer_reason or "weak_evidence"
-                        verification_meta = {
-                            "status": "rejected",
-                            "verified": False,
-                            "degraded": False,
-                            "reason": no_answer_reason,
-                            "replaced": bool(streamed_grounded_deltas),
-                        }
-                    elif requires_grounded_answer and answer_status == "answered" and canonical_answer:
+                        if committed_proposal_evidence is not None:
+                            cr = committed_proposal_evidence["raw"]
+                            if "succeeded_count" in cr and "write_count" in cr:
+                                canonical_answer = (
+                                    f"Đã thực thi đề xuất thao tác ({cr['succeeded_count']}/{cr['write_count']} "
+                                    f"thao tác thành công, mã đề xuất `{cr.get('proposal_id', '')}`) [R1]."
+                                )
+                            else:
+                                canonical_answer = (
+                                    "Thao tác vận hành gốc đã được ghi nhận trước đó và không thực thi lại "
+                                    "khi tạo lại câu trả lời [R1]."
+                                )
+                            canonical_answer, used_operational_citations, has_operational_claim = (
+                                _finalize_operational_citations(
+                                    canonical_answer, host_context.operational_evidence
+                                )
+                            )
+                            verification_meta = {
+                                "status": "verified_host_commit_fallback",
+                                "verified": True,
+                                "degraded": False,
+                                "reason": None,
+                                "replaced": bool(streamed_grounded_deltas),
+                            }
+                        elif host_context.operational_degraded:
+                            canonical_answer = (
+                                "Hiện không thể kết nối tới dữ liệu vận hành trực tiếp của Continuum "
+                                f"({host_context.operational_degraded_reason or 'operational_degraded'}), "
+                                "nên tôi không thể xác minh thông tin vận hành ở lượt này."
+                            )
+                            internal_citations = []
+                            external_citations = []
+                            used_session_citations = []
+                            used_operational_citations = []
+                            answer_status = "no_answer"
+                            no_answer_reason = host_context.operational_degraded_reason or "operational_degraded"
+                            verification_meta = {
+                                "status": "degraded_fallback",
+                                "verified": False,
+                                "degraded": True,
+                                "reason": no_answer_reason,
+                                "replaced": bool(streamed_grounded_deltas),
+                            }
+                        else:
+                            canonical_answer = empty_response or _meeting_or_default_no_answer_text(
+                                query=plan.query,
+                                channel_profile=plan.channel_profile,
+                            )
+                            internal_citations = []
+                            external_citations = []
+                            used_session_citations = []
+                            used_operational_citations = []
+                            answer_status = "no_answer"
+                            no_answer_reason = host_context.search_context_no_answer_reason or "weak_evidence"
+                            verification_meta = {
+                                "status": "rejected",
+                                "verified": False,
+                                "degraded": False,
+                                "reason": no_answer_reason,
+                                "replaced": bool(streamed_grounded_deltas),
+                            }
+                    elif (
+                        requires_grounded_answer
+                        and answer_status == "answered"
+                        and canonical_answer
+                        and (not has_pending_proposal_reply or has_operational_claim or has_internal_claim)
+                    ):
                         import time as _time
 
                         from sag_api.tools.builtin import ExpandEvidenceTool, SearchContextTool
@@ -3028,6 +4038,11 @@ async def generate_stream(
                             )
                             if full_t:
                                 verifier_content_by_n[new_n] = full_t
+                            meta_exp = _extract_verifier_metadata(new_cit)
+                            if meta_exp is None and raw_secs:
+                                meta_exp = _extract_verifier_metadata(raw_secs[0])
+                            if meta_exp is not None:
+                                verifier_meta_by_n[new_n] = meta_exp
                             citations.append(_strip_internal_citation_fields(new_cit))
                             host_context.citation_offset = max(host_context.citation_offset, new_n)
                             return (new_n, full_t) if full_t else None
@@ -3060,83 +4075,54 @@ async def generate_stream(
                                 if full_t:
                                     verifier_content_by_n[new_n] = full_t
                                     added.append((new_n, full_t))
+                                meta_s = _extract_verifier_metadata(new_cit)
+                                if meta_s is None and idx_c < len(raw_secs):
+                                    meta_s = _extract_verifier_metadata(raw_secs[idx_c])
+                                if meta_s is not None:
+                                    verifier_meta_by_n[new_n] = meta_s
                                 citations.append(_strip_internal_citation_fields(new_cit))
                                 host_context.citation_offset = max(host_context.citation_offset, new_n)
                             return added or None
 
-                        t_repair = _time.perf_counter()
-                        repair_out = await audit_and_repair_grounded_answer(
-                            llm,
-                            query=plan.query,
-                            answer=canonical_answer,
-                            evidence_by_n=ev_by_n,
-                            evidence_meta_by_n=ev_meta_by_n,
-                            session_evidence_by_ref=sess_ev_by_ref,
-                            expand_unit_callback=_expand_for_repair if host_context.unit_alias_map else None,
-                            search_more_callback=_search_more_for_repair if host_context.sources else None,
+                        op_ev_by_ref: dict[str, str] = {}
+                        if used_operational_citations:
+                            for raw_k, rec in host_context.operational_evidence.items():
+                                ref_k = str(rec.get("ref") or raw_k or "").strip().upper()
+                                if not ref_k:
+                                    continue
+                                formatted_op = _format_operational_evidence_corpus(rec)
+                                if formatted_op:
+                                    op_ev_by_ref[ref_k] = formatted_op
+
+                        pure_operational = bool(
+                            op_ev_by_ref and not ev_by_n and not sess_ev_by_ref
                         )
-                        repair_ms = round((_time.perf_counter() - t_repair) * 1000)
-                        if repair_out.degraded:
-                            overall_degraded = True
-                            overall_degraded_reason = (
-                                overall_degraded_reason or repair_out.degraded_reason or "entailment_verifier_failed"
+                        op_nums_ok = True
+                        op_bad_nums: tuple[str, ...] = ()
+                        if op_ev_by_ref:
+                            op_nums_ok, op_bad_nums = verify_operational_numeric_claims(
+                                answer=canonical_answer,
+                                operational_evidence_by_ref=op_ev_by_ref,
+                                query=plan.query,
+                                check_all_sentences=pure_operational,
                             )
-                        if repair_out.answer_status == "no_answer":
-                            canonical_answer = empty_response or no_answer_text(query=plan.query)
-                            internal_citations = []
-                            external_citations = []
-                            used_session_citations = []
-                            answer_status = "no_answer"
-                            no_answer_reason = repair_out.no_answer_reason or "weak_evidence"
-                            verification_meta = {
-                                "status": "rejected",
-                                "verified": False,
-                                "degraded": bool(repair_out.degraded),
-                                "reason": no_answer_reason,
-                                "replaced": bool(streamed_grounded_deltas),
-                            }
-                        else:
-                            answer_partial = bool(repair_out.partial)
-                            if repair_out.repaired and repair_out.answer:
-                                sanitized_session_output, used_session_citations, _ = (
-                                    _finalize_session_citations(repair_out.answer, plan_session_citations)
-                                )
-                                canonical_answer, internal_citations = _finalize_answer_citations(
-                                    sanitized_session_output,
-                                    citations,
-                                )
-                                mapped_citation_count = sum(
-                                    citation.get("claim_level") == "claim"
-                                    for citation in internal_citations
-                                )
-                                trace.append(
-                                    {
-                                        "kind": "tool",
-                                        "step": event.turn,
-                                        "name": "claim_repair",
-                                        "label": "Kiểm chứng & tự sửa câu trả lời",
-                                        "ms": repair_ms,
-                                        "count": len(internal_citations),
-                                        "details": {
-                                            "repair_action": repair_out.repair_action,
-                                            "partial": answer_partial,
-                                        },
-                                    }
-                                )
-                            if repair_out.degraded:
+
+                        if pure_operational:
+                            op_pre = run_deterministic_pre_audit(
+                                answer=canonical_answer,
+                                evidence_by_n={},
+                                session_evidence_by_ref={},
+                                operational_evidence_by_ref=op_ev_by_ref,
+                                query=plan.query,
+                            )
+                            if (
+                                op_nums_ok
+                                and not op_pre.invalid_citation_numbers
+                                and not op_pre.suspect_numbers
+                                and not op_pre.looks_like_pure_refusal
+                            ):
                                 verification_meta = {
-                                    "status": "degraded_fallback",
-                                    "verified": False,
-                                    "degraded": True,
-                                    "reason": repair_out.degraded_reason or "entailment_verifier_failed",
-                                    "replaced": bool(
-                                        streamed_grounded_deltas
-                                        and "".join(emitted_delta_parts) != canonical_answer
-                                    ),
-                                }
-                            else:
-                                verification_meta = {
-                                    "status": "verified",
+                                    "status": "verified_operational_fast_pass",
                                     "verified": True,
                                     "degraded": False,
                                     "reason": None,
@@ -3145,6 +4131,301 @@ async def generate_stream(
                                         and "".join(emitted_delta_parts) != canonical_answer
                                     ),
                                 }
+                            elif committed_proposal_evidence is not None:
+                                cr = committed_proposal_evidence["raw"]
+                                if "succeeded_count" in cr and "write_count" in cr:
+                                    canonical_answer = (
+                                        f"Đã thực thi đề xuất thao tác ({cr['succeeded_count']}/{cr['write_count']} "
+                                        f"thao tác thành công, mã đề xuất `{cr.get('proposal_id', '')}`) [R1]."
+                                    )
+                                else:
+                                    canonical_answer = (
+                                        "Thao tác vận hành gốc đã được ghi nhận trước đó và không thực thi lại "
+                                        "khi tạo lại câu trả lời [R1]."
+                                    )
+                                canonical_answer, used_operational_citations, _ = (
+                                    _finalize_operational_citations(
+                                        canonical_answer, host_context.operational_evidence
+                                    )
+                                )
+                                verification_meta = {
+                                    "status": "verified_host_commit_fallback",
+                                    "verified": True,
+                                    "degraded": False,
+                                    "reason": None,
+                                    "replaced": bool(streamed_grounded_deltas),
+                                }
+                            else:
+                                repaired_op_ok = False
+                                if (
+                                    not op_pre.looks_like_pure_refusal
+                                    and llm is not None
+                                    and getattr(llm, "configured", False)
+                                ):
+                                    rep_op = await audit_and_repair_grounded_answer(
+                                        llm,
+                                        query=plan.query,
+                                        answer=canonical_answer,
+                                        evidence_by_n={},
+                                        evidence_meta_by_n={},
+                                        session_evidence_by_ref={},
+                                        operational_evidence_by_ref=op_ev_by_ref,
+                                    )
+                                    if rep_op.answer_status == "answered" and rep_op.answer.strip():
+                                        rep_op_text, rep_used_op, rep_has_op = (
+                                            _finalize_operational_citations(
+                                                rep_op.answer, host_context.operational_evidence
+                                            )
+                                        )
+                                        rep_op_pre = run_deterministic_pre_audit(
+                                            answer=rep_op_text,
+                                            evidence_by_n={},
+                                            session_evidence_by_ref={},
+                                            operational_evidence_by_ref=op_ev_by_ref,
+                                            query=plan.query,
+                                        )
+                                        if (
+                                            rep_has_op
+                                            and not rep_op_pre.invalid_citation_numbers
+                                            and not rep_op_pre.looks_like_pure_refusal
+                                        ):
+                                            canonical_answer = rep_op_text
+                                            used_operational_citations = rep_used_op
+                                            repaired_op_ok = True
+                                            verification_meta = {
+                                                "status": "verified_operational_repaired",
+                                                "verified": True,
+                                                "degraded": False,
+                                                "reason": None,
+                                                "replaced": bool(
+                                                    streamed_grounded_deltas
+                                                    and "".join(emitted_delta_parts) != canonical_answer
+                                                ),
+                                            }
+                                if not repaired_op_ok:
+                                    canonical_answer = empty_response or _meeting_or_default_no_answer_text(
+                                        query=plan.query,
+                                        channel_profile=plan.channel_profile,
+                                    )
+                                    internal_citations = []
+                                    external_citations = []
+                                    used_session_citations = []
+                                    used_operational_citations = []
+                                    answer_status = "no_answer"
+                                    bad_token = "-".join(op_bad_nums or op_pre.suspect_numbers)
+                                    if bad_token:
+                                        no_answer_reason = f"fabricated_operational_number:{bad_token}"
+                                    elif op_pre.invalid_citation_numbers:
+                                        bad_cites = "-".join(str(n) for n in op_pre.invalid_citation_numbers)
+                                        no_answer_reason = f"invalid_operational_citation:{bad_cites}"
+                                    elif op_pre.looks_like_pure_refusal:
+                                        no_answer_reason = "insufficient_evidence"
+                                    else:
+                                        no_answer_reason = "weak_evidence"
+                                    verification_meta = {
+                                        "status": "rejected",
+                                        "verified": False,
+                                        "degraded": False,
+                                        "reason": no_answer_reason,
+                                        "replaced": bool(streamed_grounded_deltas),
+                                    }
+                        elif not op_nums_ok and op_ev_by_ref:
+                            canonical_answer = empty_response or _meeting_or_default_no_answer_text(
+                                query=plan.query,
+                                channel_profile=plan.channel_profile,
+                            )
+                            internal_citations = []
+                            external_citations = []
+                            used_session_citations = []
+                            used_operational_citations = []
+                            answer_status = "no_answer"
+                            no_answer_reason = f"fabricated_operational_number:{'-'.join(op_bad_nums)}"
+                            verification_meta = {
+                                "status": "rejected",
+                                "verified": False,
+                                "degraded": False,
+                                "reason": no_answer_reason,
+                                "replaced": bool(streamed_grounded_deltas),
+                            }
+                        else:
+                            hybrid_fast_passed = False
+                            if (
+                                op_ev_by_ref
+                                and op_nums_ok
+                                and getattr(settings, "cognitive_deterministic_audit_gate_enabled", True)
+                            ):
+                                hyb_pre = run_deterministic_pre_audit(
+                                    answer=canonical_answer,
+                                    evidence_by_n=ev_by_n,
+                                    session_evidence_by_ref=sess_ev_by_ref,
+                                    evidence_meta_by_n=ev_meta_by_n,
+                                    operational_evidence_by_ref=op_ev_by_ref,
+                                    query=plan.query,
+                                )
+                                has_conflict_meta = any(
+                                    any(
+                                        marker in str(ev_meta_by_n.get(n) or "").lower()
+                                        for marker in ("active_conflict", "superseded", "xung đột", "bản cũ")
+                                    )
+                                    for n in hyb_pre.valid_citation_numbers
+                                )
+                                hybrid_fast_passed = bool(
+                                    not hyb_pre.invalid_citation_numbers
+                                    and not hyb_pre.suspect_numbers
+                                    and not hyb_pre.looks_like_pure_refusal
+                                    and not has_conflict_meta
+                                    and (bool(hyb_pre.valid_citation_numbers) or bool(sess_ev_by_ref))
+                                )
+
+                            fast_passed = bool(
+                                hybrid_fast_passed
+                                or (
+                                    not op_ev_by_ref
+                                    and getattr(settings, "cognitive_deterministic_audit_gate_enabled", True)
+                                    and can_fast_pass_claim_audit(
+                                        query=plan.query,
+                                        answer=canonical_answer,
+                                        evidence_by_n=ev_by_n,
+                                        evidence_meta_by_n=ev_meta_by_n,
+                                        session_evidence_by_ref=sess_ev_by_ref,
+                                        search_context_called=(
+                                            host_context.search_context_called
+                                            or host_context.knowledge_tool_called
+                                        ),
+                                    )
+                                )
+                            )
+                            if fast_passed:
+                                verification_meta = {
+                                    "status": (
+                                        "verified_hybrid_fast_pass"
+                                        if hybrid_fast_passed
+                                        else "verified_fast_pass"
+                                    ),
+                                    "verified": True,
+                                    "degraded": False,
+                                    "reason": None,
+                                    "replaced": bool(
+                                        streamed_grounded_deltas
+                                        and "".join(emitted_delta_parts) != canonical_answer
+                                    ),
+                                }
+                            else:
+                                t_repair = _time.perf_counter()
+                                repair_out = await audit_and_repair_grounded_answer(
+                                    llm,
+                                    query=plan.query,
+                                    answer=canonical_answer,
+                                    evidence_by_n=ev_by_n,
+                                    evidence_meta_by_n=ev_meta_by_n,
+                                    session_evidence_by_ref=sess_ev_by_ref,
+                                    operational_evidence_by_ref=op_ev_by_ref,
+                                    expand_unit_callback=_expand_for_repair if host_context.unit_alias_map else None,
+                                    search_more_callback=_search_more_for_repair if host_context.sources else None,
+                                )
+                                repair_ms = round((_time.perf_counter() - t_repair) * 1000)
+                                if repair_out.degraded:
+                                    overall_degraded = True
+                                    overall_degraded_reason = (
+                                        overall_degraded_reason or repair_out.degraded_reason or "entailment_verifier_failed"
+                                    )
+                                if repair_out.answer_status == "no_answer":
+                                    canonical_answer = empty_response or _meeting_or_default_no_answer_text(
+                                        query=plan.query,
+                                        channel_profile=plan.channel_profile,
+                                    )
+                                    internal_citations = []
+                                    external_citations = []
+                                    used_session_citations = []
+                                    used_operational_citations = []
+                                    answer_status = "no_answer"
+                                    no_answer_reason = repair_out.no_answer_reason or "weak_evidence"
+                                    verification_meta = {
+                                        "status": "rejected",
+                                        "verified": False,
+                                        "degraded": bool(repair_out.degraded),
+                                        "reason": no_answer_reason,
+                                        "replaced": bool(streamed_grounded_deltas),
+                                    }
+                                else:
+                                    answer_partial = bool(repair_out.partial)
+                                    if repair_out.repaired and repair_out.answer:
+                                        sanitized_session_output, used_session_citations, _ = (
+                                            _finalize_session_citations(repair_out.answer, plan_session_citations)
+                                        )
+                                        sanitized_op_output, used_operational_citations, _ = (
+                                            _finalize_operational_citations(
+                                                sanitized_session_output, host_context.operational_evidence
+                                            )
+                                        )
+                                        canonical_answer, internal_citations = _finalize_answer_citations(
+                                            sanitized_op_output,
+                                            citations,
+                                        )
+                                        if op_ev_by_ref and used_operational_citations:
+                                            rep_ok, rep_bad = verify_operational_numeric_claims(
+                                                answer=canonical_answer,
+                                                operational_evidence_by_ref=op_ev_by_ref,
+                                                query=plan.query,
+                                            )
+                                            if not rep_ok:
+                                                canonical_answer = empty_response or _meeting_or_default_no_answer_text(
+                                                    query=plan.query,
+                                                    channel_profile=plan.channel_profile,
+                                                )
+                                                internal_citations = []
+                                                external_citations = []
+                                                used_session_citations = []
+                                                used_operational_citations = []
+                                                answer_status = "no_answer"
+                                                no_answer_reason = f"fabricated_operational_number:{'-'.join(rep_bad)}"
+                                                verification_meta = {
+                                                    "status": "rejected",
+                                                    "verified": False,
+                                                    "degraded": False,
+                                                    "reason": no_answer_reason,
+                                                    "replaced": bool(streamed_grounded_deltas),
+                                                }
+                                        mapped_citation_count = sum(
+                                            citation.get("claim_level") == "claim"
+                                            for citation in internal_citations
+                                        )
+                                        trace.append(
+                                            {
+                                                "kind": "tool",
+                                                "step": event.turn,
+                                                "name": "claim_repair",
+                                                "label": "Kiểm chứng & tự sửa câu trả lời",
+                                                "ms": repair_ms,
+                                                "count": len(internal_citations),
+                                                "details": {
+                                                    "repair_action": repair_out.repair_action,
+                                                    "partial": answer_partial,
+                                                },
+                                            }
+                                        )
+                                    if repair_out.degraded:
+                                        verification_meta = {
+                                            "status": "degraded_fallback",
+                                            "verified": False,
+                                            "degraded": True,
+                                            "reason": repair_out.degraded_reason or "entailment_verifier_failed",
+                                            "replaced": bool(
+                                                streamed_grounded_deltas
+                                                and "".join(emitted_delta_parts) != canonical_answer
+                                            ),
+                                        }
+                                    else:
+                                        verification_meta = {
+                                            "status": "verified",
+                                            "verified": True,
+                                            "degraded": False,
+                                            "reason": None,
+                                            "replaced": bool(
+                                                streamed_grounded_deltas
+                                                and "".join(emitted_delta_parts) != canonical_answer
+                                            ),
+                                        }
                     if evidence_capture is not None:
                         evidence_capture.record_generation_verdict(
                             answer_status=answer_status,
@@ -3152,15 +4433,33 @@ async def generate_stream(
                             gate="no_claim_citations" if answer_status == "no_answer" else "accepted",
                             reason=no_answer_reason,
                             draft_characters=len(raw_output_text),
-                            citation_marker_count=_numeric_citation_marker_count(sanitized_session_output),
+                            citation_marker_count=_numeric_citation_marker_count(sanitized_op_output),
                             traceable_citation_count=len(
                                 _traceable_answer_citations(internal_citations)
                             ),
                             mapped_citation_count=mapped_citation_count,
                         )
-                    canonical_citations = [*internal_citations, *external_citations]
+                    canonical_citations = [
+                        *internal_citations,
+                        *external_citations,
+                        *used_operational_citations,
+                    ]
                     if evidence_capture is not None:
                         evidence_capture.record_final_citations(internal_citations)
+                    cited_evidence_count = (
+                        len(used_operational_citations)
+                        + sum(1 for c in internal_citations if c.get("claim_level") == "claim")
+                        + sum(1 for c in external_citations if c.get("claim_level") == "claim")
+                        + sum(1 for c in used_session_citations if c.get("claim_level") == "claim")
+                    )
+                    for idx_tr in range(len(trace) - 1, -1, -1):
+                        if trace[idx_tr].get("kind") == "answer":
+                            trace[idx_tr] = {
+                                **trace[idx_tr],
+                                "count": cited_evidence_count,
+                                "verification_status": verification_meta.get("status"),
+                            }
+                            break
                     session_step = _build_session_audit_step(
                         plan_audit_trace,
                         used_session_citations=(
@@ -3201,6 +4500,7 @@ async def generate_stream(
                         "reply_to_message_id": plan.user_message_id,
                         "regenerated_from_message_id": getattr(plan, "regenerated_from_message_id", None),
                         "citations": canonical_citations,
+                        "session_citations": used_session_citations,
                         "steps": list(trace),
                         "answer_status": answer_status,
                         "no_answer_reason": no_answer_reason,
@@ -3209,19 +4509,29 @@ async def generate_stream(
                         "prompt_preview": frozen_prompt_preview,
                         "question_scope": question_scope,
                         "coarse_intent": coarse_intent,
-                        "cognitive_tier": cognitive_plan.tier,
+                        "cognitive_tier": active_cognitive_tier,
                         "degraded": overall_degraded,
                         "degraded_reason": overall_degraded_reason,
                     }
                     terminal = True
                 elif event.type in (EventType.RUN_FAILED, EventType.RUN_CANCELLED):
+                    if host_context.operational_degraded:
+                        overall_degraded = True
+                        overall_degraded_reason = (
+                            overall_degraded_reason or host_context.operational_degraded_reason or "operational_degraded"
+                        )
                     # Khi lỗi/hủy, vẫn ghi tin nhắn assistant; chế độ yêu cầu bằng chứng không lộ nội dung chưa được xác minh.
                     partial_text = "".join(partial_answer)
                     canonical_answer, internal_citations = _finalize_answer_citations(
                         partial_text,
                         citations,
                     )
-                    if host_context.search_context_called or local_grounding_required or session_grounded_scope:
+                    if (
+                        host_context.search_context_called
+                        or host_context.operational_tool_called
+                        or local_grounding_required
+                        or session_grounded_scope
+                    ):
                         canonical_answer = ""
                         internal_citations = []
                     session_step = _build_session_audit_step(plan_audit_trace)
@@ -3266,7 +4576,7 @@ async def generate_stream(
                         "prompt_preview": frozen_prompt_preview,
                         "question_scope": question_scope,
                         "coarse_intent": coarse_intent,
-                        "cognitive_tier": cognitive_plan.tier,
+                        "cognitive_tier": active_cognitive_tier,
                         "degraded": overall_degraded,
                         "degraded_reason": overall_degraded_reason,
                     }

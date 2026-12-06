@@ -146,16 +146,34 @@ services:
       SAG_KNOWLEDGE_QUEUE_CAPACITY: ${SAG_KNOWLEDGE_QUEUE_CAPACITY:-256}
       SAG_ENGINE_CACHE_SIZE: ${SAG_ENGINE_CACHE_SIZE:-16}
       SAG_ENGINE_WARMUP_COUNT: ${SAG_ENGINE_WARMUP_COUNT:-4}
+      # Operational CodeMode Plane (requires co-located DATN-BE monolith sharing /run/continuum bind-mount)
+      SAG_OPERATIONAL_PLANE_ENABLED: ${SAG_OPERATIONAL_PLANE_ENABLED:-false}
+      SAG_OPERATIONAL_IPC_TRANSPORT: ${SAG_OPERATIONAL_IPC_TRANSPORT:-uds}
+      SAG_OPERATIONAL_IPC_SOCKET_PATH: ${SAG_OPERATIONAL_IPC_SOCKET_PATH:-/run/continuum/ops.sock}
+      SAG_CODEMODE_MAX_MEMORY_MB: ${SAG_CODEMODE_MAX_MEMORY_MB:-32}
+      SAG_CODEMODE_MAX_FEED_SECONDS: ${SAG_CODEMODE_MAX_FEED_SECONDS:-2.0}
+      SAG_CODEMODE_MAX_SUSPENSIONS: ${SAG_CODEMODE_MAX_SUSPENSIONS:-20}
+      SAG_CODEMODE_MAX_OUTPUT_BYTES: ${SAG_CODEMODE_MAX_OUTPUT_BYTES:-16384}
+      SAG_CODEMODE_POOL_MAX_PROCESSES: ${SAG_CODEMODE_POOL_MAX_PROCESSES:-4}
+      SAG_CODEMODE_POOL_PRE_WARM: ${SAG_CODEMODE_POOL_PRE_WARM:-2}
+    # Shared supplementary GID matching host /run/continuum directory (0660 socket permissions)
+    group_add:
+      - "${CONTINUUM_IPC_GID:-1000}"
     volumes:
       - sagdata:/data
+      # Host bind-mount shared with co-located DATN-BE monolith (do NOT use tmpfs across compose projects)
+      - ${CONTINUUM_IPC_HOST_DIR:-/run/continuum}:/run/continuum
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${API_PORT:-8000}:8000"
     healthcheck:
       test:
         - CMD-SHELL
         - >-
-          python -c "import urllib.request,sys;
-          sys.exit(0 if urllib.request.urlopen('http://localhost:8000/api/v1/system/health').status==200 else 1)"
+          python -c "import os,urllib.request,sys;
+          ok=urllib.request.urlopen('http://localhost:8000/api/v1/system/health').status==200;
+          sock_path=os.environ.get('SAG_OPERATIONAL_IPC_SOCKET_PATH','/run/continuum/ops.sock');
+          sock_ok=(os.environ.get('SAG_OPERATIONAL_PLANE_ENABLED','false').lower()!='true') or (os.environ.get('SAG_OPERATIONAL_IPC_TRANSPORT','uds')!='uds') or (os.path.exists(sock_path) and os.access(sock_path,os.R_OK|os.W_OK));
+          sys.exit(0 if (ok and sock_ok) else 1)"
       interval: 15s
       timeout: 5s
       retries: 12

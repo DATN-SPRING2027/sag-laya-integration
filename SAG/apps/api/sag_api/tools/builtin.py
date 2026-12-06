@@ -89,9 +89,30 @@ def _register_unit_aliases(
             }
         else:
             alias = existing_alias
-            ctx.unit_alias_map[alias]["cite_n"] = idx
+            if not ctx.unit_alias_map[alias].get("cite_n"):
+                ctx.unit_alias_map[alias]["cite_n"] = idx
         aliases[uid] = alias
     return aliases
+
+
+def _preview_unit_aliases(ctx: ToolContext, sections: list[Any]) -> dict[str, str]:
+    """Compute non-mutating preview aliases for token-budget packing without polluting ctx.unit_alias_map."""
+    preview: dict[str, str] = {}
+    next_idx = ctx.next_unit_alias_index
+    for sec in sections:
+        uid = str(getattr(sec, "search_unit_id", "") or getattr(sec, "chunk_id", "") or "").strip()
+        if not uid or uid in preview:
+            continue
+        existing = next(
+            (alias for alias, info in ctx.unit_alias_map.items() if info.get("search_unit_id") == uid),
+            None,
+        )
+        if existing is not None:
+            preview[uid] = existing
+        else:
+            preview[uid] = f"u{next_idx}"
+            next_idx += 1
+    return preview
 
 
 def _resolve_unit_ref(ctx: ToolContext, raw_ref: str) -> str | None:
@@ -115,6 +136,41 @@ def _resolve_unit_ref(ctx: ToolContext, raw_ref: str) -> str | None:
     return None
 
 
+def _unit_dedup_key(sec: Any) -> tuple[str, str] | None:
+    uid = str(getattr(sec, "search_unit_id", "") or getattr(sec, "chunk_id", "") or "").strip()
+    if not uid:
+        return None
+    ver_id = str(
+        getattr(sec, "document_version_id", "") or getattr(sec, "document_id", "") or ""
+    ).strip()
+    return (ver_id, uid)
+
+
+def _record_escalation_from_turn(
+    ctx: ToolContext,
+    *,
+    sections: list[Any],
+    stats: dict[str, Any] | None,
+    evidence_status: str,
+    missing_exact_anchors: tuple[str, ...] = (),
+) -> None:
+    from sag_api.services.cognitive_router import evaluate_gear2_escalation
+
+    should_esc, reasons = evaluate_gear2_escalation(
+        sections=sections,
+        stats=stats,
+        evidence_status=evidence_status,
+        missing_exact_anchors=missing_exact_anchors,
+    )
+    if should_esc:
+        ctx.escalate_to_gear2 = True
+        merged = list(ctx.escalation_reasons)
+        for code in reasons:
+            if code not in merged:
+                merged.append(code)
+        ctx.escalation_reasons = tuple(merged)
+
+
 def _format_sections(
     sections: list,
     offset: int = 0,
@@ -122,14 +178,19 @@ def _format_sections(
     *,
     catalog_inventory: bool = False,
     unit_aliases: dict[str, str] | None = None,
+    include_propagation_clues: bool = False,
 ) -> str:
     if not sections:
         return "(Không tìm thấy tài liệu liên quan.)"
+    from sag_api.services.temporal_metadata_format import format_propagation_clue_suffix
+
     event_refs = _events_by_section(events)
     blocks = []
     for i, s in enumerate(sections, start=1 + offset):
         suffix = format_evidence_metadata_suffix(s)
         suffix_str = f" {suffix}" if suffix else ""
+        clue = format_propagation_clue_suffix(s) if include_propagation_clues else ""
+        clue_str = f" {clue}" if clue else ""
         uid = str(getattr(s, "search_unit_id", "") or getattr(s, "chunk_id", "") or "").strip()
         alias = (unit_aliases or {}).get(uid)
         ref_tag = f" [ref:{alias}]" if alias else ""
@@ -140,7 +201,7 @@ def _format_sections(
 
         title_parts = [p for p in (doc_name, sec_path or (heading if heading != doc_name else "")) if p]
         header_title = " › ".join(title_parts) if title_parts else heading
-        header_line = f"[{i}] {header_title}{page_str}{suffix_str}{ref_tag}"
+        header_line = f"[{i}] {header_title}{page_str}{suffix_str}{clue_str}{ref_tag}"
 
         key = (
             str(getattr(s, "source_config_id", "") or "").strip(),
@@ -190,7 +251,7 @@ class SearchContextTool(Tool):
                 "query": {"type": "string", "description": "Câu hỏi hoặc từ khóa cần tìm"},
                 "top_k": {
                     "type": "integer",
-                    "description": "Số kết quả cần lấy (tự động điều chỉnh 6-8 theo độ phức tạp câu hỏi nếu bỏ trống)",
+                    "description": "Số kết quả cần lấy (nên bỏ trống để hệ thống tự tối ưu 8-10 đoạn bằng chứng)",
                     "minimum": 1,
                 },
             },
@@ -214,7 +275,7 @@ class SearchContextTool(Tool):
                 str(rd.get("retrieval_mode_hint") or "") in {"multi_hop", "entity_relational"}
                 or str(rd.get("answer_shape") or "") == "multi_facet_compare"
             )
-            top_k = 8 if is_complex else 6
+            top_k = 10 if is_complex else 8
         limit = max(1, int(top_k)) if top_k is not None else None
         source_refs = {s.sag_source_config_id: {"id": s.id, "name": s.name} for s in ctx.sources}
         from sag_api.services.query_strategy_planner import plan_query
@@ -260,8 +321,20 @@ class SearchContextTool(Tool):
         if not sections:
             evidence_status = "empty" if not outcome.sections else "weak"
             no_answer_reason = "empty_evidence" if evidence_status == "empty" else "weak_evidence"
+            _record_escalation_from_turn(
+                ctx,
+                sections=[],
+                stats=outcome.stats,
+                evidence_status=evidence_status,
+            )
+            empty_msg = "(Không có đủ tài liệu có thể truy xuất để trả lời.)"
+            if ctx.run_capability and not ctx.operational_tool_called:
+                empty_msg += (
+                    " Gợi ý: Kho tài liệu không khớp câu hỏi này; hãy gọi `execute_code` để kiểm tra "
+                    "dữ liệu vận hành trực tiếp của dự án (thông tin dự án, công việc, tiến độ, thành viên, ghi chú)."
+                )
             return ToolResult(
-                content="(Không có đủ tài liệu có thể truy xuất để trả lời.)",
+                content=empty_msg,
                 citations=[],
                 search_evidence=(
                     project_search_evidence(outcome.sections, (), status=evidence_status)
@@ -296,63 +369,142 @@ class SearchContextTool(Tool):
             except Exception as exc:  # noqa: BLE001
                 log.debug("Parent-header stitching skipped (%s)", type(exc).__name__)
         offset = max(0, ctx.citation_offset)
-        unit_aliases = _register_unit_aliases(ctx, sections, offset)
+        reused_entries: list[tuple[RetrievedSection, int, str]] = []
+        fresh_candidates: list[RetrievedSection] = []
+        if unfiltered_catalog:
+            fresh_candidates = list(sections)
+        else:
+            for sec in sections:
+                dedup_key = _unit_dedup_key(sec)
+                if dedup_key is not None and dedup_key in ctx.seen_unit_citations:
+                    orig_n, orig_alias = ctx.seen_unit_citations[dedup_key]
+                    reused_entries.append((sec, orig_n, orig_alias))
+                else:
+                    fresh_candidates.append(sec)
 
-        def render(candidate_sections: list[RetrievedSection]) -> str:
-            return _format_sections(
-                candidate_sections,
-                offset,
-                catalog_inventory=unfiltered_catalog,
-                unit_aliases=unit_aliases,
-            )
+        packed_missing_anchors: tuple[str, ...] = ()
+        packed_status = "sufficient"
+        packed_tokens = 0
+        fresh_rendered = ""
+        if fresh_candidates:
+            preview_aliases = _preview_unit_aliases(ctx, fresh_candidates)
 
-        packed = build_tool_evidence_pack(
-            sections,
-            query="" if unfiltered_catalog else query,
-            render=render,
-            context_budget_tokens=ctx.evidence_token_budget,
-            soft_anchors=True,
-        )
-        if packed.status != "sufficient":
-            return ToolResult(
-                content=packed.content,
-                citations=[],
-                search_evidence=(
-                    project_search_evidence(outcome.sections, (), status=packed.status)
-                    if ctx.capture_search_evidence
-                    else None
-                ),
-                data={
-                    "sections": [],
-                    "section_count": 0,
-                    "evidence_status": packed.status,
-                    "no_answer_reason": packed.no_answer_reason,
-                    "context_tokens": packed.token_estimate,
-                    "lexical_count": int(outcome.stats.get("lexical_candidates") or 0),
-                    "filtered_count": int(outcome.stats.get("filtered_irrelevant") or 0),
-                    "candidate_count": int(outcome.stats.get("candidates") or len(sections)),
-                    "routing": routing_trace,
-                    "event_count": 0,
-                    "event_candidates": 0,
-                    "_graph": SourceGraphInfo(),
-                },
+            def render_preview(candidate_sections: list[RetrievedSection]) -> str:
+                return _format_sections(
+                    candidate_sections,
+                    offset,
+                    catalog_inventory=unfiltered_catalog,
+                    unit_aliases=preview_aliases,
+                    include_propagation_clues=not unfiltered_catalog,
+                )
+
+            packed = build_tool_evidence_pack(
+                fresh_candidates,
+                query="" if unfiltered_catalog else query,
+                render=render_preview,
+                context_budget_tokens=ctx.evidence_token_budget,
+                soft_anchors=True,
             )
-        sections = packed.sections
-        citations = build_citations(sections, source_refs)
+            if packed.status != "sufficient" and not reused_entries:
+                _record_escalation_from_turn(
+                    ctx,
+                    sections=[],
+                    stats=outcome.stats,
+                    evidence_status=packed.status,
+                    missing_exact_anchors=packed.missing_exact_anchors,
+                )
+                return ToolResult(
+                    content=packed.content,
+                    citations=[],
+                    search_evidence=(
+                        project_search_evidence(outcome.sections, (), status=packed.status)
+                        if ctx.capture_search_evidence
+                        else None
+                    ),
+                    data={
+                        "sections": [],
+                        "section_count": 0,
+                        "evidence_status": packed.status,
+                        "no_answer_reason": packed.no_answer_reason,
+                        "context_tokens": packed.token_estimate,
+                        "lexical_count": int(outcome.stats.get("lexical_candidates") or 0),
+                        "filtered_count": int(outcome.stats.get("filtered_irrelevant") or 0),
+                        "candidate_count": int(outcome.stats.get("candidates") or len(sections)),
+                        "routing": routing_trace,
+                        "event_count": 0,
+                        "event_candidates": 0,
+                        "_graph": SourceGraphInfo(),
+                    },
+                )
+            if packed.status == "sufficient":
+                fresh_sections = list(packed.sections)
+                unit_aliases = _register_unit_aliases(ctx, fresh_sections, offset)
+                fresh_rendered = _format_sections(
+                    fresh_sections,
+                    offset,
+                    catalog_inventory=unfiltered_catalog,
+                    unit_aliases=unit_aliases,
+                    include_propagation_clues=not unfiltered_catalog,
+                )
+                packed_missing_anchors = packed.missing_exact_anchors
+                packed_status = packed.status
+                packed_tokens = packed.token_estimate
+                if not unfiltered_catalog:
+                    for idx_sec, sec in enumerate(fresh_sections, start=1 + offset):
+                        uid = str(
+                            getattr(sec, "search_unit_id", "") or getattr(sec, "chunk_id", "") or ""
+                        ).strip()
+                        alias = unit_aliases.get(uid, "")
+                        dedup_key = _unit_dedup_key(sec)
+                        if dedup_key is not None:
+                            ctx.seen_unit_citations[dedup_key] = (idx_sec, alias)
+                ctx.citation_offset = max(ctx.citation_offset, offset + len(fresh_sections))
+            else:
+                fresh_sections = []
+        else:
+            fresh_sections = []
+
+        all_turn_sections = [sec for sec, _, _ in reused_entries] + fresh_sections
+        citations = build_citations(fresh_sections, source_refs) if fresh_sections else []
         for c in citations:
             c["n"] = c["n"] + offset
-        rendered_content = packed.content
+
+        stub_lines = [
+            (
+                f"[{orig_n}] "
+                f"{str(getattr(sec, 'document_name', '') or getattr(sec, 'heading', '') or 'Tài liệu').strip()} "
+                f"— đã nạp ở trên, giữ mã [{orig_n}]"
+                f"{f' / ref:{orig_alias}' if orig_alias else ''}"
+            )
+            for sec, orig_n, orig_alias in reused_entries
+        ]
+        if stub_lines and fresh_rendered:
+            rendered_content = "\n".join(stub_lines) + "\n\n" + fresh_rendered
+        elif stub_lines:
+            rendered_content = "\n".join(stub_lines)
+        else:
+            rendered_content = fresh_rendered
+
+        if not unfiltered_catalog:
+            _record_escalation_from_turn(
+                ctx,
+                sections=all_turn_sections,
+                stats=outcome.stats,
+                evidence_status=packed_status,
+                missing_exact_anchors=packed_missing_anchors,
+            )
+
         if unfiltered_catalog:
-            unique_ids = {s.document_id for s in sections if s.document_id}
+            unique_ids = {s.document_id for s in fresh_sections if s.document_id}
             ready_total = int(
                 outcome.stats.get("ready_documents")
                 or outcome.stats.get("ready_versions")
                 or len(unique_ids)
             )
-            unique_packed_docs = len({s.document_id or s.document_name for s in sections})
+            unique_packed_docs = len({s.document_id or s.document_name for s in fresh_sections})
             manifest_lines: list[str] = []
             seen_docs: set[str] = set()
-            for idx, sec in enumerate(sections, start=1 + offset):
+            for idx, sec in enumerate(fresh_sections, start=1 + offset):
                 doc_key = str(sec.document_id or sec.document_name or idx)
                 if doc_key in seen_docs:
                     continue
@@ -374,12 +526,12 @@ class SearchContextTool(Tool):
                     str(getattr(s, "conflict_status", "") or "").strip().upper()
                     in {"ACTIVE_CONFLICT", "SUPERSEDED_BY_UNIT"}
                     or bool(getattr(s, "is_superseded", False))
-                    for s in sections
+                    for s in all_turn_sections
                 )
                 or len(
                     {
                         s.authority_tier
-                        for s in sections
+                        for s in all_turn_sections
                         if isinstance(getattr(s, "authority_tier", None), int)
                         and not isinstance(getattr(s, "authority_tier", None), bool)
                     }
@@ -395,9 +547,9 @@ class SearchContextTool(Tool):
                 else ""
             )
             missing_anchor_note = (
-                f" Lưu ý: cụm từ chính xác {', '.join(packed.missing_exact_anchors)} không xuất hiện nguyên văn; "
+                f" Lưu ý: cụm từ chính xác {', '.join(packed_missing_anchors)} không xuất hiện nguyên văn; "
                 "hãy kiểm tra cách diễn đạt tương đương trong bằng chứng bên dưới."
-                if packed.missing_exact_anchors
+                if packed_missing_anchors
                 else ""
             )
             rendered_content = (
@@ -411,15 +563,16 @@ class SearchContextTool(Tool):
             content=rendered_content,
             citations=citations,
             search_evidence=(
-                project_search_evidence(outcome.sections, citations, status=packed.status)
+                project_search_evidence(outcome.sections, citations, status=packed_status)
                 if ctx.capture_search_evidence
                 else None
             ),
             data={
-                "sections": sections,
-                "section_count": len(sections),
-                "evidence_status": packed.status,
-                "context_tokens": packed.token_estimate,
+                "sections": fresh_sections,
+                "reused_citation_numbers": [orig_n for _, orig_n, _ in reused_entries],
+                "section_count": len(all_turn_sections),
+                "evidence_status": packed_status,
+                "context_tokens": packed_tokens,
                 "lexical_count": int(outcome.stats.get("lexical_candidates") or 0),
                 "filtered_count": int(outcome.stats.get("filtered_irrelevant") or 0),
                 "candidate_count": int(outcome.stats.get("candidates") or len(sections)),

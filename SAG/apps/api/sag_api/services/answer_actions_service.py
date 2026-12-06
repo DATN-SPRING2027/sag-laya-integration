@@ -49,6 +49,7 @@ from sag_api.schemas.answer_actions import (
 from sag_api.services.agent_domain import (
     MAX_LINEAGE_DEPTH,
     AskPlan,
+    _message_operational_project_ids,
     _message_source_ids,
     _next_monotonic_utc_now,
     _reject_json_constant,
@@ -206,8 +207,17 @@ async def _verify_evidence_document_provenance(
     path = _path | {message_id}
     tenant_id = (principal.tenant_id or principal.organization_id or "").strip()
     allowed_projects = principal.allowed_project_ids
+    allowed_projects_norm = {
+        str(pid).strip().lower() for pid in allowed_projects if isinstance(pid, str) and pid.strip()
+    }
     allowed_partitions = principal.allowed_partition_ids
     if not tenant_id or not allowed_projects:
+        return False
+
+    has_op_ev, op_project_ids = _message_operational_project_ids(message)
+    if has_op_ev and (
+        op_project_ids is None or not op_project_ids.issubset(allowed_projects_norm)
+    ):
         return False
 
     evidence_items: list[Any] = []
@@ -437,6 +447,18 @@ async def _verify_evidence_document_provenance(
 
         if (
             item.get("kind") == "external"
+            and not src_id
+            and not doc_id
+            and not ver_id
+            and not chunk_id
+        ):
+            continue
+
+        if (
+            item.get("provenance") == "operational_live"
+            and isinstance(item.get("ref"), str)
+            and item["ref"].upper().startswith("R")
+            and item["ref"][1:].isdigit()
             and not src_id
             and not doc_id
             and not ver_id
@@ -1244,6 +1266,67 @@ async def prepare_regenerate(
     plan.session_audit_trace = audit_trace
     plan.route_decision = route_decision
     plan.session_citations = session_citations
+    plan.read_only_regeneration = True
+
+    # Extract any prior operational write receipt from the regenerated answer (or its
+    # original sibling for the same question) so "Try again" rewrites cleanly from the
+    # original receipt without re-executing mutations.
+    allowed_projects_norm = {
+        str(pid).strip().lower()
+        for pid in (principal.allowed_project_ids or ())
+        if isinstance(pid, str) and pid.strip()
+    }
+    candidate_messages: list[Message] = [target]
+    sibling_rows = await session.execute(
+        select(Message)
+        .where(
+            Message.thread_id == thread.id,
+            Message.role == MessageRole.ASSISTANT,
+            Message.reply_to_message_id == question.id,
+            Message.id != target.id,
+        )
+        .order_by(Message.created_at.asc(), Message.id.asc())
+        .limit(8)
+    )
+    candidate_messages.extend(sibling_rows.scalars().all())
+    for cand in candidate_messages:
+        has_op, cand_pids = _message_operational_project_ids(cand)
+        if has_op and (cand_pids is None or not cand_pids.issubset(allowed_projects_norm)):
+            continue
+        cand_steps = getattr(cand, "steps", None)
+        if not isinstance(cand_steps, list):
+            continue
+        for step in cand_steps:
+            if not isinstance(step, dict):
+                continue
+            kind = step.get("kind")
+            if kind == "operational_write_receipt" and isinstance(step.get("writes"), list) and step["writes"]:
+                plan.prior_operational_receipt = {
+                    "kind": "operational_write_receipt",
+                    "writes": list(step["writes"]),
+                    "project_ids": sorted(cand_pids) if cand_pids else [],
+                    "operational_scope": step.get("operational_scope") or "project",
+                }
+                break
+            if kind == "operational_proposal" and step.get("status") in {
+                "committed",
+                "cancelled",
+                "expired",
+                "pending",
+            }:
+                plan.prior_operational_receipt = {
+                    "kind": "operational_proposal",
+                    "proposal_id": step.get("proposal_id"),
+                    "status": step.get("status"),
+                    "summary": step.get("summary") or "",
+                    "results": list(step.get("results") or []),
+                    "writes": list(step.get("writes") or []),
+                    "project_ids": sorted(cand_pids) if cand_pids else [],
+                    "operational_scope": step.get("operational_scope") or "project",
+                }
+                break
+        if plan.prior_operational_receipt is not None:
+            break
     return plan
 
 
