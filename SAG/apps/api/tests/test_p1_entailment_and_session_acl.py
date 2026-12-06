@@ -15,8 +15,8 @@ from sag_agent import EventType
 from sag_api.core.config import settings
 from sag_api.core.principal_assertion import VerifiedPrincipal
 from sag_api.db.base import Base
-from sag_api.db.models import Message, Source, SourceProjectMapping, Thread
-from sag_api.enums import MessageRole, MessageStatus
+from sag_api.db.models import Document, DocumentVersion, Message, Source, SourceProjectMapping, Thread
+from sag_api.enums import DocumentStatus, MessageRole, MessageStatus
 from sag_api.services import agent_service
 from sag_api.services.agent_domain import AskPlan
 from sag_api.services.session_context import runtime as sc_runtime
@@ -760,6 +760,30 @@ async def test_hidden_scope_placeholder_excludes_paired_user_turn(monkeypatch):
                 ),
             ]
         )
+        session.add(
+            Document(
+                id="doc-ok",
+                source_id="src-ok",
+                tenant_id="tenant-a",
+                project_id="proj-alpha",
+                filename="allowed.md",
+                storage_path="allowed.md",
+                status=DocumentStatus.READY,
+                is_active=True,
+            )
+        )
+        await session.flush()
+        session.add(
+            DocumentVersion(
+                id="ver-ok",
+                document_id="doc-ok",
+                version_no=1,
+                file_hash="hash-ok",
+                status="READY",
+                search_status="SEARCH_READY",
+                metadata_json={"security_partition_id": "partition-a"},
+            )
+        )
         thread = Thread(id="thread-probe8c", agent_id="agent-1", owner_key="owner-1")
         session.add(thread)
         await session.flush()
@@ -922,6 +946,30 @@ async def test_hidden_scope_placeholder_assistant_excludes_paired_user_turn(monk
                     approval_ref="ref",
                 ),
             ]
+        )
+        session.add(
+            Document(
+                id="doc-pub",
+                source_id="src-public",
+                tenant_id="tenant-a",
+                project_id="proj-public",
+                filename="public.md",
+                storage_path="public.md",
+                status=DocumentStatus.READY,
+                is_active=True,
+            )
+        )
+        await session.flush()
+        session.add(
+            DocumentVersion(
+                id="ver-pub",
+                document_id="doc-pub",
+                version_no=1,
+                file_hash="hash-pub",
+                status="READY",
+                search_status="SEARCH_READY",
+                metadata_json={"security_partition_id": "partition-a"},
+            )
         )
         thread = Thread(id="thread-probe8c", agent_id="agent-1", owner_key="owner-1")
         session.add(thread)

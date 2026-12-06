@@ -295,16 +295,51 @@ def _degraded_decision(query: str, reason: str, *, latency_ms: float = 0.0) -> U
     )
 
 
+_SESSION_EVIDENCE_HEADER_PREFIX = "[Session Memory Evidence"
+
+
+def _strip_session_evidence_envelope(raw: str) -> str:
+    stripped = raw.strip()
+    if not stripped.startswith(_SESSION_EVIDENCE_HEADER_PREFIX):
+        return " ".join(stripped.split())
+
+    body = stripped
+    newline_idx = stripped.find("\n")
+    if newline_idx != -1:
+        body = stripped[newline_idx + 1 :].strip()
+    else:
+        brace_idx = stripped.find("{")
+        if brace_idx != -1:
+            body = stripped[brace_idx:].strip()
+
+    if body.startswith("{"):
+        try:
+            payload = json.loads(body)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            payload = None
+        if isinstance(payload, Mapping):
+            raw_items = payload.get("evidence_items")
+            if isinstance(raw_items, list):
+                utterances = [
+                    " ".join(str(item.get("text") or "").split())
+                    for item in raw_items
+                    if isinstance(item, Mapping) and str(item.get("text") or "").strip()
+                ]
+                if utterances:
+                    return " | ".join(utterances)
+    return " ".join(body.split())
+
+
 def _extract_turn_text(content: Any) -> str:
     if isinstance(content, str):
-        return " ".join(content.split())
+        return _strip_session_evidence_envelope(content)
     if isinstance(content, Sequence) and not isinstance(content, (bytes, bytearray)):
         parts = [
             str(item.get("text") or "")
             for item in content
             if isinstance(item, Mapping) and item.get("type") == "text"
         ]
-        return " ".join(" ".join(parts).split())
+        return _strip_session_evidence_envelope("\n".join(parts))
     return ""
 
 
@@ -516,7 +551,7 @@ def _cache_key(
     prior_sig = [
         (
             str(turn.get("role") or ""),
-            _extract_turn_text(turn.get("content"))[:200],
+            hashlib.sha256(_extract_turn_text(turn.get("content")).encode("utf-8")).hexdigest(),
         )
         for turn in (prior_turns or ())[-4:]
         if isinstance(turn, Mapping)

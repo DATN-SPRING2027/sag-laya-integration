@@ -429,25 +429,32 @@ async def test_meeting_javis_private_profile_prior_turns_roster_and_fast_operati
     assert priv_plan.meeting_title == "Họp Sprint Kỳ 8"
     assert priv_plan.meeting_participants == ["Development Project Leader", "Trần Minh"]
     assert priv_plan.route_decision is not None
-    assert priv_plan.route_decision["question_scope"] == "application"
-    assert priv_plan.route_decision["coarse_intent"] == "COMMAND"
+    assert priv_plan.route_decision["question_scope"] == "project"
+    assert priv_plan.route_decision["coarse_intent"] == "KNOWLEDGE"
+    assert priv_plan.route_decision["memory_scope"] == "hybrid_both"
+    assert priv_plan.route_decision["reason_codes"] == ["MEETING_FAST_HYBRID"]
     # Ephemeral prior turn is present in message history so follow-up pronouns work
     joined_msgs = json.dumps(priv_plan.messages, ensure_ascii=False)
     assert "Dự án hiện có 2 task [R1]." in joined_msgs
 
     en_plan = captured_plans[1]
     assert en_plan.route_decision is not None
-    assert en_plan.route_decision["question_scope"] == "application"
+    assert en_plan.route_decision["question_scope"] == "project"
+    assert en_plan.route_decision["memory_scope"] == "project_documents"
+    assert en_plan.route_decision["reason_codes"] == ["MEETING_FAST_HYBRID"]
 
-    # Colloquial STT-misheard Vietnamese query ("việc nào đang chế" for "trễ") must route operational, not RAG abstention!
+    # Colloquial STT-misheard Vietnamese query ("việc nào đang chế" for "trễ") enters unified hybrid workspace plane
+    # so both execute_code and search_context remain available without brittle keyword regex blindfolding!
     from sag_api.api.v1.meeting_javis import _fast_meeting_route_decision
 
     stt_route = _fast_meeting_route_decision(
         "Javis ơi, hiện tại trong dự án có việc nào đang chế hay không?",
         has_session_context=False,
     )
-    assert stt_route["question_scope"] == "application"
-    assert stt_route["reason_codes"] == ["MEETING_FAST_OPERATIONAL"]
+    assert stt_route["question_scope"] == "project"
+    assert stt_route["coarse_intent"] == "KNOWLEDGE"
+    assert stt_route["memory_scope"] == "project_documents"
+    assert stt_route["reason_codes"] == ["MEETING_FAST_HYBRID"]
 
     # Open-ended & analytical questions enter unified project hybrid plane (`project` + `hybrid_both`) without regex gating
     for analytical_q in (

@@ -46,9 +46,9 @@ _MAX_DM_LLM_TIMEOUT_MS = 40_000
 _OPEN_THINK = "<think>"
 _CLOSE_THINK = "</think>"
 _INLINE_M_DIGITS_RE = re.compile(r"\[M(\d+)\]")
-_INLINE_M_BRACKET_RE = re.compile(r"\[M[^\]]*\]")
+_INLINE_M_BRACKET_RE = re.compile(r"\[M\d+(?:\s*[,;،-]\s*M\d+)*\]")
 _INLINE_MULTI_M_BRACKET_RE = re.compile(r"\[((?:M[1-9]\d*)(?:\s*,\s*M[1-9]\d*)+)\]")
-_INLINE_LOWER_M_DIGITS_RE = re.compile(r"\[m\d+\]")
+_INLINE_LOWER_M_DIGITS_RE = re.compile(r"(?<!\w)\[m\d+\]")
 _INLINE_PAREN_ENUM_RE = re.compile(r"(?:^|(?<=[:.;!?])\s+|\s+)\((\d{1,2})\)\s+")
 _ASCII_WORD_RE = re.compile(r"[a-z]+")
 _VIETNAMESE_DIACRITIC_RE = re.compile(
@@ -684,7 +684,6 @@ def _parse_and_validate_llm_output(
             coverage_note,
         )
 
-    _validate_inline_citations(answer_text, valid_ref_ids)
     return (
         "INSUFFICIENT_EVIDENCE",
         _deterministic_insufficient_copy(is_english),

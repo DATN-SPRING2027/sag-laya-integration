@@ -1104,6 +1104,31 @@ def _message_has_verifiable_evidence(message: Message) -> bool:
     return False
 
 
+def _has_explicit_document_or_session_ref(message: Message) -> bool:
+    """Return True when any citation or step carries document/version/chunk or session provenance."""
+    citations = message.citations if isinstance(message.citations, list) else []
+    for c in citations:
+        if not isinstance(c, dict):
+            return True
+        if c.get("document_id") or c.get("document_version_id") or c.get("chunk_id"):
+            return True
+    steps = getattr(message, "steps", None)
+    if isinstance(steps, list):
+        for s in steps:
+            if not isinstance(s, dict):
+                return True
+            if s.get("kind") == "session_context" or "session_citations" in s:
+                return True
+            details = s.get("details")
+            if isinstance(details, dict) and isinstance(details.get("matches"), list):
+                for m in details["matches"]:
+                    if not isinstance(m, dict):
+                        return True
+                    if m.get("document_id") or m.get("document_version_id") or m.get("chunk_id"):
+                        return True
+    return False
+
+
 async def filter_messages_for_scope(
     session: AsyncSession,
     messages: list[Message],
@@ -1156,14 +1181,10 @@ async def filter_messages_for_scope(
             ):
                 can_read = False
         if can_read and _message_has_verifiable_evidence(message):
-            has_version_or_step_ref = any(
-                isinstance(c, dict) and (c.get("document_version_id") or c.get("chunk_id"))
-                for c in (message.citations if isinstance(message.citations, list) else [])
-            ) or any(
-                isinstance(s, dict) and (s.get("kind") == "session_context" or "session_citations" in s)
-                for s in (getattr(message, "steps", None) if isinstance(getattr(message, "steps", None), list) else [])
-            )
-            if has_version_or_step_ref or bool(cited_source_ids & sources_with_docs):
+            # Real document-backed citations (document_id / document_version_id / chunk_id) or
+            # session-context provenance MUST always verify live document status even when every
+            # Document row in that source has been deleted (leaving `sources_with_docs` empty).
+            if _has_explicit_document_or_session_ref(message) or bool(cited_source_ids & sources_with_docs):
                 can_read = await _verify_evidence_document_provenance(
                     session,
                     message=message,
@@ -1274,9 +1295,22 @@ async def compress_history(history: list[dict[str, str]], *, llm=None, budget_to
         return recent
 
     if llm is not None and getattr(llm, "configured", False):
-        transcript = "\n".join(
+        max_chars = max(1000, int(getattr(settings, "history_compress_max_chars", 12000)))
+        lines = [
             f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['content']}" for m in older
-        )[:12000]
+        ]
+        selected_rev: list[str] = []
+        used_chars = 0
+        for line in reversed(lines):
+            sep = 1 if selected_rev else 0
+            if used_chars + sep + len(line) <= max_chars:
+                selected_rev.append(line)
+                used_chars += sep + len(line)
+            else:
+                if not selected_rev:
+                    selected_rev.append(line[-max_chars:])
+                break
+        transcript = "\n".join(reversed(selected_rev))
         try:
             summary = await llm.complete(
                 [
@@ -1291,12 +1325,21 @@ async def compress_history(history: list[dict[str, str]], *, llm=None, budget_to
                     {"role": "user", "content": transcript},
                 ]
             )
-            return [
-                {"role": "user", "content": f"(Summary of earlier conversation for reference)\n{summary.strip()}"},
-                *recent,
-            ]
-        except Exception:  # noqa: BLE001
-            pass
+            cleaned_summary = str(summary or "").strip()
+            if cleaned_summary:
+                return [
+                    {"role": "user", "content": f"[Conversation History Summary]\n{cleaned_summary}"},
+                    *recent,
+                ]
+            _log.warning(
+                "compress_history LLM summarization returned empty output; falling back to tail trim"
+            )
+        except Exception as exc:  # noqa: BLE001
+            _log.warning(
+                "compress_history LLM summarization failed (%s: %s); falling back to tail trim",
+                type(exc).__name__,
+                exc,
+            )
 
     # 兜底：从最近往前装，装满预算为止
     trimmed: list[dict[str, str]] = []

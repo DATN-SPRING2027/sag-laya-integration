@@ -805,12 +805,20 @@ async def prepare_session_context_for_ask(
         for t in index.turns
         if t.turn_id in allowed_turn_ids and t.role in {"user", "assistant"} and t.content
     ]
+    if requested_source_ids is not None:
+        resolved_has_sources = bool(requested_source_ids)
+    else:
+        from sag_api.services.source_service import search_source_candidates
+
+        resolved_has_sources = bool(
+            await search_source_candidates(session, principal=principal)
+        )
     decision = (
         await route_query_async(
             query,
             prior_turns=prior_turns_payload or None,
             has_thread_history=bool(allowed_turn_ids),
-            has_sources=(requested_source_ids is None or bool(requested_source_ids)),
+            has_sources=resolved_has_sources,
             web_enabled=web_enabled,
             scoped=bool(requested_source_ids),
             context=route_ctx,

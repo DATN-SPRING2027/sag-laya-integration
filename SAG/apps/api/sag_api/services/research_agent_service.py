@@ -18,6 +18,7 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sag_api.connectors.web import extract_web_markdown, extract_web_title
+from sag_api.core.config import settings
 from sag_api.core.logging import get_logger
 from sag_api.db.models import (
     DocumentVersion,
@@ -143,8 +144,9 @@ async def fetch_url_bounded(
                                 redirect_disallowed = True
                                 break
                             hop_count += 1
-                            if hop_count > MAX_REDIRECT_HOPS:
-                                last_error = f"Exceeded maximum redirect hops ({MAX_REDIRECT_HOPS})"
+                            max_hops = max(0, int(getattr(settings, "research_max_redirect_hops", MAX_REDIRECT_HOPS)))
+                            if hop_count > max_hops:
+                                last_error = f"Exceeded maximum redirect hops ({max_hops})"
                                 redirect_disallowed = True
                                 break
                             current_url = normalize_url(urljoin(current_url, location))
@@ -542,7 +544,8 @@ async def run_bounded_research_flow(
     candidate_urls: Sequence[str] = (),
     policy: ResearchPolicy | None = None,
     budget: ResearchBudget | None = None,
-    min_priority: float = DEFAULT_MIN_PRIORITY,
+    min_priority: float | None = None,
+    max_gap_candidates: int | None = None,
     phrase_adapter: PhraseAdapter | None = None,
     fetch_adapter: FetchAdapter | None = None,
     job_queue: JobQueue | None = None,
@@ -550,32 +553,65 @@ async def run_bounded_research_flow(
     tree_config: TreeBuildConfig | None = None,
 ) -> tuple[ResearchTask | None, list[FetchOutcome], IncrementalTreeUpdateResult | None]:
     """Run bounded research through ingestion; indexing publishes real SearchUnits and tree updates."""
+    resolved_min_priority = (
+        float(min_priority)
+        if min_priority is not None
+        else float(getattr(settings, "research_default_min_priority", DEFAULT_MIN_PRIORITY))
+    )
+    candidate_limit = max(
+        1,
+        int(
+            max_gap_candidates
+            if max_gap_candidates is not None
+            else getattr(settings, "research_max_gap_candidates", 5)
+        ),
+    )
     eligible_gaps = await detect_eligible_gaps(
         session,
         tenant_id=tenant_id,
         project_id=project_id,
         security_partition_id=security_partition_id,
         tree_version=tree_version,
-        min_priority=min_priority,
-        limit=1,
+        min_priority=resolved_min_priority,
+        limit=candidate_limit,
     )
     if not eligible_gaps:
         return None, [], None
 
-    gap, _ = eligible_gaps[0]
+    selected_gap = None
+    question: KnowledgeGapQuestion | None = None
+    skipped_gaps: list[dict[str, str]] = []
+    for gap, _ in eligible_gaps:
+        try:
+            # Generate or reuse grounded question from Phase 9
+            question = await generate_question_for_gap(
+                session,
+                gap.id,
+                phrase=phrase_adapter,
+            )
+        except ValueError as exc:
+            log.warning(
+                "Skipping research gap %s after grounded question generation failed (%s)",
+                gap.id,
+                exc,
+            )
+            skipped_gaps.append({"gap_id": gap.id, "reason": str(exc)})
+            continue
+        if question is None:
+            q_stmt = select(KnowledgeGapQuestion).where(KnowledgeGapQuestion.gap_id == gap.id)
+            question = (await session.execute(q_stmt)).scalars().first()
+        selected_gap = gap
+        break
 
-    # Generate or reuse grounded question from Phase 9
-    question = await generate_question_for_gap(
-        session,
-        gap.id,
-        phrase=phrase_adapter,
-    )
-    if question is None:
-        q_stmt = select(KnowledgeGapQuestion).where(KnowledgeGapQuestion.gap_id == gap.id)
-        question = (await session.execute(q_stmt)).scalars().first()
+    if selected_gap is None:
+        log.warning(
+            "Bounded research run skipped all %d eligible gap(s) due to question generation errors",
+            len(skipped_gaps),
+        )
+        return None, [], None
 
     plan = plan_research_task(
-        gap,
+        selected_gap,
         question,
         tenant_id=tenant_id,
         project_id=project_id,
@@ -587,6 +623,13 @@ async def run_bounded_research_flow(
     )
 
     task, _ = await create_or_get_research_task(session, plan)
+    if skipped_gaps:
+        task.execution_json = {
+            **(task.execution_json or {}),
+            "degraded": True,
+            "skipped_gaps": skipped_gaps,
+        }
+        await session.flush()
     task, outcomes = await execute_research_task(
         session,
         task.id,

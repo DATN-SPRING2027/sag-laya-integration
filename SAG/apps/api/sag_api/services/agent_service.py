@@ -336,10 +336,140 @@ _VI_DIACRITIC_RE = re.compile(
     re.IGNORECASE,
 )
 _VI_WORD_CUE_RE = re.compile(
-    r"\b(?:xin\s+chao|giup|kiem\s+tra|du\s+an|cong\s+viec|nhiem\s+vu|bao\s+cao|"
-    r"thong\s+bao|tien\s+do|thanh\s+vien|tao|them|sua|hien\s+tai|cho\s+toi|cua\s+toi)\b",
+    r"\b(?:xin\s+chao|kiem\s+tra|du\s+an|cong\s+viec|nhiem\s+vu|bao\s+cao|"
+    r"thong\s+bao|tien\s+do|thanh\s+vien|hien\s+tai|cho\s+toi|cua\s+toi|"
+    r"co\s+gi|xem\s+co|gi\s+moi|tuan\s+nay|hom\s+nay|hom\s+qua|lam\s+gi|lam\s+di|"
+    r"giup\s+minh|giup\s+toi|bao\s+nhieu|the\s+nao|ra\s+sao|khi\s+nao|o\s+dau|"
+    r"chua\s+xong|qua\s+han|bi\s+ket|khong\s+co|co\s+khong|moi\s+khong|duoc\s+khong|"
+    r"ban\s+giao|tai\s+lieu|quy\s+dinh|ke\s+hoach|uu\s+tien|trang\s+thai)\b",
     re.IGNORECASE,
 )
+_VI_STRONG_ASCII_WORDS = frozenset(
+    {
+        "khong",
+        "duoc",
+        "nhung",
+        "chua",
+        "dang",
+        "phai",
+        "hoac",
+        "trong",
+        "cua",
+        "voi",
+        "minh",
+        "nhe",
+        "nha",
+        "xem",
+        "giup",
+        "kiem",
+        "nhiem",
+        "thong",
+        "tien",
+        "thanh",
+        "vien",
+        "hien",
+        "tuan",
+        "ngay",
+        "thang",
+        "chot",
+        "luon",
+        "sua",
+        "tao",
+        "them",
+        "nguoi",
+        "chuyen",
+        "cuoc",
+        "hop",
+        "nay",
+        "moi",
+        "cho",
+        "viec",
+        "duyet",
+        "huy",
+    }
+)
+_VI_WEAK_ASCII_WORDS = frozenset(
+    {
+        "co",
+        "gi",
+        "lam",
+        "ban",
+        "anh",
+        "chi",
+        "em",
+        "da",
+        "se",
+        "can",
+        "nen",
+        "de",
+        "ve",
+        "cac",
+        "di",
+        "xong",
+    }
+)
+_EN_MEETING_HINT_WORDS = frozenset(
+    {
+        "the",
+        "is",
+        "are",
+        "was",
+        "were",
+        "what",
+        "when",
+        "where",
+        "who",
+        "why",
+        "how",
+        "which",
+        "this",
+        "that",
+        "these",
+        "those",
+        "with",
+        "from",
+        "for",
+        "about",
+        "have",
+        "has",
+        "had",
+        "will",
+        "would",
+        "should",
+        "could",
+        "can",
+        "please",
+        "show",
+        "list",
+        "summary",
+        "summarize",
+        "status",
+        "tasks",
+        "project",
+        "create",
+        "update",
+        "check",
+        "all",
+        "any",
+        "our",
+        "your",
+        "my",
+        "we",
+        "you",
+        "they",
+        "there",
+        "their",
+        "today",
+        "tomorrow",
+        "yesterday",
+        "between",
+        "current",
+        "open",
+        "blocked",
+        "overdue",
+    }
+)
+_ASCII_TOKEN_RE = re.compile(r"[a-z]+")
 _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 
 
@@ -354,6 +484,11 @@ def _meeting_or_default_no_answer_text(
             return (
                 "I couldn't find matching project data for that just yet — "
                 "could you clarify which task, sprint, or doc you'd like me to check?"
+            )
+        if lang == "zh":
+            return (
+                "我目前还没有找到与该问题匹配的项目数据 — "
+                "请说明您希望我查看哪个任务、冲刺或文档？"
             )
         return (
             "Mình chưa tìm thấy dữ liệu khớp với ý bạn vừa hỏi — "
@@ -370,6 +505,15 @@ def detect_meeting_response_language(query: str | None) -> Literal["vi", "en", "
         return "zh"
     if _VI_DIACRITIC_RE.search(text) or _VI_WORD_CUE_RE.search(text):
         return "vi"
+    words = _ASCII_TOKEN_RE.findall(text.lower())
+    if words:
+        vi_strong = sum(1 for w in words if w in _VI_STRONG_ASCII_WORDS)
+        vi_weak = sum(1 for w in words if w in _VI_WEAK_ASCII_WORDS)
+        en_hits = sum(1 for w in words if w in _EN_MEETING_HINT_WORDS)
+        if vi_strong >= 1 and (vi_strong * 2 + vi_weak) >= en_hits:
+            return "vi"
+        if vi_weak >= 2 and vi_weak > en_hits:
+            return "vi"
     if re.search(r"[A-Za-z]{2,}", text):
         return "en"
     return "vi"
@@ -411,6 +555,18 @@ def build_meeting_voice_scene_note(
             "with concise `- **...**:` points on the side panel grounded strictly in `[R#]`/`[1]`/`[S#]` "
             "(no `###` headings, and NEVER expose raw 24-hex ObjectIds)."
         )
+    if lang == "zh":
+        return (
+            "[Meeting Voice Channel — 中文会议语音协同模式]"
+            f"{room_meta} "
+            "你是 Javis，正在 Continuum 实时项目会议中协助团队的高级项目经理/技术负责人 AI 伙伴。"
+            "请严格使用自然流畅的中文回答。"
+            "输入可能来自语音转写（STT），请结合项目上下文理解同音或近音词。"
+            "双通道输出：开头先用 1 段简洁口语（最多 2-4 句短句）直接给出核心结论——语音播报仅朗读该首段。"
+            "若仅为快速查询或确认，说完首段即可结束；若涉及总览、风险、瓶颈或优先级分析，"
+            "请在首段后使用 `- **...**:` 列表补充要点（不要使用 `###` 标题），严格保留 `[R1]`/`[1]`/`[S1]` 引用，"
+            "绝不暴露 24 位十六进制 ObjectId。"
+        )
     return (
         "[Meeting Voice Channel — Chế độ Đồng nghiệp Giọng nói & Chuyên gia Dự án]"
         f"{room_meta} "
@@ -434,6 +590,15 @@ def build_meeting_private_scene_note(
     """Return private in-meeting Senior Co-Pilot delivery instructions."""
     lang = detect_meeting_response_language(query)
     room_meta = _format_meeting_room_meta(meeting_title, participants)
+    if lang == "zh":
+        return (
+            "[Meeting Private Co-Pilot — 私密顾问模式 'Only you']"
+            f"{room_meta} "
+            "你是 Javis，在会议中私密协助提问者的高级 AI 顾问（仅提问者可见，不通过扬声器播放）。"
+            "请严格使用自然流畅的中文回答。"
+            "在 320px 窄栏中按问题深度精炼呈现；准备写入草稿（任务、笔记、报告）时，"
+            "明确说明已准备好草稿等待确认。绝不暴露 24 位十六进制 ObjectId，必须保留 `[R1]`、`[1]`、`[S1]` 引用。"
+        )
     lang_rule = (
         "Respond STRICTLY in English (NEVER output Chinese/CJK characters)."
         if lang == "en"
@@ -2829,6 +2994,7 @@ async def generate_stream(
                 pending=pending_prop,
                 cap=run_capability,
                 ipc_client=op_ipc,
+                llm=llm,
             )
             trace.append(
                 {

@@ -393,6 +393,29 @@ class Settings(BaseSettings):
     history_keep_recent: int = 8  # 历史压缩时原文保留的最近消息数
     # 只装载最近有界窗口；更旧对话应进入滚动摘要，不做全表回放。
     history_load_limit: int = Field(default=200, ge=1, le=1000)
+    history_budget_ratio: float = Field(default=0.4, gt=0.05, le=0.8)
+    history_compress_max_chars: int = Field(default=12_000, ge=1_000, le=100_000)
+    proposal_confirmation_llm_timeout_seconds: float = Field(default=8.0, ge=0.5, le=60.0)
+    # ── Specialized AI Features (Mind Map, Handover Assist, Research Agent) ─
+    mind_map_max_documents: int = Field(default=24, ge=1, le=200)
+    mind_map_max_units_per_doc: int = Field(default=16, ge=1, le=200)
+    mind_map_max_evidence_units: int = Field(default=60, ge=1, le=500)
+    mind_map_max_tree_depth: int = Field(default=3, ge=1, le=6)
+    mind_map_max_tree_nodes: int = Field(default=60, ge=4, le=300)
+    mind_map_max_children_per_node: int = Field(default=8, ge=1, le=32)
+    mind_map_llm_timeout_seconds: float | None = Field(default=None, ge=0.01, le=300.0)
+    handover_max_evidence_units: int = Field(default=100, ge=1, le=1000)
+    handover_max_indexed_units_per_source: int = Field(default=25, ge=1, le=200)
+    handover_max_blocks_per_unit: int = Field(default=8, ge=1, le=64)
+    handover_max_unit_chars: int = Field(default=1600, ge=200, le=20_000)
+    handover_llm_timeout_seconds: float | None = Field(default=None, ge=0.01, le=300.0)
+    research_default_min_priority: float = Field(default=0.20, ge=0.0, le=1.0)
+    research_default_gap_limit: int = Field(default=10, ge=1, le=100)
+    research_max_gap_candidates: int = Field(default=5, ge=1, le=50)
+    research_max_fetches: int = Field(default=3, ge=1, le=100)
+    research_timeout_seconds: float = Field(default=15.0, gt=0.0, le=60.0)
+    research_max_retries: int = Field(default=2, ge=0, le=5)
+    research_max_redirect_hops: int = Field(default=5, ge=0, le=20)
     # Opt-in ECCE session memory; production default is "off" (legacy bounded history).
     # Offline ECCE benchmark suites override this to "on" on a synthetic corpus.
     session_context_mode: Literal["off", "shadow", "on"] = "off"

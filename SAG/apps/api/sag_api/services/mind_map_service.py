@@ -21,6 +21,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from sag_api.core.config import settings
 from sag_api.core.errors import ForbiddenError, ServiceUnavailableError
 from sag_api.core.logging import get_logger
 from sag_api.core.principal_assertion import VerifiedPrincipal
@@ -81,6 +82,38 @@ _READY_SEARCH_STATUSES = frozenset({"READY", "SEARCH_READY"})
 
 _MIND_MAP_LLM_TIMEOUT_SECONDS = 45.0
 _MIND_MAP_RESPONSE_FORMAT: dict[str, Any] = {"type": "json_object"}
+
+
+def _mind_map_max_documents() -> int:
+    return max(1, int(getattr(settings, "mind_map_max_documents", _MAX_DOCUMENTS)))
+
+
+def _mind_map_max_units_per_doc() -> int:
+    return max(1, int(getattr(settings, "mind_map_max_units_per_doc", _MAX_UNITS_PER_DOC)))
+
+
+def _mind_map_max_evidence_units() -> int:
+    return max(1, int(getattr(settings, "mind_map_max_evidence_units", _MAX_EVIDENCE_UNITS)))
+
+
+def _mind_map_max_tree_depth() -> int:
+    return max(1, int(getattr(settings, "mind_map_max_tree_depth", _MAX_TREE_DEPTH)))
+
+
+def _mind_map_max_tree_nodes() -> int:
+    return max(4, int(getattr(settings, "mind_map_max_tree_nodes", _MAX_TREE_NODES)))
+
+
+def _mind_map_max_children_per_node() -> int:
+    return max(1, int(getattr(settings, "mind_map_max_children_per_node", _MAX_CHILDREN_PER_NODE)))
+
+
+def _mind_map_llm_timeout_seconds() -> float:
+    configured = getattr(settings, "mind_map_llm_timeout_seconds", None)
+    if configured is not None:
+        return max(0.01, float(configured))
+    raw_timeout_ms = float(getattr(settings, "llm_timeout_ms", int(_MIND_MAP_LLM_TIMEOUT_SECONDS * 1000)))
+    return max(1.0, raw_timeout_ms / 1000.0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -581,9 +614,13 @@ async def _select_evidence_catalog(
         )
     confirmed_source_ids = sorted({d.source_id for d in ready_docs if d.source_id})
 
+    max_documents = _mind_map_max_documents()
+    max_units_per_doc = _mind_map_max_units_per_doc()
+    max_evidence_units = _mind_map_max_evidence_units()
+
     try:
         ordered_docs = list(ready_docs)
-        if topic and len(ordered_docs) > _MAX_DOCUMENTS:
+        if topic and len(ordered_docs) > max_documents:
             all_ver_ids = [d.document_version_id for d in ordered_docs]
             like_clauses = [
                 CanonicalBlock.normalized_text.ilike(f"%{_escape_like(topic)}%", escape="\\"),
@@ -624,7 +661,7 @@ async def _select_evidence_catalog(
                 )
             )
 
-        candidate_docs = _stratify_documents_across_projects(ordered_docs, _MAX_DOCUMENTS)
+        candidate_docs = _stratify_documents_across_projects(ordered_docs, max_documents)
         doc_by_ver = {d.document_version_id: d for d in candidate_docs}
         target_ver_ids = sorted(doc_by_ver)
 
@@ -731,7 +768,7 @@ async def _select_evidence_catalog(
         )
         unit_stmt = (
             select(ranked_units)
-            .where(ranked_units.c.unit_rn <= _MAX_UNITS_PER_DOC)
+            .where(ranked_units.c.unit_rn <= max_units_per_doc)
             .order_by(ranked_units.c.document_version_id.asc(), ranked_units.c.unit_rn.asc())
         )
         unit_rows = (await session.execute(unit_stmt)).all()
@@ -883,7 +920,9 @@ async def _select_evidence_catalog(
         )
 
     effective_max_units = (
-        40 if len(ordered_buckets) > 12 else _MAX_EVIDENCE_UNITS
+        min(max_evidence_units, max(40, (max_evidence_units * 2) // 3))
+        if len(ordered_buckets) > 12
+        else max_evidence_units
     )
     selected_units: list[_CandidateUnit] = []
     selected_count_by_doc: dict[str, int] = defaultdict(int)
@@ -1069,11 +1108,13 @@ def _finalize_draft_tree(
 ) -> tuple[MindMapNodeOut, list[MindMapCitationOut]]:
     """Apply BFS 60-node budget, assign clean IDs, and compactly renumber cited sources 1..M."""
     # Level-by-level BFS node allocation so top-level branches are never starved by deep early branches
-    remaining_budget = _MAX_TREE_NODES - 1  # root takes 1 slot
+    max_nodes = _mind_map_max_tree_nodes()
+    max_children = _mind_map_max_children_per_node()
+    remaining_budget = max_nodes - 1  # root takes 1 slot
     kept_children: dict[int, list[_DraftNode]] = {id(root): []}
 
     # Level 1
-    lvl1 = root.children[: min(_MAX_CHILDREN_PER_NODE, remaining_budget)]
+    lvl1 = root.children[: min(max_children, remaining_budget)]
     kept_children[id(root)] = lvl1
     remaining_budget -= len(lvl1)
     for node in lvl1:
@@ -1085,7 +1126,7 @@ def _finalize_draft_tree(
     while remaining_budget > 0:
         progressed = False
         for parent in lvl1:
-            if r_idx < len(parent.children) and len(kept_children[id(parent)]) < _MAX_CHILDREN_PER_NODE:
+            if r_idx < len(parent.children) and len(kept_children[id(parent)]) < max_children:
                 child = parent.children[r_idx]
                 kept_children[id(parent)].append(child)
                 kept_children[id(child)] = []
@@ -1103,7 +1144,7 @@ def _finalize_draft_tree(
     while remaining_budget > 0 and lvl2:
         progressed = False
         for parent in lvl2:
-            if r_idx < len(parent.children) and len(kept_children[id(parent)]) < _MAX_CHILDREN_PER_NODE:
+            if r_idx < len(parent.children) and len(kept_children[id(parent)]) < max_children:
                 child = parent.children[r_idx]
                 kept_children[id(parent)].append(child)
                 kept_children[id(child)] = []
@@ -1185,12 +1226,14 @@ def _validate_and_normalize_llm_tree(
         own_cits = _parse_valid_citation_indices(raw_node, max_idx)
 
         children: list[_DraftNode] = []
-        if depth < _MAX_TREE_DEPTH and isinstance(raw_node.get("children"), list):
+        max_depth = _mind_map_max_tree_depth()
+        max_children = _mind_map_max_children_per_node()
+        if depth < max_depth and isinstance(raw_node.get("children"), list):
             for raw_child in raw_node["children"]:
                 parsed_child = _parse_subtree(raw_child, depth + 1)
                 if parsed_child is not None:
                     children.append(parsed_child)
-                    if len(children) >= _MAX_CHILDREN_PER_NODE:
+                    if len(children) >= max_children:
                         break
 
         if depth > 0:
@@ -1241,6 +1284,7 @@ def _build_outline_fallback_tree(
     catalog: list[_CatalogEvidence],
 ) -> tuple[MindMapNodeOut, list[MindMapCitationOut]]:
     """Build a deterministic <=4-level, <=60-node tree from authorized document titles & section headings."""
+    max_children = _mind_map_max_children_per_node()
     by_index = {item.index: item for item in catalog}
     by_doc: list[tuple[_ReadyDocumentScope, list[_CatalogEvidence]]] = []
     doc_pos: dict[str, int] = {}
@@ -1266,7 +1310,7 @@ def _build_outline_fallback_tree(
             sec_groups[top_seg].append((segs[1:], it))
 
         children: list[_DraftNode] = []
-        for top_seg in sec_order[:_MAX_CHILDREN_PER_NODE]:
+        for top_seg in sec_order[:max_children]:
             entries = sec_groups[top_seg]
             sec_cits = [it.index for _rest, it in entries[:3]]
             first_excerpt = _clean_text(entries[0][1].unit.content, _MAX_SUMMARY_CHARS) or None
@@ -1288,7 +1332,7 @@ def _build_outline_fallback_tree(
                             children=[],
                         )
                     )
-                    if len(sub_children) >= _MAX_CHILDREN_PER_NODE:
+                    if len(sub_children) >= max_children:
                         break
             children.append(
                 _DraftNode(
@@ -1307,7 +1351,7 @@ def _build_outline_fallback_tree(
         )
 
     lvl1_branches: list[_DraftNode] = []
-    if len(by_doc) <= _MAX_CHILDREN_PER_NODE:
+    if len(by_doc) <= max_children:
         for doc, items in by_doc:
             lvl1_branches.append(_build_doc_branch(doc, items, max_sub_depth=2))
     else:
@@ -1322,7 +1366,7 @@ def _build_outline_fallback_tree(
             project_groups[pkey].append((doc, items))
 
         clusters: list[tuple[str, list[tuple[_ReadyDocumentScope, list[_CatalogEvidence]]]]] = []
-        if 1 < len(project_order) <= _MAX_CHILDREN_PER_NODE:
+        if 1 < len(project_order) <= max_children:
             for idx, pkey in enumerate(project_order, start=1):
                 grp = project_groups[pkey]
                 lead_doc = grp[0][0]
@@ -1332,8 +1376,8 @@ def _build_outline_fallback_tree(
                 clusters.append((cluster_lbl, grp))
         else:
             num_clusters = min(
-                _MAX_CHILDREN_PER_NODE,
-                max(2, math.ceil(len(by_doc) / _MAX_CHILDREN_PER_NODE)),
+                max_children,
+                max(2, math.ceil(len(by_doc) / max_children)),
             )
             chunk_size = math.ceil(len(by_doc) / num_clusters)
             for c_idx in range(num_clusters):
@@ -1349,10 +1393,10 @@ def _build_outline_fallback_tree(
                 )
                 clusters.append((cluster_lbl, grp))
 
-        for cluster_lbl, grp in clusters[:_MAX_CHILDREN_PER_NODE]:
+        for cluster_lbl, grp in clusters[:max_children]:
             doc_nodes = [
                 _build_doc_branch(doc, items, max_sub_depth=1)
-                for doc, items in grp[:_MAX_CHILDREN_PER_NODE]
+                for doc, items in grp[:max_children]
             ]
             cluster_cits = [grp[0][1][0].index]
             for _doc, items in grp[1:3]:
@@ -1389,7 +1433,7 @@ def _build_outline_fallback_tree(
 async def _call_llm_json(llm: StructuredLLMClient, messages: list[dict[str, str]]) -> str:
     return await asyncio.wait_for(
         llm.complete(messages, response_format=_MIND_MAP_RESPONSE_FORMAT),
-        timeout=_MIND_MAP_LLM_TIMEOUT_SECONDS,
+        timeout=_mind_map_llm_timeout_seconds(),
     )
 
 

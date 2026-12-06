@@ -15,6 +15,7 @@ from urllib.parse import urlsplit, urlunsplit
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sag_api.core.config import settings
 from sag_api.db.models import (
     KnowledgeGap,
     KnowledgeGapQuestion,
@@ -212,7 +213,11 @@ def plan_research_task(
         raise ValueError(f"Cannot plan research task for ineligible gap {gap.id}")
 
     active_policy = policy or ResearchPolicy()
-    active_budget = budget or ResearchBudget()
+    active_budget = budget or ResearchBudget(
+        max_fetches=int(getattr(settings, "research_max_fetches", 3)),
+        timeout_seconds=float(getattr(settings, "research_timeout_seconds", 15.0)),
+        max_retries=int(getattr(settings, "research_max_retries", 2)),
+    )
 
     discovery_provenance: dict[str, object] = {}
     candidates_to_evaluate: list[str] = list(candidate_urls)
@@ -285,11 +290,21 @@ async def detect_eligible_gaps(
     project_id: str,
     security_partition_id: str,
     tree_version: str,
-    min_priority: float = DEFAULT_MIN_PRIORITY,
-    limit: int = 10,
+    min_priority: float | None = None,
+    limit: int | None = None,
 ) -> list[tuple[KnowledgeGap, KnowledgeQualityAssessment]]:
     """Exclude active and already-handled gap revisions before applying the limit."""
-    if limit < 1:
+    resolved_min_priority = (
+        float(min_priority)
+        if min_priority is not None
+        else float(getattr(settings, "research_default_min_priority", DEFAULT_MIN_PRIORITY))
+    )
+    resolved_limit = (
+        int(limit)
+        if limit is not None
+        else int(getattr(settings, "research_default_gap_limit", 10))
+    )
+    if resolved_limit < 1:
         return []
     handled = select(ResearchTask.id).where(
         ResearchTask.gap_id == KnowledgeGap.id,
@@ -312,11 +327,11 @@ async def detect_eligible_gaps(
             KnowledgeQualityAssessment.security_partition_id == security_partition_id,
             KnowledgeQualityAssessment.tree_version == tree_version,
             KnowledgeGap.eligible.is_(True),
-            KnowledgeGap.priority >= min_priority,
+            KnowledgeGap.priority >= resolved_min_priority,
             ~handled,
         )
         .order_by(KnowledgeGap.priority.desc(), KnowledgeGap.created_at.desc())
-        .limit(limit)
+        .limit(resolved_limit)
     )
     return list((await session.execute(stmt)).all())
 
