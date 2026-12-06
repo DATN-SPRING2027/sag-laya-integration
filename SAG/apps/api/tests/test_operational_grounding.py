@@ -518,6 +518,52 @@ def test_operational_numeric_verifier_deoverfitted_percentages_and_zero_buckets(
     assert ok_lie_zero is False
     assert "0" in bad_lie_zero
 
+    # 5. Small-denominator exact percentages (2/3=66.7%/67%, 1/3=33.3%/33%, 0/3=0%) AND exact ISO date
+    #    calendar-day differences (2026-12-06 - 2026-11-15 = 21 days, 2026-12-06 - 2026-11-22 = 14 days)
+    #    must pass cleanly without hardcoded b>=5 caps, while fabricated days (25) & pcts (80%) still fail!
+    ev_small = {
+        "R1": (
+            'fetched_date=2026-12-06\n'
+            '{"total": 3, "overdue": 2, "unassignedOpen": 1, '
+            '"byStatus": [{"key": "IN_PROGRESS", "count": 1}, {"key": "TODO", "count": 2}]}'
+        ),
+        "R2": (
+            '{"items": ['
+            '{"key": "DATN-KI8-1", "dueDate": "2026-11-15T00:00:00.000Z"}, '
+            '{"key": "DATN-KI8-2", "dueDate": "2026-11-22T00:00:00.000Z"}'
+            "]}"
+        ),
+    }
+    good_small_answer = (
+        "### 1. Tổng quan tiến độ\n"
+        "- Tỷ lệ quá hạn: 66.7% (2/3 task, làm tròn 67%), đang làm 33.3% (1/3, khoảng 33%), hoàn thành 0% [R1].\n"
+        "### 2. Chi tiết quá hạn\n"
+        "- DATN-KI8-1 hạn 2026-11-15 (quá hạn 21 ngày so với 2026-12-06) [R2].\n"
+        "- DATN-KI8-2 hạn 2026-11-22 (quá hạn 14 ngày) [R2]."
+    )
+    ok_small, bad_small = verify_operational_numeric_claims(
+        answer=good_small_answer,
+        operational_evidence_by_ref=ev_small,
+        check_all_sentences=True,
+    )
+    assert ok_small is True and bad_small == ()
+    pre_small = run_deterministic_pre_audit(
+        answer=good_small_answer,
+        evidence_by_n={},
+        session_evidence_by_ref={},
+        operational_evidence_by_ref=ev_small,
+    )
+    assert pre_small.suspect_numbers == ()
+
+    bad_small_answer = "DATN-KI8-1 quá hạn 25 ngày và tỷ lệ đạt 80% [R1, R2]."
+    ok_bad_small, bad_small_tokens = verify_operational_numeric_claims(
+        answer=bad_small_answer,
+        operational_evidence_by_ref=ev_small,
+        check_all_sentences=True,
+    )
+    assert ok_bad_small is False
+    assert "25" in bad_small_tokens and "80%" in bad_small_tokens
+
 
 def test_operational_evidence_corpus_includes_only_iso_date_from_fetched_at() -> None:
     """`fetched_date` grounds today's live UTC date without leaking seconds/microseconds."""

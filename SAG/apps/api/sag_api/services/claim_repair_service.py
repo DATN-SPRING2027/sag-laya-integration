@@ -17,6 +17,7 @@ import asyncio
 import re
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from datetime import date as _iso_date
 from typing import Any, Literal
 
 from sag_api.core.logging import get_logger
@@ -196,11 +197,7 @@ def run_deterministic_pre_audit(
                 raw_num = full_tok.rstrip("%").strip()
                 if not raw_num:
                     continue
-                if _number_matches_passage_boundary(raw_num, has_pct, combined_evidence):
-                    continue
-                if has_pct and _pct_derived_from_corpus(raw_num, combined_evidence):
-                    continue
-                if raw_num in {"0", "0.0", "0.00"} and _SPARSE_COLLECTION_RE.search(combined_evidence):
+                if _is_grounded_operational_number(raw_num, has_pct, combined_evidence):
                     continue
                 suspect.append(full_tok)
         else:
@@ -257,44 +254,101 @@ _SPARSE_COLLECTION_RE = re.compile(
     re.IGNORECASE,
 )
 _NUMERIC_LITERAL_RE = re.compile(r"(?<!\w)(\d+(?:\.\d+)?)(?!\w)")
+_ISO_DATE_RE = re.compile(r"(?<!\d)(\d{4}-\d{2}-\d{2})(?!\d)")
+
+
+def _extract_corpus_iso_dates(corpus: str) -> list[_iso_date]:
+    """Extract unique valid ISO calendar dates (YYYY-MM-DD) present in operational evidence."""
+    dates: list[_iso_date] = []
+    seen: set[str] = set()
+    for m in _ISO_DATE_RE.finditer(corpus):
+        raw = m.group(1)
+        if raw in seen:
+            continue
+        seen.add(raw)
+        try:
+            dates.append(_iso_date.fromisoformat(raw))
+        except ValueError:
+            continue
+        if len(dates) >= 60:
+            break
+    return dates
+
+
+def _date_delta_derived_from_corpus(raw_num: str, corpus: str) -> bool:
+    """Return True if a positive integer matches an exact calendar-day difference between two ISO dates in corpus."""
+    if not raw_num.isdigit() or raw_num.startswith("0"):
+        return False
+    target_days = int(raw_num)
+    if target_days <= 0 or target_days > 36_500:
+        return False
+    dates = _extract_corpus_iso_dates(corpus)
+    if len(dates) < 2:
+        return False
+    for idx, d1 in enumerate(dates):
+        for d2 in dates[idx + 1 :]:
+            diff_days = abs((d1 - d2).days)
+            if diff_days == target_days:
+                return True
+    return False
 
 
 def _pct_derived_from_corpus(raw_num: str, corpus: str) -> bool:
-    """Return True if a decimal percentage (e.g. 64.9%) matches a float in corpus or exact a/b*100 (b>=5)."""
+    """Return True if a percentage (0, 1, or 2 decimals) matches a float in corpus or exact a/b*100 from corpus ints."""
     norm = raw_num.replace(",", ".")
-    if "." not in norm:
-        return False
     try:
         target = float(norm)
     except ValueError:
         return False
-    decimals = len(norm.split(".", 1)[1])
-    if decimals < 1 or decimals > 2:
+    if target < 0.0 or target > 100.0:
         return False
-    # 1) Direct decimal match (e.g. Python sandbox computed `{"ty_le": 64.9}` without '%' sign).
-    if _number_matches_passage_boundary(raw_num, False, corpus):
+    decimals = len(norm.split(".", 1)[1]) if "." in norm else 0
+    if decimals > 2:
+        return False
+    # 1) Direct numeric match (e.g. Python sandbox computed `{"ty_le": 64.9}` without '%' sign).
+    if decimals > 0 and _number_matches_passage_boundary(raw_num, False, corpus):
         return True
-    # 2) Exact rounded ratio a / b * 100 from bounded integers in corpus (b >= 5 avoids trivial 1/2=50%).
+    # 2) Exact rounded ratio a / b * 100 from real integers present in corpus (any valid denominator b >= 1).
     ints: list[int] = []
-    seen: set[int] = set()
+    counts: dict[int, int] = {}
     for m in _NUMERIC_LITERAL_RE.finditer(corpus):
         tok = m.group(1)
         if "." in tok or len(tok) > 7:
             continue
         val = int(tok)
-        if 0 < val not in seen:
-            seen.add(val)
-            ints.append(val)
-            if len(ints) >= 40:
-                break
-    for b in ints:
-        if b < 5:
+        if val < 0:
             continue
+        counts[val] = counts.get(val, 0) + 1
+        if counts[val] == 1:
+            ints.append(val)
+            if len(ints) >= 120:
+                break
+    has_zero_signal = 0 in counts or bool(_SPARSE_COLLECTION_RE.search(corpus))
+    for b in ints:
+        if b < 1:
+            continue
+        if target == 0.0 and has_zero_signal:
+            return True
         for a in ints:
             if a > b:
                 continue
+            if a == b and counts.get(b, 0) < 2 and not has_zero_signal:
+                continue
             if round((a / b) * 100.0, decimals) == target:
                 return True
+    return False
+
+
+def _is_grounded_operational_number(raw_num: str, has_pct: bool, corpus: str) -> bool:
+    """Single source of truth for deterministic operational number verification."""
+    if _number_matches_passage_boundary(raw_num, has_pct, corpus):
+        return True
+    if has_pct and _pct_derived_from_corpus(raw_num, corpus):
+        return True
+    if not has_pct and _date_delta_derived_from_corpus(raw_num, corpus):
+        return True
+    if raw_num in {"0", "0.0", "0.00"} and _SPARSE_COLLECTION_RE.search(corpus):
+        return True
     return False
 
 
@@ -341,11 +395,7 @@ def verify_operational_numeric_claims(
             raw_num = full_tok.rstrip("%").strip()
             if not raw_num:
                 continue
-            if _number_matches_passage_boundary(raw_num, has_pct, corpus):
-                continue
-            if has_pct and _pct_derived_from_corpus(raw_num, corpus):
-                continue
-            if raw_num in {"0", "0.0", "0.00"} and _SPARSE_COLLECTION_RE.search(corpus):
+            if _is_grounded_operational_number(raw_num, has_pct, corpus):
                 continue
             if full_tok not in unmatched:
                 unmatched.append(full_tok)
