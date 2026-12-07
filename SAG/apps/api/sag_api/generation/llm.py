@@ -83,8 +83,11 @@ def _attr(value: Any, name: str, default: Any = None) -> Any:
 
 
 _SECRET_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    # 1. Credentials embedded in URLs (http/https/postgresql/redis/etc.)
-    (re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^:@/\s]+):([^@/\s]+)@"), r"\1[REDACTED]:[REDACTED]@"),
+    # 1. Credentials embedded in URLs (http/https/postgresql/redis/etc.) — bounded & possessive for O(N)
+    (
+        re.compile(r"(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,31}+://)([^:@/\s]++):([^@/\s]++)@"),
+        r"\1[REDACTED]:[REDACTED]@",
+    ),
     # 2. Bearer / Basic auth headers
     (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 [REDACTED]"),
     # 3. Standalone JWTs (3-part base64url starting with eyJ)
@@ -94,11 +97,27 @@ _SECRET_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # 5. Prefixed API / secret keys (sk-, pk-, rk-, api_, token_)
     (re.compile(r"(?i)\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}\b"), "[REDACTED]"),
     (re.compile(r"(?i)\b(?:sk|pk|rk|api|token)[_-][A-Za-z0-9_-]{12,}\b"), "[REDACTED]"),
-    # 6. Key-value secret assignments, including JSON-quoted keys (skip already-redacted values)
+    # 6a. Escaped JSON key-value secret assignments (e.g. \"api_key\": \"raw_secret_999\")
     (
         re.compile(
-            r"(?i)(['\"]?)\b(api[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|authorization|token|password|passwd|secret)\1"
-            r"\s*+[=:]\s*+(?!['\"]?(?:\[REDACTED\]|(?:bearer|basic)\s++\[REDACTED\]))['\"]?[^\s,'\";}\]]++['\"]?"
+            r'(?i)\\"(api[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|authorization|token|password|passwd|secret)\\"'
+            r'\s*+[=:]\s*+\\"(?!(?:\[REDACTED\]|(?:bearer|basic)\s++\[REDACTED\])\\")[^"\\\r\n]*+\\"'
+        ),
+        r"\1=[REDACTED]",
+    ),
+    # 6b. Quoted key-value secret assignments, including multi-token passphrases & JSON strings
+    (
+        re.compile(
+            r"""(?i)(['"]?)\b(api[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|authorization|token|password|passwd|secret)\1"""
+            r"""\s*+[=:]\s*+(?:"(?!\[REDACTED\]"|(?:bearer|basic)\s++\[REDACTED\]")[^"\r\n]*+"|'(?!\[REDACTED\]'|(?:bearer|basic)\s++\[REDACTED\]')[^'\r\n]*+')"""
+        ),
+        r"\2=[REDACTED]",
+    ),
+    # 6c. Unquoted single-token secret assignments (skip nested JSON objects/arrays and already-redacted values)
+    (
+        re.compile(
+            r"""(?i)(['"]?)\b(api[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|authorization|token|password|passwd|secret)\1"""
+            r"""\s*+[=:]\s*+(?![{\["'\\]|\[REDACTED\]|(?:bearer|basic)\s++\[REDACTED\])[^\s,'";}\]]++"""
         ),
         r"\2=[REDACTED]",
     ),

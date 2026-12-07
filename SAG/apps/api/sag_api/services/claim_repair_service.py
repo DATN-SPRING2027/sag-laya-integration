@@ -442,7 +442,7 @@ def _normalize_number_variants(token: str) -> set[str]:
             variants.update({f"{int_part}.{trimmed}", f"{int_part},{trimmed}"})
         else:
             variants.add(int_part)
-    elif core.isdigit() and len(core) >= 4:
+    elif core.isdigit() and len(core) >= (7 if has_pct else 4):
         val = int(core)
         variants.add(f"{val:,}")
         variants.add(f"{val:,}".replace(",", "."))
@@ -627,7 +627,18 @@ def run_deterministic_pre_audit(
     session_ref_set = {k.upper() for k in session_evidence_by_ref}
     op_ref_set = set(op_map.keys())
     for sent in sentences:
-        clauses = [c.strip() for c in _CLAUSE_CONTRAST_SPLIT_RE.split(sent) if c.strip()]
+        sent_has_valid_cite = (
+            any(n in valid_set for n in _extract_document_citation_numbers(sent))
+            or any(r in session_ref_set for r in _extract_bracket_refs(sent, "S"))
+            or any(r in op_ref_set for r in _extract_bracket_refs(sent, "R"))
+        )
+        # Only split comma-free contrast clauses ("SLA là 99.9% [1] nhưng tài liệu không nêu...")
+        # when the sentence carries a valid citation; uncited pure refusals that concede mention
+        # ("Tài liệu có đề cập nhưng không có đủ thông tin.") stay unified unless punctuation-split.
+        if sent_has_valid_cite:
+            clauses = [c.strip() for c in _CLAUSE_CONTRAST_SPLIT_RE.split(sent) if c.strip()]
+        else:
+            clauses = [sent]
         for clause in clauses:
             clause_has_valid_cite = (
                 any(n in valid_set for n in _extract_document_citation_numbers(clause))
@@ -906,9 +917,11 @@ _NEGATION_PARITY_RE = re.compile(
 _DIRECTIONAL_POLARITY_RE = re.compile(
     r"(?:"
     r"\b(?:trên|dưới|tăng|giảm|tối\s+thiểu|tối\s+đa|ít\s+nhất|nhiều\s+nhất|"
+    r"không\s+quá|không\s+dưới|không\s+vượt\s+quá|"
     r"lớn\s+hơn|nhỏ\s+hơn|cao\s+hơn|thấp\s+hơn|trước|sau|"
     r"above|below|over|under|increase[ds]?|increasing|decrease[ds]?|decreasing|"
-    r"minimum|maximum|at\s+least|at\s+most|more\s+than|less\s+than|greater\s+than|fewer\s+than|"
+    r"minimum|maximum|at\s+least|at\s+most|no\s+more\s+than|no\s+less\s+than|not\s+exceed(?:ing)?|"
+    r"more\s+than|less\s+than|greater\s+than|fewer\s+than|"
     r"before|after)\b"
     r"|>=|<=|>|<|≥|≤"
     r")",
@@ -1126,9 +1139,7 @@ def can_fast_pass_claim_audit(
             passage_dirs = {
                 " ".join(m.group(0).lower().split()) for m in _DIRECTIONAL_POLARITY_RE.finditer(cited_body)
             }
-            if (clause_dirs and not (clause_dirs <= passage_dirs)) or (
-                passage_dirs and not clause_dirs
-            ):
+            if clause_dirs != passage_dirs:
                 return False
 
             clause_labels = _extract_single_upper_labels(clean_clause)
@@ -1581,10 +1592,12 @@ async def audit_and_repair_grounded_answer(
             if not isinstance(smeta, Mapping) or not has_risky_evidence_metadata(smeta):
                 continue
             existing_label = (mutable_meta.get(n) or "").strip()
+            nested_meta = smeta.get("_verifier_meta")
+            meta_src = nested_meta if isinstance(nested_meta, Mapping) else smeta
             flags: list[str] = []
-            if smeta.get("is_superseded"):
+            if meta_src.get("is_superseded"):
                 flags.append("superseded")
-            c_status = str(smeta.get("conflict_status") or "").strip().upper()
+            c_status = str(meta_src.get("conflict_status") or "").strip().upper()
             if c_status and c_status not in {"NONE", "RESOLVED", "AUTHORITY_OVERRIDE"}:
                 flags.append(c_status.lower())
             tag = f"[risk:{','.join(flags)}]" if flags else "[risk]"

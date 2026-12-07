@@ -238,7 +238,12 @@ def _json_type_to_py(prop: Mapping[str, Any], *, depth: int = 0) -> str:
     if t == "object":
         sub_props = prop.get("properties")
         if isinstance(sub_props, Mapping) and sub_props and depth < 2 and len(sub_props) <= 6:
-            sub_req = set(prop.get("required") or ())
+            raw_sub_req = prop.get("required")
+            sub_req = (
+                {str(item) for item in raw_sub_req}
+                if isinstance(raw_sub_req, (list, tuple, set, frozenset))
+                else set()
+            )
             fields: list[str] = []
             for sk, sv in sub_props.items():
                 st = _json_type_to_py(sv, depth=depth + 1) if isinstance(sv, Mapping) else "Any"

@@ -791,3 +791,148 @@ def test_reviewer_b3_litellm_import_does_not_pollute_settings_defaults() -> None
     fresh = Settings(_env_file=None)
     assert fresh.decision_provider == "disabled"
     assert fresh.embedding_base_url is None
+
+
+# ---------------------------------------------------------------------------
+# 11. Round 2 Polish: URL Redaction O(N), Escaped/Multi-Token JSON Redaction,
+#     Pure Refusal Symmetry, 99999% Hallucination Block, Directional Bounds,
+#     Nested required Guard & Stale enable_thinking Cleanup
+# ---------------------------------------------------------------------------
+
+
+def test_r2_redact_secrets_url_linear_and_escaped_json_and_nested_objects() -> None:
+    # 1) Primary Reviewer B1 / Forensic NB1: 20KB contiguous payloads complete in < 5ms
+    for label, payload in [
+        ("alpha_20k", "A" * 20_000),
+        ("url_no_at_20k", "http://" + "a" * 20_000 + ":"),
+        ("eyJ_20k", "eyJ" + "a" * 20_000 + "!"),
+        ("sk_20k", "sk-" + "a" * 20_000 + "!"),
+    ]:
+        elapsed = _best_ms(lambda p=payload: llm_module.redact_secrets(p))
+        assert elapsed < 5.0, f"redact_secrets({label}) took {elapsed:.3f}ms (target < 5ms)"
+
+    # URL credentials across RFC 3986 schemes still redact cleanly
+    assert (
+        llm_module.redact_secrets("postgresql://admin:s3cr3t@db:5432/sag")
+        == "postgresql://[REDACTED]:[REDACTED]@db:5432/sag"
+    )
+    assert (
+        llm_module.redact_secrets("redis+tls://user:p4ss@cache:6379/0")
+        == "redis+tls://[REDACTED]:[REDACTED]@cache:6379/0"
+    )
+
+    # 2) Challenger B3: escaped JSON quotes, multi-token passphrases, short Bearer/Token, and nested JSON objects
+    escaped = r'body="{\"api_key\": \"raw_secret_999\", \"password\": \"JsonPassword888\"}"'
+    redacted_escaped = llm_module.redact_secrets(escaped)
+    assert "raw_secret_999" not in redacted_escaped
+    assert "JsonPassword888" not in redacted_escaped
+
+    multi_token = llm_module.redact_secrets(
+        '{"password": "my secret pass 123", "authorization": "Token my_raw_auth_token_999"}'
+    )
+    assert "my secret pass 123" not in multi_token
+    assert "secret pass" not in multi_token
+    assert "my_raw_auth_token_999" not in multi_token
+
+    short_bearer = llm_module.redact_secrets('{"authorization": "Bearer short99"}')
+    assert "short99" not in short_bearer
+
+    # Non-secret nested JSON object keyed "token" MUST stay intact (not corrupted)
+    nested_obj = '{"token": {"type": "usage", "count": 120}}'
+    assert llm_module.redact_secrets(nested_obj) == nested_obj
+
+
+def test_r2_claim_repair_pure_refusal_99999_pct_and_directional_bounds() -> None:
+    # 1) Challenger B1: Uncited pure refusals with comma-free "nhưng"/"but" stay looks_like_pure_refusal=True
+    for refusal in (
+        "Tài liệu có đề cập nhưng không có đủ thông tin.",
+        "Tài liệu có đề cập chủ đề này nhưng không có đủ thông tin chi tiết.",
+        "The document mentions this topic but does not contain enough information.",
+    ):
+        pre = claim_repair_service.run_deterministic_pre_audit(
+            answer=refusal,
+            evidence_by_n={1: "SLA là 99.9%."},
+            session_evidence_by_ref={},
+        )
+        assert pre.looks_like_pure_refusal is True, refusal
+
+    # Cited comma-free partial negative MUST still NOT be treated as pure refusal
+    partial_pre = claim_repair_service.run_deterministic_pre_audit(
+        answer="SLA là 99.9% [1] nhưng tài liệu không nêu penalty.",
+        evidence_by_n={1: "SLA là 99.9%."},
+        session_evidence_by_ref={},
+    )
+    assert partial_pre.looks_like_pure_refusal is False
+
+    # 2) Challenger B2: 1000x hallucinated percentage (99999% vs 99.999%, 1500% vs 1.500%) MUST fail both boundary & fast-pass
+    assert not claim_repair_service._number_matches_passage_boundary(
+        "99999", True, "SLA đạt 99.999% trong năm."
+    )
+    assert not claim_repair_service._number_matches_passage_boundary(
+        "1500", True, "Lãi suất là 1.500%."
+    )
+    assert not claim_repair_service.can_fast_pass_claim_audit(
+        query="Mức SLA cam kết là bao nhiêu?",
+        answer="Mức SLA cam kết là 99999% [1].",
+        evidence_by_n={1: "Mức SLA cam kết là 99.999%."},
+        search_context_called=True,
+    )
+
+    # 3) Challenger NB5: "không quá" directional drop with another "không", and dropping 1 of 2 bounds
+    assert not claim_repair_service.can_fast_pass_claim_audit(
+        query="Thời gian phản hồi là bao lâu?",
+        answer="Hệ thống không tắt nguồn và thời gian phản hồi là 24 giờ [1].",
+        evidence_by_n={1: "Hệ thống không tắt nguồn và thời gian phản hồi không quá 24 giờ."},
+        search_context_called=True,
+    )
+    assert not claim_repair_service.can_fast_pass_claim_audit(
+        query="Thời gian xử lý quy định thế nào?",
+        answer="Thời gian xử lý tối thiểu 2 giờ và 24 giờ [1].",
+        evidence_by_n={1: "Thời gian xử lý tối thiểu 2 giờ và tối đa 24 giờ."},
+        search_context_called=True,
+    )
+
+
+def test_r2_operational_catalog_nested_required_and_litellm_stale_thinking_cleanup() -> None:
+    from sag_api.core.litellm_policy import apply_litellm_completion_policy
+
+    # 1) Challenger NB4: non-iterable nested `required` does not crash render_tool_signature
+    spec = OperationalToolSpec(
+        name="t",
+        summary="s",
+        description="d",
+        input_schema={
+            "properties": {
+                "cfg": {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}},
+                    "required": 123,
+                }
+            }
+        },
+        read_only=True,
+        destructive=False,
+        write_policy="read",
+        output_hint="",
+    )
+    rendered = OperationalCatalog("h", [spec]).render_tool_signature(spec)
+    assert "t(" in rendered
+
+    # 2) Challenger NB6: stale extra_body["enable_thinking"]=True is cleared when setting thinking={"type":"disabled"}
+    for model_name in ("deepseek-v4-flash", "claude-sonnet-4"):
+        s = Settings(_env_file=None, llm_provider="openai", llm_model=model_name, llm_api_key="sk-test12345678")
+        req = apply_litellm_completion_policy(
+            s,
+            {
+                "model": model_name,
+                "messages": [{"role": "user", "content": "hi"}],
+                "extra_body": {"enable_thinking": True},
+                "_sag_thinking_override": (False, None),
+            },
+        )
+        assert req["extra_body"].get("thinking") == {"type": "disabled"}
+        assert "enable_thinking" not in req["extra_body"]
+
+    # 3) Temporal non-temporal "dẫn đầu 2025" / "đứng đầu 2025" excluded
+    assert temporal_date_parser.extract_as_of_datetime("Top công ty dẫn đầu 2025") is None
+    assert temporal_date_parser.extract_as_of_datetime("Doanh nghiệp đứng đầu 2025") is None

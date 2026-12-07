@@ -13,7 +13,6 @@ _MIN_YEAR = 1970
 _MAX_YEAR = 2100
 _DAYS_IN_MONTH = (0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
 
-_WS_RE = re.compile(r"\s+")
 _ASCII_LETTER_RE = re.compile(r"[a-z]")
 _WORD_CHAR_RE = re.compile(r"[a-zà-ỹ0-9_]")
 
@@ -155,7 +154,7 @@ _EARLY_YEAR_RE = re.compile(
 # (e.g., "Top công ty hàng đầu 2025", "lần đầu 2025", "ban đầu 2025", "tốp đầu 2025").
 _EARLY_NON_TEMPORAL_PREFIX_RE = re.compile(
     r"(?:^|[\s,(;:])(?:"
-    r"hàng|hang|lần|lan|ban|bước|buoc|giai đoạn|giai doan|tốp|top"
+    r"hàng|hang|lần|lan|ban|bước|buoc|giai đoạn|giai doan|tốp|top|dẫn|dan|đứng|dung"
     r") $"
 )
 _EN_MONTH_SUBSTRS: tuple[str, ...] = (

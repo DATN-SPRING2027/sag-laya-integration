@@ -277,6 +277,8 @@ def apply_litellm_completion_policy(
             else:
                 extra_body.pop("chat_template_kwargs", None)
         if _is_deepseek_v4(model):
+            extra_body.pop("enable_thinking", None)
+            extra_body.pop("thinking_budget", None)
             extra_body["thinking"] = {"type": "enabled" if req_enabled else "disabled"}
         elif uses_enable_body:
             extra_body["enable_thinking"] = bool(req_enabled)
@@ -285,6 +287,8 @@ def apply_litellm_completion_policy(
             else:
                 extra_body.pop("thinking_budget", None)
         else:
+            extra_body.pop("enable_thinking", None)
+            extra_body.pop("thinking_budget", None)
             if req_enabled:
                 thinking_payload: dict[str, Any] = {"type": "enabled"}
                 if req_budget is not None and int(req_budget) > 0:
