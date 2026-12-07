@@ -12,7 +12,7 @@ import {
 import { useTranslations } from "next-intl";
 
 import type { MessageStep } from "@/lib/types";
-import { toolScope } from "@/lib/agent-run-activity";
+import { KNOWLEDGE_TOOL_NAMES, toolScope } from "@/lib/agent-run-activity";
 import {
   computeBudgetBreakdown,
   normalizeSessionContextAudit,
@@ -99,7 +99,7 @@ function SessionContextInlineDetails({ step }: { step: AgentActivityStep }) {
           <span className="block text-[10px] text-muted-foreground/75">
             {t("sessionContext.ablation")}
           </span>
-          <span className="font-mono text-foreground/85">{audit.ablation}</span>
+          <span className="font-mono text-foreground/85">{audit.ablation || "—"}</span>
         </div>
         <div>
           <span className="block text-[10px] text-muted-foreground/75">
@@ -162,7 +162,9 @@ function ToolRunDetails({
               <dd className="break-words text-foreground/80">
                 {scope.kind === "internet"
                   ? t("internet")
-                  : scope.sources.map((source) => source.name).join(t("separator"))}
+                  : scope.kind === "operational"
+                    ? t("operational")
+                    : scope.sources.map((source) => source.name).join(t("separator"))}
               </dd>
             </>
           )}
@@ -397,9 +399,15 @@ export function AgentActivityTimeline({
               ? String(step.arguments.query)
               : step.arguments?.name !== undefined
                 ? String(step.arguments.name)
-                : typeof step.args === "string"
-                  ? step.args
-                  : argumentPreview(step.arguments ?? step.args);
+                : step.arguments?.document !== undefined
+                  ? String(step.arguments.document)
+                  : step.arguments?.ref !== undefined
+                    ? String(step.arguments.ref)
+                    : step.arguments?.filter !== undefined
+                      ? String(step.arguments.filter)
+                      : typeof step.args === "string"
+                        ? step.args
+                        : argumentPreview(step.arguments ?? step.args);
             const hasDetails =
               step.kind === "tool" &&
               (Boolean(step.arguments && Object.keys(step.arguments).length) ||
@@ -412,13 +420,23 @@ export function AgentActivityTimeline({
               ? t("tools.searchContext")
               : step.name === "get_entity"
                 ? t("tools.getEntity")
-                : step.name === "get_time"
-                  ? t("tools.getTime")
-                  : step.name === "web_search"
-                    ? t("tools.webSearch")
-                    : step.name === "open_webpage"
-                      ? t("tools.openWebPage")
-                      : step.label || step.name || t("tool");
+                : step.name === "read_document_section"
+                  ? t("tools.readDocumentSection")
+                  : step.name === "expand_evidence"
+                    ? t("tools.expandEvidence")
+                    : step.name === "list_documents"
+                      ? t("tools.listDocuments")
+                      : step.name === "execute_code"
+                        ? t("tools.executeCode")
+                        : step.name === "search_tools"
+                          ? t("tools.searchTools")
+                          : step.name === "get_time"
+                            ? t("tools.getTime")
+                            : step.name === "web_search"
+                              ? t("tools.webSearch")
+                              : step.name === "open_webpage"
+                                ? t("tools.openWebPage")
+                                : step.label || step.name || t("tool");
 
             return (
               <div key={key}>
@@ -482,7 +500,7 @@ export function AgentActivityTimeline({
                       {!isActive && (
                         <>
                           {" · "}
-                          {step.name === "search_context" && typeof step.count === "number"
+                          {step.name && KNOWLEDGE_TOOL_NAMES.has(step.name) && typeof step.count === "number"
                             ? t("retrieved", { count: step.count })
                             : ""}
                           {formatDuration(elapsed)}

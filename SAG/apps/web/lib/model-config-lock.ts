@@ -6,6 +6,7 @@ const LLM_FIELDS = new Set([
   "llm_temperature",
   "llm_max_tokens",
   "llm_context_window",
+  "llm_effective_context_window",
   "llm_timeout_ms",
   "llm_max_retries",
   "decision_provider",

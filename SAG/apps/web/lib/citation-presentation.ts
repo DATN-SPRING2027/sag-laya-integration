@@ -1,14 +1,21 @@
 import type { Citation } from "./types";
 import { clientErrorMessage } from "../i18n/client-errors";
+export {
+  extractAnswerCitationRefs,
+  parseCitationBrackets,
+  type ParsedCitationBracket,
+  type ParsedCitationToken,
+} from "./session-context-presentation";
 
 // Tool content may contain OpenAI's private-use citation delimiters
 // (`\uE200cite\uE202turn…\uE201`) or lossy square/replacement variants.
-// These are transport markers, not readable source content.
+// Require at least one explicit private-use/replacement delimiter so ordinary
+// ASCII identifiers like `citeturn1` are never stripped.
 const RAW_CITATION_TOKEN =
-  /[\ue200\u25a1\ufffd]?cite(?:[\ue202\u25a1\ufffd]?turn[a-z0-9]+)+[\ue201\u25a1\ufffd]?/gi;
+  /(?:[\ue200\u25a1\ufffd]cite(?:[\ue202\u25a1\ufffd]?turn[a-z0-9]+)+[\ue201\u25a1\ufffd]?|cite(?:[\ue202\u25a1\ufffd]turn[a-z0-9]+)+[\ue201\u25a1\ufffd]?)/gi;
 
 export interface CitationCopy {
-  mode: "event" | "external" | "source_only";
+  mode: "event" | "external" | "operational" | "source_only";
   title: string;
   body: string;
   meta: string;
@@ -81,6 +88,19 @@ function externalMeta(citation: Citation, title: string): string {
  * chunk remains traceability data and is deliberately not promoted into card copy.
  */
 export function citationCopy(citation: Citation, fallbackIndex: number): CitationCopy {
+  if (citation.kind === "operational" || citation.provenance === "operational_live") {
+    const refLabel = citation.ref || `R${citation.n || fallbackIndex}`;
+    const title = cleanCitationText(citation.tool)
+      || cleanCitationText(citation.heading)
+      || clientErrorMessage("operationalSource", { label: refLabel });
+    return {
+      mode: "operational",
+      title,
+      body: cleanCitationText(citation.summary || citation.snippet),
+      meta: cleanCitationText(citation.fetched_at),
+    };
+  }
+
   if (citation.kind === "external") {
     const source = cleanCitationText(citation.source);
     const domain = externalHostname(citation.url);

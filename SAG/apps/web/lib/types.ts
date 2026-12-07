@@ -113,7 +113,18 @@ export interface CitationEventRef {
 export interface Citation {
   n: number;
   /** Missing on legacy messages; legacy citations are internal knowledge references. */
-  kind?: "internal" | "external";
+  kind?: "internal" | "external" | "operational";
+  /** Operational evidence reference tag (e.g. `R1`). */
+  ref?: string;
+  /** Operational provenance marker (e.g. `operational_live`). */
+  provenance?: string;
+  /** Live tool name that produced operational evidence. */
+  tool?: string;
+  /** ISO timestamp when operational evidence was fetched. */
+  fetched_at?: string;
+  /** Operational project scope identifiers. */
+  project_ids?: string[];
+  operational_scope?: string;
   chunk_id: string | null;
   /** Source section heading; never treat this as an extracted event title. */
   heading: string;
@@ -185,19 +196,26 @@ export interface ModelProviderSpec {
   api_key_placeholder: string;
 }
 
-export type MinerUProvider = "302" | "official";
+export type MinerUProvider = "official";
+
+export type DecisionProvider =
+  | "disabled"
+  | "siliconflow"
+  | "openai_compatible"
+  | "llm";
 
 export interface ModelConfig {
   llm_provider: ModelProviderId;
   llm_base_url: string | null;
   llm_model: string;
   llm_context_window: number;
+  llm_effective_context_window?: number | null;
   llm_temperature: number;
   llm_max_tokens: number;
   llm_timeout_ms: number;
   llm_max_retries: number;
   llm_api_key_set: boolean;
-  decision_provider: "siliconflow" | "disabled";
+  decision_provider: DecisionProvider;
   decision_model: string;
   siliconflow_api_key_set: boolean;
   embedding_model: string;
@@ -205,9 +223,9 @@ export interface ModelConfig {
   embedding_dimensions: number | null;
   embedding_api_key_set: boolean;
   document_parser: DocumentParser;
-  mineru_provider: MinerUProvider;
+  mineru_provider: MinerUProvider | "302";
   mineru_base_url: string | null;
-  mineru_version: "2.0" | "2.5";
+  mineru_version?: "2.0" | "2.5";
   mineru_official_model: "pipeline" | "vlm";
   mineru_api_key_set: boolean;
   effective_document_parser: EffectiveDocumentParser;
@@ -216,7 +234,7 @@ export interface ModelConfig {
   document_chunk_mode: "standard" | "heading_strict";
   search_strategy: SearchStrategy;
   search_top_k: number;
-  sag_language: "zh" | "en";
+  sag_language: "zh" | "en" | "vi";
   sources: Partial<Record<Exclude<keyof ModelConfig, "sources" | "locked_fields">, "default" | "database" | "environment_policy">>;
   locked_fields: string[];
 }
@@ -227,11 +245,12 @@ export type ModelConfigPatch = Partial<{
   llm_api_key: string;
   llm_model: string;
   llm_context_window: number;
+  llm_effective_context_window: number | null;
   llm_temperature: number;
   llm_max_tokens: number;
   llm_timeout_ms: number;
   llm_max_retries: number;
-  decision_provider: ModelConfig["decision_provider"];
+  decision_provider: DecisionProvider;
   decision_model: string;
   siliconflow_api_key: string;
   embedding_model: string;
@@ -241,7 +260,6 @@ export type ModelConfigPatch = Partial<{
   document_parser: DocumentParser;
   mineru_provider: MinerUProvider;
   mineru_base_url: string | null;
-  mineru_version: "2.0" | "2.5";
   mineru_official_model: "pipeline" | "vlm";
   mineru_api_key: string;
   document_extract_concurrency: number;
@@ -249,7 +267,7 @@ export type ModelConfigPatch = Partial<{
   document_chunk_mode: "standard" | "heading_strict";
   search_strategy: SearchStrategy;
   search_top_k: number;
-  sag_language: "zh" | "en";
+  sag_language: "zh" | "en" | "vi";
 }>;
 
 export interface ModelSetupStatus {
@@ -370,11 +388,13 @@ export interface RejectedCandidateTrace {
   raw_score: number;
   epistemic_status: EpistemicStatus;
   reason_code: RejectionReasonCode;
+  superseded_by_turn_id?: string | null;
   detail: string;
 }
 
 export interface BackendSessionCitationTrace {
   kind?: string;
+  closure_reason?: string;
   ref: string;
   primary_message_id: string | null;
   message_ids: string[];
@@ -451,7 +471,7 @@ export interface MessageStep {
   arguments?: Record<string, unknown>;
   details?: {
     count?: number;
-    scope?: "knowledge" | "internet";
+    scope?: "knowledge" | "internet" | "operational";
     sources?: { id?: string; name?: string }[];
     matches?: {
       n?: number;
@@ -707,6 +727,8 @@ export interface UniverseKnowledgeUnit {
   evidence_count?: number;
   cross_doc_synapse_count?: number;
   checksum?: string;
+  display_title?: string | null;
+  is_superseded?: boolean;
 }
 
 export interface UniverseKnowledgeEdge {

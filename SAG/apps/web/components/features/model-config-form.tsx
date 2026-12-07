@@ -23,24 +23,21 @@ import { Slider } from "@/components/ui/slider";
 import { Spinner } from "@/components/ui/spinner";
 import { api, ApiError } from "@/lib/api";
 import { isLlmConfigLocked } from "@/lib/model-config-lock";
-import { mineruProviderBaseUrl } from "@/lib/mineru-config";
+import {
+  MINERU_OFFICIAL_BASE_URL,
+  normalizeMinerUProvider,
+  sanitizeMinerUBaseUrl,
+} from "@/lib/mineru-config";
 import { getDiagnosticsStore } from "@/lib/diagnostics";
 import type {
+  DecisionProvider,
+  MinerUProvider,
   ModelConfig,
   ModelConfigPatch,
   ModelProviderId,
   ModelProviderSpec,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
-
-function is302Api(url: string | null) {
-  try {
-    const host = new URL(url ?? "").hostname;
-    return host === "api.302.ai" || host === "api.302ai.cn";
-  } catch {
-    return false;
-  }
-}
 
 export function ModelConfigForm() {
   const t = useTranslations("ModelConfig");
@@ -61,6 +58,7 @@ export function ModelConfigForm() {
   const [timeoutMs, setTimeoutMs] = React.useState(60_000);
   const [maxRetries, setMaxRetries] = React.useState(2);
   const [ctxWindow, setCtxWindow] = React.useState(128000);
+  const [effectiveCtxWindow, setEffectiveCtxWindow] = React.useState("");
   const [embModel, setEmbModel] = React.useState("");
   const [embBaseUrl, setEmbBaseUrl] = React.useState("");
   const [embKey, setEmbKey] = React.useState("");
@@ -68,19 +66,19 @@ export function ModelConfigForm() {
   const [documentParser, setDocumentParser] =
     React.useState<ModelConfig["document_parser"]>("auto");
   const [mineruProvider, setMineruProvider] =
-    React.useState<ModelConfig["mineru_provider"]>("302");
+    React.useState<MinerUProvider>("official");
   const [mineruBaseUrl, setMineruBaseUrl] = React.useState("");
-  const [mineruVersion, setMineruVersion] =
-    React.useState<ModelConfig["mineru_version"]>("2.5");
   const [mineruOfficialModel, setMineruOfficialModel] =
     React.useState<ModelConfig["mineru_official_model"]>("vlm");
   const [mineruKey, setMineruKey] = React.useState("");
   const [decisionProvider, setDecisionProvider] =
-    React.useState<ModelConfig["decision_provider"]>("siliconflow");
-  const [decisionModel, setDecisionModel] = React.useState("Kev-4b");
+    React.useState<DecisionProvider>("disabled");
+  const [decisionModel, setDecisionModel] = React.useState("");
   const [siliconflowKey, setSiliconflowKey] = React.useState("");
 
-  const [decisionTestQuery, setDecisionTestQuery] = React.useState("Xin chào bạn, hôm nay thế nào?");
+  const [decisionTestQuery, setDecisionTestQuery] = React.useState(() =>
+    t("decisionRouterTestDefaultQuery"),
+  );
   const [decisionTesting, setDecisionTesting] = React.useState(false);
   const [decisionResult, setDecisionResult] = React.useState<{
     query: string;
@@ -102,12 +100,21 @@ export function ModelConfigForm() {
       const res = await api.routeDecision(decisionTestQuery.trim());
       setDecisionResult(res);
       if (res.fallback_used) {
-        toast.warning(`Decision Router đang fallback: ${res.fallback_reason ?? "unknown"}`);
+        toast.warning(
+          t("decisionRouterFallbackToast", {
+            reason: res.fallback_reason ?? t("decisionRouterUnknownReason"),
+          }),
+        );
       } else {
-        toast.success(`Đã phân loại bằng ${res.model} trong ${res.latency_ms}ms`);
+        toast.success(
+          t("decisionRouterSuccessToast", {
+            model: res.model,
+            latency: res.latency_ms,
+          }),
+        );
       }
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : "Không thể gọi Decision Router");
+      toast.error(err instanceof ApiError ? err.message : t("decisionRouterErrorToast"));
     } finally {
       setDecisionTesting(false);
     }
@@ -123,16 +130,20 @@ export function ModelConfigForm() {
     setTimeoutMs(config.llm_timeout_ms ?? 60_000);
     setMaxRetries(config.llm_max_retries ?? 2);
     setCtxWindow(config.llm_context_window ?? 128000);
+    setEffectiveCtxWindow(
+      config.llm_effective_context_window != null
+        ? String(config.llm_effective_context_window)
+        : "",
+    );
     setEmbModel(config.embedding_model);
     setEmbBaseUrl(config.embedding_base_url ?? "");
     setEmbDims(config.embedding_dimensions != null ? String(config.embedding_dimensions) : "");
     setDocumentParser(config.document_parser);
-    setMineruProvider(config.mineru_provider);
-    setMineruBaseUrl(config.mineru_base_url ?? "");
-    setMineruVersion(config.mineru_version);
-    setMineruOfficialModel(config.mineru_official_model);
-    setDecisionProvider(config.decision_provider);
-    setDecisionModel(config.decision_model);
+    setMineruProvider(normalizeMinerUProvider(config.mineru_provider));
+    setMineruBaseUrl(sanitizeMinerUBaseUrl(config.mineru_base_url));
+    setMineruOfficialModel(config.mineru_official_model ?? "vlm");
+    setDecisionProvider(config.decision_provider ?? "disabled");
+    setDecisionModel(config.decision_model ?? "");
     setSiliconflowKey("");
     setLlmKey("");
     setEmbKey("");
@@ -156,6 +167,7 @@ export function ModelConfigForm() {
         llm_base_url: config.llm_base_url,
         llm_model: config.llm_model,
         llm_context_window: config.llm_context_window,
+        llm_effective_context_window: config.llm_effective_context_window ?? null,
         llm_temperature: config.llm_temperature,
         llm_max_tokens: config.llm_max_tokens,
         llm_timeout_ms: config.llm_timeout_ms,
@@ -164,9 +176,8 @@ export function ModelConfigForm() {
         embedding_base_url: config.embedding_base_url,
         embedding_dimensions: config.embedding_dimensions,
         document_parser: config.document_parser,
-        mineru_provider: config.mineru_provider,
-        mineru_base_url: config.mineru_base_url,
-        mineru_version: config.mineru_version,
+        mineru_provider: normalizeMinerUProvider(config.mineru_provider),
+        mineru_base_url: sanitizeMinerUBaseUrl(config.mineru_base_url) || null,
         mineru_official_model: config.mineru_official_model,
       });
     } catch (error) {
@@ -179,6 +190,10 @@ export function ModelConfigForm() {
   }, [load]);
 
   function currentPatch(): ModelConfigPatch {
+    const parsedEffectiveCtx = effectiveCtxWindow.trim()
+      ? Math.min(2_000_000, Math.max(2048, Number(effectiveCtxWindow) || 2048))
+      : null;
+    const sanitizedMineruUrl = sanitizeMinerUBaseUrl(mineruBaseUrl) || null;
     const patch: ModelConfigPatch = {
       llm_provider: llmProvider,
       llm_base_url: llmBaseUrl.trim() || null,
@@ -188,17 +203,17 @@ export function ModelConfigForm() {
       llm_timeout_ms: timeoutMs,
       llm_max_retries: maxRetries,
       llm_context_window: ctxWindow,
+      llm_effective_context_window: parsedEffectiveCtx,
       decision_provider: decisionProvider,
-      decision_model: decisionModel.trim(),
       embedding_model: embModel.trim(),
       embedding_base_url: embBaseUrl.trim(),
       embedding_dimensions: embDims.trim() ? Number(embDims) : null,
       document_parser: documentParser,
       mineru_provider: mineruProvider,
-      mineru_base_url: mineruBaseUrl.trim() || null,
-      mineru_version: mineruVersion,
+      mineru_base_url: sanitizedMineruUrl,
       mineru_official_model: mineruOfficialModel,
     };
+    if (decisionModel.trim()) patch.decision_model = decisionModel.trim();
     if (llmKey.trim()) patch.llm_api_key = llmKey.trim();
     if (siliconflowKey.trim()) patch.siliconflow_api_key = siliconflowKey.trim();
     if (embKey.trim()) patch.embedding_api_key = embKey.trim();
@@ -219,6 +234,7 @@ export function ModelConfigForm() {
         llm_base_url: config.llm_base_url,
         llm_model: config.llm_model,
         llm_context_window: config.llm_context_window,
+        llm_effective_context_window: config.llm_effective_context_window ?? null,
         llm_temperature: config.llm_temperature,
         llm_max_tokens: config.llm_max_tokens,
         llm_timeout_ms: config.llm_timeout_ms,
@@ -229,9 +245,8 @@ export function ModelConfigForm() {
         embedding_base_url: config.embedding_base_url,
         embedding_dimensions: config.embedding_dimensions,
         document_parser: config.document_parser,
-        mineru_provider: config.mineru_provider,
-        mineru_base_url: config.mineru_base_url,
-        mineru_version: config.mineru_version,
+        mineru_provider: normalizeMinerUProvider(config.mineru_provider),
+        mineru_base_url: sanitizeMinerUBaseUrl(config.mineru_base_url) || null,
         mineru_official_model: config.mineru_official_model,
         llm_api_key_changed: Boolean(llmKey.trim()),
         siliconflow_api_key_changed: Boolean(siliconflowKey.trim()),
@@ -300,28 +315,6 @@ export function ModelConfigForm() {
     setTestResult(null);
   }
 
-  function changeMineruProvider(value: ModelConfig["mineru_provider"]) {
-    setMineruBaseUrl(
-      mineruProviderBaseUrl(mineruBaseUrl, mineruProvider, value),
-    );
-    setMineruProvider(value);
-    setTestResult(null);
-  }
-
-  async function setup302MinerU() {
-    setSaving(true);
-    try {
-      const { config } = await api.setup302MinerU();
-      hydrate(config);
-      await refreshCapabilities();
-      toast.success(t("mineruEnabled"));
-    } catch (error) {
-      toast.error(error instanceof ApiError ? error.message : t("mineruFailed"));
-    } finally {
-      setSaving(false);
-    }
-  }
-
   if (loadError) {
     return (
       <SettingsSection title={t("title")} description={t("description")}>
@@ -372,9 +365,6 @@ export function ModelConfigForm() {
     cfg.llm_api_key_set && cfg.llm_provider === llmProvider
       ? t("keyConfigured")
       : providerSpec.api_key_placeholder;
-  const canReuse302Key =
-    (cfg.llm_api_key_set && is302Api(cfg.llm_base_url)) ||
-    (cfg.embedding_api_key_set && is302Api(cfg.embedding_base_url));
 
   return (
     <div className="flex flex-col gap-6">
@@ -460,6 +450,22 @@ export function ModelConfigForm() {
                 }
               />
               <FieldDescription>{t("contextWindowDescription")}</FieldDescription>
+            </Field>
+            <Field>
+              <FieldLabel htmlFor="llm-effective-ctxwin">
+                {t("effectiveContextWindow")}
+              </FieldLabel>
+              <Input
+                id="llm-effective-ctxwin"
+                type="number"
+                min={2048}
+                max={2000000}
+                value={effectiveCtxWindow}
+                disabled={llmLocked}
+                onChange={(event) => setEffectiveCtxWindow(event.target.value)}
+                placeholder={t("effectiveContextWindowPlaceholder")}
+              />
+              <FieldDescription>{t("effectiveContextWindowDescription")}</FieldDescription>
             </Field>
             <Field>
               <FieldLabel htmlFor="llm-maxtok">{t("maxOutputTokens")}</FieldLabel>
@@ -582,7 +588,7 @@ export function ModelConfigForm() {
                 id="emb-url"
                 value={embBaseUrl}
                 onChange={(event) => setEmbBaseUrl(event.target.value)}
-                placeholder="https://api.302ai.cn/v1"
+                placeholder={t("embeddingBaseUrlPlaceholder")}
               />
             </Field>
             <Field>
@@ -641,52 +647,35 @@ export function ModelConfigForm() {
               <FieldLabel htmlFor="mineru-provider">{t("mineruProvider")}</FieldLabel>
               <Select
                 value={mineruProvider}
-                onValueChange={(value) =>
-                  changeMineruProvider(value as ModelConfig["mineru_provider"])
-                }
+                onValueChange={() => {
+                  setMineruProvider("official");
+                  setTestResult(null);
+                }}
               >
                 <SelectTrigger id="mineru-provider">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="302">302.AI</SelectItem>
                   <SelectItem value="official">{t("mineruProviderOfficial")}</SelectItem>
                 </SelectContent>
               </Select>
             </Field>
             <Field>
-              <FieldLabel htmlFor="mineru-model">
-                {mineruProvider === "302" ? t("mineruVersion") : t("mineruModel")}
-              </FieldLabel>
+              <FieldLabel htmlFor="mineru-model">{t("mineruModel")}</FieldLabel>
               <Select
-                value={
-                  mineruProvider === "302" ? mineruVersion : mineruOfficialModel
-                }
+                value={mineruOfficialModel}
                 onValueChange={(value) => {
-                  if (mineruProvider === "302") {
-                    setMineruVersion(value as ModelConfig["mineru_version"]);
-                  } else {
-                    setMineruOfficialModel(
-                      value as ModelConfig["mineru_official_model"],
-                    );
-                  }
+                  setMineruOfficialModel(
+                    value as ModelConfig["mineru_official_model"],
+                  );
                 }}
               >
                 <SelectTrigger id="mineru-model">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {mineruProvider === "302" ? (
-                    <>
-                      <SelectItem value="2.5">2.5</SelectItem>
-                      <SelectItem value="2.0">2.0</SelectItem>
-                    </>
-                  ) : (
-                    <>
-                      <SelectItem value="vlm">VLM</SelectItem>
-                      <SelectItem value="pipeline">Pipeline</SelectItem>
-                    </>
-                  )}
+                  <SelectItem value="vlm">VLM</SelectItem>
+                  <SelectItem value="pipeline">Pipeline</SelectItem>
                 </SelectContent>
               </Select>
             </Field>
@@ -696,30 +685,9 @@ export function ModelConfigForm() {
                 id="mineru-url"
                 value={mineruBaseUrl}
                 onChange={(event) => setMineruBaseUrl(event.target.value)}
-                placeholder={
-                  mineruProvider === "302"
-                    ? "https://api.302ai.cn"
-                    : "https://mineru.net/api/v4"
-                }
+                placeholder={MINERU_OFFICIAL_BASE_URL}
               />
-              <FieldDescription>
-                {mineruProvider === "302"
-                  ? t("mineru302Pricing")
-                  : t("mineruOfficialPricing")}
-              </FieldDescription>
-              {mineruProvider === "302" && canReuse302Key && !cfg.mineru_api_key_set && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  disabled={saving || testing}
-                  onClick={() => void setup302MinerU()}
-                  className="w-fit"
-                >
-                  <Sparkles />
-                  {t("reuse302Key")}
-                </Button>
-              )}
+              <FieldDescription>{t("mineruOfficialPricing")}</FieldDescription>
             </Field>
             <Field>
               <FieldLabel htmlFor="mineru-key">MinerU API Key</FieldLabel>
@@ -738,53 +706,67 @@ export function ModelConfigForm() {
       </SettingsSection>
 
       <SettingsSection
-        title="Decision Router (Kev-4B / SiliconFlow)"
-        description="Kev-4B phân loại ý định qua SiliconFlow. Lỗi hoặc thiếu API key sẽ fallback sang truy xuất."
+        title={t("decisionRouterTitle")}
+        description={t("decisionRouterDescription")}
       >
         <SettingsRow
-          title="Mô hình quyết định"
-          description="API key SiliconFlow này tách riêng, không thay đổi LLM dùng để trả lời hoặc trích xuất."
+          title={t("decisionRouterRowTitle")}
+          description={t("decisionRouterRowDescription")}
         >
           <div className="flex flex-col gap-4">
             <div className="grid gap-4 sm:grid-cols-2">
               <Field>
-                <FieldLabel htmlFor="decision-provider">Decision Router</FieldLabel>
+                <FieldLabel htmlFor="decision-provider">
+                  {t("decisionRouterProviderLabel")}
+                </FieldLabel>
                 <Select
                   value={decisionProvider}
-                  onValueChange={(value) => setDecisionProvider(value as ModelConfig["decision_provider"])}
+                  onValueChange={(value) => setDecisionProvider(value as DecisionProvider)}
                   disabled={llmLocked}
                 >
                   <SelectTrigger id="decision-provider">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="siliconflow">SiliconFlow — Kev-4B</SelectItem>
-                    <SelectItem value="disabled">Tắt, luôn truy xuất</SelectItem>
+                    <SelectItem value="disabled">{t("decisionRouterDisabled")}</SelectItem>
+                    <SelectItem value="llm">{t("decisionRouterMainLlm")}</SelectItem>
+                    <SelectItem value="siliconflow">{t("decisionRouterSiliconFlow")}</SelectItem>
+                    <SelectItem value="openai_compatible">
+                      {t("decisionRouterOpenAiCompatible")}
+                    </SelectItem>
                   </SelectContent>
                 </Select>
                 <FieldDescription>
-                  {decisionProvider === "siliconflow"
-                    ? cfg.siliconflow_api_key_set || siliconflowKey.trim()
-                      ? "SiliconFlow đã có API key."
-                      : "Thêm API key để bật Kev-4B; nếu thiếu, SAG sẽ fallback sang truy xuất."
-                    : "Không gọi mô hình quyết định; mọi câu hỏi tiếp tục truy xuất."}
+                  {decisionProvider === "disabled"
+                    ? t("decisionRouterDisabledDescription")
+                    : decisionProvider === "llm"
+                      ? t("decisionRouterMainLlmDescription")
+                      : cfg.siliconflow_api_key_set || siliconflowKey.trim()
+                        ? t("decisionRouterKeyConfigured")
+                        : t("decisionRouterKeyMissing")}
                 </FieldDescription>
               </Field>
-              {decisionProvider === "siliconflow" && (
+              {(decisionProvider === "siliconflow" ||
+                decisionProvider === "openai_compatible") && (
                 <Field>
-                  <FieldLabel htmlFor="decision-model">SiliconFlow model ID</FieldLabel>
+                  <FieldLabel htmlFor="decision-model">
+                    {t("decisionRouterModelLabel")}
+                  </FieldLabel>
                   <Input
                     id="decision-model"
                     value={decisionModel}
                     disabled={llmLocked}
                     onChange={(event) => setDecisionModel(event.target.value)}
-                    placeholder="Kev-4b"
+                    placeholder={t("decisionRouterModelPlaceholder")}
                   />
                 </Field>
               )}
-              {decisionProvider === "siliconflow" && (
+              {(decisionProvider === "siliconflow" ||
+                decisionProvider === "openai_compatible") && (
                 <Field className="sm:col-span-2">
-                  <FieldLabel htmlFor="siliconflow-key">SiliconFlow API Key</FieldLabel>
+                  <FieldLabel htmlFor="siliconflow-key">
+                    {t("decisionRouterApiKeyLabel")}
+                  </FieldLabel>
                   <Input
                     id="siliconflow-key"
                     type="password"
@@ -795,7 +777,7 @@ export function ModelConfigForm() {
                     placeholder={cfg.siliconflow_api_key_set ? t("keyConfigured") : "sk-…"}
                   />
                   <FieldDescription>
-                    Key được lưu ở SAG và không gửi về trình duyệt sau khi lưu. Hãy lưu cấu hình trước khi chạy kiểm tra.
+                    {t("decisionRouterSecretDescription")}
                   </FieldDescription>
                 </Field>
               )}
@@ -803,13 +785,13 @@ export function ModelConfigForm() {
 
             <div className="rounded-lg border bg-muted/30 p-3.5">
               <div className="text-xs font-semibold uppercase tracking-wider text-muted-foreground mb-2">
-                Kiểm tra Decision Router
+                {t("decisionRouterTestTitle")}
               </div>
               <div className="flex flex-col gap-2 sm:flex-row">
                 <Input
                   value={decisionTestQuery}
                   onChange={(event) => setDecisionTestQuery(event.target.value)}
-                  placeholder="Nhập câu hỏi thử nghiệm"
+                  placeholder={t("decisionRouterTestPlaceholder")}
                   className="flex-1 text-sm"
                   onKeyDown={(event) => {
                     if (event.key === "Enter") {
@@ -827,29 +809,48 @@ export function ModelConfigForm() {
                   className="whitespace-nowrap"
                 >
                   {decisionTesting ? <Spinner /> : <Sparkles className="size-4" />}
-                  Kiểm tra Kev-4B
+                  {t("decisionRouterTestButton")}
                 </Button>
               </div>
 
               {decisionResult && (
                 <div className="mt-3 rounded-md border bg-background p-3 text-xs flex flex-col gap-2">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-semibold text-foreground">Kết quả:</span>
-                    <span className="rounded bg-muted px-2 py-0.5">Model: {decisionResult.model}</span>
+                    <span className="font-semibold text-foreground">
+                      {t("decisionRouterResultLabel")}
+                    </span>
+                    <span className="rounded bg-muted px-2 py-0.5">
+                      {t("decisionRouterModelBadge", { model: decisionResult.model })}
+                    </span>
                     {decisionResult.fallback_used ? (
                       <span className="rounded bg-amber-500/10 px-2 py-0.5 text-amber-700 dark:text-amber-400">
-                        Fallback: {decisionResult.fallback_reason}
+                        {t("decisionRouterFallbackBadge", {
+                          reason:
+                            decisionResult.fallback_reason ??
+                            t("decisionRouterUnknownReason"),
+                        })}
                       </span>
                     ) : (
                       <>
                         <span className="rounded bg-muted px-2 py-0.5">
-                          Ý định: <strong className="text-foreground">{decisionResult.is_chitchat ? "Chitchat" : "Tra cứu"}</strong>
+                          {t("decisionRouterIntentLabel")}{" "}
+                          <strong className="text-foreground">
+                            {decisionResult.is_chitchat
+                              ? t("decisionRouterIntentChitchat")
+                              : t("decisionRouterIntentRetrieval")}
+                          </strong>
                         </span>
                         <span className="rounded bg-muted px-2 py-0.5">
-                          Độ trễ: <strong className="text-foreground">{decisionResult.latency_ms}ms</strong>
+                          {t("decisionRouterLatencyLabel")}{" "}
+                          <strong className="text-foreground">
+                            {decisionResult.latency_ms}ms
+                          </strong>
                         </span>
                         <span className="rounded bg-muted px-2 py-0.5">
-                          Độ tin cậy: <strong className="text-foreground">{(decisionResult.confidence * 100).toFixed(1)}%</strong>
+                          {t("decisionRouterConfidenceLabel")}{" "}
+                          <strong className="text-foreground">
+                            {(decisionResult.confidence * 100).toFixed(1)}%
+                          </strong>
                         </span>
                       </>
                     )}

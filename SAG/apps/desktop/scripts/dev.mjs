@@ -7,8 +7,18 @@ const require = createRequire(import.meta.url);
 const desktopRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const webRoot = path.resolve(desktopRoot, "../web");
 const apiRoot = path.resolve(desktopRoot, "../api");
-const apiUrl = "http://127.0.0.1:8000/api/v1/system/health";
-const webUrl = "http://127.0.0.1:3002";
+const apiHost = process.env.SAG_DESKTOP_API_HOST?.trim() || "127.0.0.1";
+const apiPort = process.env.SAG_DESKTOP_API_PORT?.trim() || "8000";
+const apiOrigin = `http://${apiHost}:${apiPort}`;
+const apiUrl = `${apiOrigin}/api/v1/system/health`;
+const webPort = process.env.SAG_DESKTOP_DEV_WEB_PORT?.trim() || "3002";
+const webUrl = process.env.SAG_DESKTOP_DEV_WEB_URL?.trim() || `http://${apiHost}:${webPort}`;
+const startupTimeoutMs = Number.parseInt(
+  process.env.SAG_DESKTOP_STARTUP_TIMEOUT_MS?.trim() || "60000",
+  10,
+);
+const effectiveStartupTimeoutMs =
+  Number.isFinite(startupTimeoutMs) && startupTimeoutMs > 0 ? startupTimeoutMs : 60_000;
 const children = [];
 let stopping = false;
 
@@ -21,7 +31,7 @@ async function reachable(url) {
   }
 }
 
-async function waitFor(url, timeoutMs = 60_000) {
+async function waitFor(url, timeoutMs = effectiveStartupTimeoutMs) {
   const startedAt = Date.now();
   while (Date.now() - startedAt < timeoutMs) {
     if (await reachable(url)) return;
@@ -86,20 +96,22 @@ if (!(await reachable(apiUrl))) {
       "uvicorn",
       "sag_api.main:app",
       "--host",
-      "127.0.0.1",
+      apiHost,
       "--port",
-      "8000",
+      apiPort,
     ],
     { cwd: apiRoot, env: { ...process.env, SAG_ENVIRONMENT: "dev" } },
   );
 }
 
 if (!(await reachable(webUrl))) {
-  start("Web", "npm", ["run", "dev"], {
+  start("Web", "npm", ["run", "dev", "--", "--port", webPort], {
     cwd: webRoot,
     env: {
       ...process.env,
-      NEXT_PUBLIC_API_BASE: "http://127.0.0.1:8000",
+      SAG_API_INTERNAL_URL: apiOrigin,
+      SAG_API_URL: apiOrigin,
+      NEXT_PUBLIC_API_BASE: apiOrigin,
       NEXT_PUBLIC_ENABLE_WINDOW_SCALING: "false",
     },
   });
@@ -112,6 +124,8 @@ const electron = start("Electron", electronPath, [desktopRoot], {
   cwd: desktopRoot,
   env: {
     ...process.env,
+    SAG_DESKTOP_API_HOST: apiHost,
+    SAG_DESKTOP_API_PORT: apiPort,
     SAG_DESKTOP_DEV_WEB_URL: webUrl,
   },
 });

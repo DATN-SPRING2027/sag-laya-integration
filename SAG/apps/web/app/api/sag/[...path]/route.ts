@@ -10,9 +10,27 @@ const SAFE_PROJECT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 function resolveUpstreamBase(): string {
   const raw =
     process.env.SAG_API_INTERNAL_URL ||
+    process.env.SAG_API_URL ||
+    process.env.NEXT_PUBLIC_SAG_API_URL ||
     process.env.NEXT_PUBLIC_API_BASE ||
     "http://localhost:8000";
   return raw.replace(/\/+$/, "");
+}
+
+function resolveProxyTimeoutMs(req: NextRequest, path: string[]): number | null {
+  const accept = (req.headers.get("accept") ?? "").toLowerCase();
+  const isStreaming =
+    accept.includes("text/event-stream")
+    || path.at(-1) === "stream"
+    || path.at(-1) === "ask"
+    || path.at(-1) === "documents"
+    || path.at(-1) === "imports";
+  if (isStreaming) return null;
+
+  const raw = process.env.SAG_PROXY_TIMEOUT_MS?.trim();
+  if (!raw) return null;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
 function resolveContinuumConflictUrl(
@@ -20,9 +38,21 @@ function resolveContinuumConflictUrl(
   resolutionId: string,
   action: "resolve" | "reopen",
 ): string | null {
+  const template = process.env.CONTINUUM_CONFLICT_URL_TEMPLATE?.trim();
+  if (template) {
+    return template
+      .replace(/\{projectId\}/g, encodeURIComponent(projectId))
+      .replace(/\{resolutionId\}/g, encodeURIComponent(resolutionId))
+      .replace(/\{action\}/g, encodeURIComponent(action));
+  }
   const apiBase = process.env.CONTINUUM_API_BASE_URL?.trim();
   if (apiBase) {
-    return `${apiBase.replace(/\/+$/, "")}/api/v1/ai-engine/projects/${encodeURIComponent(projectId)}/conflicts/${encodeURIComponent(resolutionId)}/${action}`;
+    const prefix = (process.env.CONTINUUM_AI_ENGINE_PREFIX?.trim() || "/api/v1/ai-engine").replace(
+      /\/+$/,
+      "",
+    );
+    const normalizedPrefix = prefix.startsWith("/") ? prefix : `/${prefix}`;
+    return `${apiBase.replace(/\/+$/, "")}${normalizedPrefix}/projects/${encodeURIComponent(projectId)}/conflicts/${encodeURIComponent(resolutionId)}/${action}`;
   }
   const ssoUrl = (
     process.env.CONTINUUM_SSO_URL ||
@@ -35,9 +65,16 @@ function resolveContinuumConflictUrl(
   return `${aiEngineBase}/projects/${encodeURIComponent(projectId)}/conflicts/${encodeURIComponent(resolutionId)}/${action}`;
 }
 
+interface DecodedSagJwtClaims {
+  authMode?: string;
+  projectId?: string;
+  allowedProjectIds?: string[];
+  organizationId?: string;
+}
+
 function decodeSagJwtClaims(
   token: string | undefined,
-): { projectId?: string; organizationId?: string } {
+): DecodedSagJwtClaims {
   if (!token) return {};
   try {
     const segment = token.split(".")[1];
@@ -49,19 +86,22 @@ function decodeSagJwtClaims(
         "base64",
       ).toString("utf8"),
     ) as {
+      auth_mode?: unknown;
       project_id?: unknown;
       allowed_project_ids?: unknown;
       organization_id?: unknown;
       tenant_id?: unknown;
     };
+    const allowedProjectIds = Array.isArray(claims.allowed_project_ids)
+      ? claims.allowed_project_ids.filter(
+          (id): id is string => typeof id === "string" && SAFE_PROJECT_ID_RE.test(id),
+        )
+      : undefined;
     const projectId =
       typeof claims.project_id === "string" && SAFE_PROJECT_ID_RE.test(claims.project_id)
         ? claims.project_id
-        : Array.isArray(claims.allowed_project_ids) &&
-            claims.allowed_project_ids.length === 1 &&
-            typeof claims.allowed_project_ids[0] === "string" &&
-            SAFE_PROJECT_ID_RE.test(claims.allowed_project_ids[0])
-          ? claims.allowed_project_ids[0]
+        : allowedProjectIds && allowedProjectIds.length === 1
+          ? allowedProjectIds[0]
           : undefined;
     const organizationId =
       typeof claims.organization_id === "string" && claims.organization_id.trim()
@@ -69,10 +109,40 @@ function decodeSagJwtClaims(
         : typeof claims.tenant_id === "string" && claims.tenant_id.trim()
           ? claims.tenant_id.trim()
           : undefined;
-    return { projectId, organizationId };
+    const authMode =
+      typeof claims.auth_mode === "string" && claims.auth_mode.trim()
+        ? claims.auth_mode.trim().toLowerCase()
+        : undefined;
+    return { authMode, projectId, allowedProjectIds, organizationId };
   } catch {
     return {};
   }
+}
+
+function isContinuumConflictBffEnabled(claims: DecodedSagJwtClaims): boolean {
+  if (claims.authMode === "continuum") return true;
+  return Boolean(
+    process.env.CONTINUUM_CONFLICT_URL_TEMPLATE?.trim() ||
+      process.env.CONTINUUM_API_BASE_URL?.trim() ||
+      process.env.CONTINUUM_SSO_URL?.trim() ||
+      process.env.NEXT_PUBLIC_CONTINUUM_SSO_URL?.trim(),
+  );
+}
+
+function resolveActiveProjectId(
+  req: NextRequest,
+  claims: DecodedSagJwtClaims,
+): string | undefined {
+  if (claims.projectId) return claims.projectId;
+  const requested =
+    req.headers.get("x-project-id")?.trim() ||
+    req.nextUrl.searchParams.get("project_id")?.trim() ||
+    "";
+  if (!requested || !SAFE_PROJECT_ID_RE.test(requested)) return undefined;
+  if (claims.allowedProjectIds && claims.allowedProjectIds.includes(requested)) {
+    return requested;
+  }
+  return undefined;
 }
 
 function isSameOrigin(req: NextRequest): boolean {
@@ -97,10 +167,12 @@ async function forwardConflictWriteViaContinuumBff(
       headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
     });
   }
-  const { projectId, organizationId } = decodeSagJwtClaims(cookieToken);
+  const claims = decodeSagJwtClaims(cookieToken);
+  const projectId = resolveActiveProjectId(req, claims);
+  const organizationId = claims.organizationId;
   if (!projectId) {
     return new Response(
-      JSON.stringify({ detail: "Active single-project Continuum session is required for conflict review" }),
+      JSON.stringify({ detail: "Active project Continuum session is required for conflict review" }),
       {
         status: 403,
         headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
@@ -131,7 +203,9 @@ async function forwardConflictWriteViaContinuumBff(
   headers.set("accept", "application/json");
   headers.set("content-type", req.headers.get("content-type") || "application/json");
   headers.set("cookie", cookieHeader);
+  const configuredCsrfCookie = process.env.CONTINUUM_CSRF_COOKIE_NAME?.trim();
   const csrfToken =
+    (configuredCsrfCookie ? req.cookies.get(configuredCsrfCookie)?.value : undefined) ||
     req.cookies.get("__Host-csrf")?.value ||
     req.cookies.get("continuum_csrf")?.value ||
     req.cookies.get("csrf_token")?.value ||
@@ -182,14 +256,16 @@ async function proxyToSag(
   const method = req.method.toUpperCase();
   const cookieToken = req.cookies.get(tokenCookieName(req.headers.get("host") ?? ""))?.value;
 
-  // Route interactive Conflict Inbox writes through Continuum BE BFF for live IAM reviewer checks.
+  // Route interactive Conflict Inbox writes through Continuum BE BFF when Continuum
+  // integration is active; standalone/desktop SAG deployments proxy directly to SAG API.
   if (
     method === "POST" &&
     path.length === 5 &&
     path[0] === "api" &&
     path[1] === "v1" &&
     path[2] === "conflicts" &&
-    (path[4] === "resolve" || path[4] === "reopen")
+    (path[4] === "resolve" || path[4] === "reopen") &&
+    isContinuumConflictBffEnabled(decodeSagJwtClaims(cookieToken))
   ) {
     return forwardConflictWriteViaContinuumBff(req, path[3], path[4], cookieToken);
   }
@@ -216,11 +292,13 @@ async function proxyToSag(
   }
 
   const hasBody = method !== "GET" && method !== "HEAD";
+  const timeoutMs = resolveProxyTimeoutMs(req, path);
   const init: RequestInit = {
     method,
     headers,
     redirect: "manual",
     cache: "no-store",
+    ...(timeoutMs !== null ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
   };
   if (hasBody && req.body) {
     init.body = req.body;

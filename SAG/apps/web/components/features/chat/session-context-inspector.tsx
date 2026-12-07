@@ -21,8 +21,8 @@ import { useTranslations } from "next-intl";
 import {
   computeBudgetBreakdown,
   epistemicBadgeClasses,
-  extractSupersededByTurnId,
   normalizeViewWeights,
+  resolveSupersededByTurnId,
   type DecisionLineageModel,
 } from "@/lib/session-context-presentation";
 import type {
@@ -219,6 +219,20 @@ export function SessionContextInspector({
     return counts;
   }, [audit.rejected_candidates]);
 
+  const dynamicRejectionReasons = React.useMemo(() => {
+    const knownOrder = new Map<string, number>(
+      KNOWN_REJECTION_REASONS.map((code, idx) => [code, idx]),
+    );
+    return Array.from(reasonCounts.keys()).sort((left, right) => {
+      const leftIdx = knownOrder.get(left);
+      const rightIdx = knownOrder.get(right);
+      if (leftIdx !== undefined && rightIdx !== undefined) return leftIdx - rightIdx;
+      if (leftIdx !== undefined) return -1;
+      if (rightIdx !== undefined) return 1;
+      return left.localeCompare(right);
+    });
+  }, [reasonCounts]);
+
   const filteredRejected = React.useMemo(() => {
     if (reasonFilter === "ALL") return audit.rejected_candidates;
     return audit.rejected_candidates.filter(
@@ -271,9 +285,11 @@ export function SessionContextInspector({
               <Sparkles className="size-3" aria-hidden="true" />
               {t(`modes.${audit.mode}`)}
             </span>
-            <span className="inline-flex items-center rounded-md border bg-muted/60 px-2 py-0.5 font-mono text-[10px] font-medium text-foreground/85">
-              {audit.ablation}
-            </span>
+            {audit.ablation && (
+              <span className="inline-flex items-center rounded-md border bg-muted/60 px-2 py-0.5 font-mono text-[10px] font-medium text-foreground/85">
+                {audit.ablation}
+              </span>
+            )}
           </div>
 
           <span
@@ -358,13 +374,15 @@ export function SessionContextInspector({
               {renderTemporalLabel(audit.temporal_mode)}
             </dd>
           </div>
-          <div className="inline-flex items-center gap-1">
-            <dt className="text-muted-foreground/75">{t("meta.router")}:</dt>
-            <dd className="font-mono text-foreground/85">
-              {audit.router_model}
-              {audit.router_fallback_used ? ` (${t("meta.routerFallback")})` : ""}
-            </dd>
-          </div>
+          {audit.router_model && (
+            <div className="inline-flex items-center gap-1">
+              <dt className="text-muted-foreground/75">{t("meta.router")}:</dt>
+              <dd className="font-mono text-foreground/85">
+                {audit.router_model}
+                {audit.router_fallback_used ? ` (${t("meta.routerFallback")})` : ""}
+              </dd>
+            </div>
+          )}
           {(audit.persisted_units_written > 0 || audit.qdrant_points_upserted > 0) && (
             <div className="inline-flex items-center gap-1 tabular-nums">
               <dt className="text-muted-foreground/75">{t("meta.syncedUnits")}:</dt>
@@ -693,7 +711,7 @@ export function SessionContextInspector({
                 >
                   {t("rejected.filterAll")} ({audit.rejected_candidates.length})
                 </button>
-                {KNOWN_REJECTION_REASONS.map((code) => {
+                {dynamicRejectionReasons.map((code) => {
                   const count = reasonCounts.get(code) ?? 0;
                   if (count === 0) return null;
                   const selected = reasonFilter === code;
@@ -732,7 +750,7 @@ export function SessionContextInspector({
               ) : (
                 <div className="flex flex-col gap-2">
                   {filteredRejected.map((candidate: RejectedCandidateTrace, idx) => {
-                    const supersededByTurnId = extractSupersededByTurnId(candidate.detail);
+                    const supersededByTurnId = resolveSupersededByTurnId(candidate);
                     const loadedTurn = turnExcerptsById?.get(candidate.turn_id);
                     const displayOrdinal = loadedTurn?.ordinal ?? candidate.turn_ordinal + 1;
                     return (

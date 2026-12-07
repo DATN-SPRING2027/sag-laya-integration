@@ -1,8 +1,14 @@
 import type { UniverseKnowledgeUnit } from "./types";
 
+const DOCUMENT_EXT_RE =
+  /\.(?:docx?|pdf|markdown|md|txt|html?|epub|csv|xlsx?|pptx?|rtf|json|xml)$/i;
+
 export function knowledgeDocumentTitle(filename: string): string {
-  return filename.replace(/\.(?:docx?|pdf|md|txt)$/i, "")
-    .replace(/_v\d+(?:_SUPERSEDED)?$/i, "").replace(/_/g, " ").trim();
+  return filename
+    .replace(DOCUMENT_EXT_RE, "")
+    .replace(/_v\d+(?:_SUPERSEDED)?$/i, "")
+    .replace(/_/g, " ")
+    .trim();
 }
 
 export function knowledgePassage(content: string): { text: string; offset: number } {
@@ -13,20 +19,36 @@ export function knowledgePassage(content: string): { text: string; offset: numbe
 }
 
 export function knowledgeText(raw: string): string {
-  return raw.replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+  return raw
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    .replace(/^[\s#>*-]+/gm, "").replace(/[*`_]/g, "")
-    .replace(/\|/g, " · ").replace(/\s+/g, " ").trim();
+    .replace(/^[\s#>*-]+/gm, "")
+    .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+    .replace(/(^|[\s([{"'])__([^_\n]+)__(?=$|[\s)\]}.,:;!?"'])/g, "$1$2")
+    .replace(/(^|[\s([{"'])_([^_\n]+)_(?=$|[\s)\]}.,:;!?"'])/g, "$1$2")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/[*`]/g, "")
+    .replace(/\|/g, " · ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 const metadata = /^(?:---|(?:document[_ ]id|project[_ ]id|organization[_ ]id|owner[_ ]id|file[_ ]path|access[_ ]groups|created[_ ]at|updated[_ ]at|version|classification|scope|status)\s*[:·|])/i;
 
-export function knowledgeUnitTitle(unit: Pick<UniverseKnowledgeUnit, "label" | "preview" | "heading" | "document_name">): string {
+export function knowledgeUnitTitle(
+  unit: Pick<
+    UniverseKnowledgeUnit,
+    "label" | "preview" | "heading" | "document_name" | "display_title"
+  >,
+): string {
+  const structuredTitle = knowledgeText(unit.display_title ?? "");
+  if (structuredTitle.length >= 2) return structuredTitle;
+
   const section = unit.heading?.includes(">") ? unit.heading.split(">").at(-1)?.trim() : "";
   for (const value of [unit.label, section, knowledgePassage(unit.preview ?? "").text, unit.heading]) {
     const clean = knowledgeText(value ?? "");
     if (clean.length >= 8 && !metadata.test((value ?? "").trim()) && !metadata.test(clean) && !/^\w+[ _]?id\b/i.test(clean)) {
-      const title = clean.replace(/\s*\[(?:DOC|PRJ|NSC)[^\]]*\]/g, "");
+      const title = clean.replace(/\s*\[(?:DOC|PRJ)[^\]]*\]/g, "");
       if (title.length <= 78) return title;
     }
   }
@@ -35,7 +57,15 @@ export function knowledgeUnitTitle(unit: Pick<UniverseKnowledgeUnit, "label" | "
 
 export function knowledgePreviewScore(unit: UniverseKnowledgeUnit): number {
   const preview = unit.preview.trim();
-  if (/^(?:---|\||document_id|project_id)/i.test(preview) || /superseded|historical|historic|version lineage/i.test(`${unit.document_name} ${unit.heading}`)) return -100;
+  if (
+    unit.is_superseded === true
+    || /^(?:---|\||document_id|project_id)/i.test(preview)
+    || /\bsuperseded\b|_superseded\b|version lineage/i.test(
+      `${unit.document_name ?? ""} ${unit.heading ?? ""}`,
+    )
+  ) {
+    return -100;
+  }
   const prose = !/^[*#>-]/.test(preview);
   return (prose ? 20 : 0) + (unit.heading.includes(">") ? 8 : 0)
     + Math.min(unit.cross_doc_synapse_count ?? 0, 20) * .4
@@ -47,7 +77,7 @@ export function knowledgeRegionTitle(units: UniverseKnowledgeUnit[], routingLabe
   if (!descriptive.length) return null;
   const topics = [
     { label: "Payments", pattern: /payment|checkout/i, hint: /^HTTP$/i },
-    { label: "Partner integrations", pattern: /partner|merchant|pulsepay|integration|webhook/i, hint: /meridian/i },
+    { label: "Partner integrations", pattern: /partner|merchant|integration|webhook/i, hint: /partner|integration/i },
     { label: "Access & governance", pattern: /security|access|audit|governance/i, hint: /authorized|hmac/i },
     { label: "Search & discovery", pattern: /search|catalog|inventory|promotion|analytics/i, hint: /^SKU$/i },
     { label: "Data platform", pattern: /platform|charter|pilot|release|weekly|decision/i, hint: /^DOC$/i },

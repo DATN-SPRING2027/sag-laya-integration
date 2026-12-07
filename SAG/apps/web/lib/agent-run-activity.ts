@@ -9,8 +9,21 @@ export interface LiveStep extends MessageStep {
   progress?: string;
 }
 
+export const KNOWLEDGE_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "search_context",
+  "get_entity",
+  "read_document_section",
+  "expand_evidence",
+  "list_documents",
+]);
+
+export const OPERATIONAL_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "execute_code",
+  "search_tools",
+]);
+
 export interface ToolScope {
-  kind: "knowledge" | "internet" | null;
+  kind: "knowledge" | "internet" | "operational" | null;
   sources: NonNullable<NonNullable<MessageStep["details"]>["sources"]>;
 }
 
@@ -18,10 +31,14 @@ export function toolScope(step: MessageStep): ToolScope {
   if (step.name === "web_search" || step.details?.scope === "internet") {
     return { kind: "internet", sources: [] };
   }
-  const isKnowledgeTool = step.name === "search_context" || step.name === "get_entity";
+  const isKnowledgeTool = Boolean(step.name && KNOWLEDGE_TOOL_NAMES.has(step.name));
   if (step.details?.scope === "knowledge" || isKnowledgeTool) {
     const sources = step.details?.sources?.filter((source) => Boolean(source.name)) ?? [];
     return { kind: "knowledge", sources };
+  }
+  const isOperationalTool = Boolean(step.name && OPERATIONAL_TOOL_NAMES.has(step.name));
+  if (step.details?.scope === "operational" || isOperationalTool) {
+    return { kind: "operational", sources: [] };
   }
   return { kind: null, sources: [] };
 }
@@ -99,6 +116,51 @@ function normalizeEventRefs(value: unknown): CitationEventRef[] {
 function normalizeCitation(value: unknown): Citation | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const citation = value as Record<string, unknown>;
+  const rawRef = optionalText(citation.ref)?.trim().toUpperCase() ?? "";
+  const operationalRefMatch = /^R([1-9]\d*)$/.exec(rawRef);
+  const isOperational =
+    citation.kind === "operational"
+    || citation.provenance === "operational_live"
+    || operationalRefMatch !== null;
+
+  if (isOperational) {
+    const refNumber = operationalRefMatch
+      ? Number.parseInt(operationalRefMatch[1], 10)
+      : typeof citation.n === "number" && Number.isInteger(citation.n) && citation.n > 0
+        ? citation.n
+        : null;
+    if (!refNumber) return null;
+    const canonicalRef = `R${refNumber}`;
+    const tool = optionalText(citation.tool)?.trim() || undefined;
+    const fetchedAt = optionalText(citation.fetched_at)?.trim() || undefined;
+    const summary = optionalText(citation.summary)?.trim() || undefined;
+    const heading = optionalText(citation.heading)?.trim() || tool || canonicalRef;
+    const snippet = optionalText(citation.snippet)?.trim() || summary || "";
+    const projectIds = Array.isArray(citation.project_ids)
+      ? citation.project_ids
+          .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+          .map((id) => id.trim())
+      : undefined;
+    const operationalScope = optionalText(citation.operational_scope)?.trim() || undefined;
+    return {
+      n: refNumber,
+      kind: "operational",
+      ref: canonicalRef,
+      provenance: optionalText(citation.provenance)?.trim() || "operational_live",
+      ...(tool ? { tool } : {}),
+      ...(fetchedAt ? { fetched_at: fetchedAt } : {}),
+      ...(summary ? { summary } : {}),
+      ...(projectIds && projectIds.length ? { project_ids: projectIds } : {}),
+      ...(operationalScope ? { operational_scope: operationalScope } : {}),
+      chunk_id: null,
+      heading,
+      snippet,
+      score: 0,
+      source_id: null,
+      ...citationMapping(citation),
+    };
+  }
+
   const n = citation.n;
   if (
     typeof n !== "number"
@@ -176,14 +238,18 @@ export function citationsFromArtifacts(value: unknown): Citation[] {
 
 export function mergeCitations(current: Citation[], incoming: Citation[]): Citation[] {
   if (!incoming.length) return current;
-  const key = (citation: Citation) => citation.kind === "external"
-    ? `external:${citation.url ?? citation.n}`
-    : `internal:${citation.n}`;
+  const key = (citation: Citation) => {
+    if (citation.kind === "external") return `external:${citation.url ?? citation.n}`;
+    if (citation.kind === "operational") return `operational:${citation.ref ?? `R${citation.n}`}`;
+    return `internal:${citation.n}`;
+  };
+  const kindRank = (citation: Citation) =>
+    citation.kind === "external" ? 2 : citation.kind === "operational" ? 1 : 0;
   const byReference = new Map(current.map((citation) => [key(citation), citation]));
   incoming.forEach((citation) => byReference.set(key(citation), citation));
   return [...byReference.values()].sort((left, right) => {
-    if (left.kind === "external" && right.kind !== "external") return 1;
-    if (left.kind !== "external" && right.kind === "external") return -1;
+    const rankDiff = kindRank(left) - kindRank(right);
+    if (rankDiff !== 0) return rankDiff;
     return left.n - right.n;
   });
 }
@@ -299,7 +365,9 @@ function finishToolStep(
     ),
     status,
     ms: duration,
-    count: Number(details.count ?? 0),
+    ...(typeof details.count === "number" && Number.isFinite(details.count)
+      ? { count: details.count }
+      : {}),
     details,
     error: status === "error"
       ? serverErrorMessage(

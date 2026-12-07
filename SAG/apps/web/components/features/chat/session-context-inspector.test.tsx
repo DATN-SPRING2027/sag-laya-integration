@@ -462,4 +462,72 @@ describe("Chặng 4 UI components (Dual Citations, Timeline & Context Inspector)
     expect(container.textContent).toContain("Confirmed: migrate to Qdrant.");
     unmount();
   });
+
+  it("renders localized labels and retrieval counts for all 5 knowledge tools plus execute_code and search_tools", () => {
+    const { container, unmount } = mountWithIntl(
+      <AgentActivityTimeline
+        collapsed={false}
+        steps={[
+          { kind: "tool", step: 1, name: "search_context", ms: 40, count: 3 },
+          { kind: "tool", step: 2, name: "read_document_section", ms: 25, count: 1 },
+          { kind: "tool", step: 3, name: "expand_evidence", ms: 30, count: 2 },
+          { kind: "tool", step: 4, name: "list_documents", ms: 18, count: 5 },
+          { kind: "tool", step: 5, name: "get_entity", ms: 22, count: 1 },
+          { kind: "tool", step: 6, name: "execute_code", ms: 55 },
+          { kind: "tool", step: 7, name: "search_tools", ms: 12 },
+        ]}
+      />,
+    );
+
+    const text = container.textContent ?? "";
+    expect(text).toContain("Read document section");
+    expect(text).toContain("Expand evidence");
+    expect(text).toContain("List documents");
+    expect(text).toContain("Run workspace query");
+    expect(text).toContain("Discover workspace tools");
+    expect(text).toContain("Retrieved 5 results");
+    expect(text).toContain("Retrieved 2 results");
+    unmount();
+  });
+
+  it("renders dynamic filter chips for backend rejection reason codes beyond the legacy allowlist", () => {
+    const audit = normalizeSessionContextAudit({
+      mode: "on",
+      ablation: "V5_ecce_full",
+      budget_tokens: 1200,
+      selected_groups: [],
+      rejected_candidates: [
+        {
+          turn_id: "turn_conflict",
+          turn_ordinal: 0,
+          raw_score: 0.85,
+          epistemic_status: "FACT",
+          reason_code: "CONFLICT_FILTERED",
+          detail: "Excluded due to active conflict resolution",
+        },
+      ],
+      latency_ms: 4.5,
+      persistence_status: "hydrated_clean",
+    })!;
+
+    const { container, unmount } = mountWithIntl(
+      <SessionContextInspector
+        audit={audit}
+        sessionCitations={[]}
+        decisionLineage={{ chains: [], totalTrackedDecisions: 0, supersededCount: 0 }}
+      />,
+    );
+
+    const rejectedTab = Array.from(container.querySelectorAll('[role="tab"]')).find(
+      (el) => el.textContent?.includes("Rejected"),
+    ) as HTMLElement;
+    act(() => {
+      rejectedTab.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }));
+      rejectedTab.click();
+    });
+
+    const filterGroup = container.querySelector('[role="group"]');
+    expect(filterGroup?.textContent).toContain("CONFLICT_FILTERED (1)");
+    unmount();
+  });
 });

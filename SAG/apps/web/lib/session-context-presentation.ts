@@ -59,7 +59,8 @@ export interface ParsedSessionContextStep {
 
 export type ParsedCitationToken =
   | { kind: "doc"; number: string }
-  | { kind: "session"; ref: string };
+  | { kind: "session"; ref: string }
+  | { kind: "operational"; ref: string };
 
 export interface ParsedCitationBracket {
   start: number;
@@ -189,12 +190,14 @@ function normalizeRejectedCandidate(raw: unknown): RejectedCandidateTrace | null
   if (!item) return null;
   const turnId = safeString(item.turn_id).trim();
   if (!turnId) return null;
+  const supersededByTurnId = safeString(item.superseded_by_turn_id).trim() || null;
   return {
     turn_id: turnId,
     turn_ordinal: safeNonNegativeInt(item.turn_ordinal, 0),
     raw_score: Math.max(0, safeFiniteNumber(item.raw_score, 0)),
     epistemic_status: normalizeEpistemicStatus(item.epistemic_status),
     reason_code: safeString(item.reason_code, "LOW_MARGINAL_UTILITY").trim() || "LOW_MARGINAL_UTILITY",
+    ...(supersededByTurnId ? { superseded_by_turn_id: supersededByTurnId } : {}),
     detail: safeString(item.detail).trim(),
   };
 }
@@ -252,6 +255,9 @@ export function normalizeBackendSessionCitation(
   return {
     ...(typeof item.kind === "string" && item.kind.trim()
       ? { kind: item.kind.trim() }
+      : {}),
+    ...(typeof item.closure_reason === "string" && item.closure_reason.trim()
+      ? { closure_reason: item.closure_reason.trim() }
       : {}),
     ref: canonicalRef,
     primary_message_id: primaryMessageId,
@@ -331,10 +337,10 @@ export function normalizeSessionContextAudit(
 
   return {
     mode,
-    ablation: safeString(data.ablation, "V5_ecce_full").trim() || "V5_ecce_full",
+    ablation: safeString(data.ablation).trim(),
     memory_scope: safeString(data.memory_scope, "session_history").trim() || "session_history",
     temporal_mode: safeString(data.temporal_mode, "current_effective").trim() || "current_effective",
-    router_model: safeString(data.router_model, "deterministic").trim() || "deterministic",
+    router_model: safeString(data.router_model).trim(),
     router_fallback_used: Boolean(data.router_fallback_used),
     total_indexed_turns: safeNonNegativeInt(data.total_indexed_turns, 0),
     episode_count: safeNonNegativeInt(data.episode_count, 0),
@@ -412,12 +418,16 @@ export function cleanTurnExcerpt(text: string, maxChars = 220): string {
     : normalized;
 }
 
+const MAX_DOC_CITATION_NUMBER = 999;
+
 const CITATION_BRACKET_RE =
-  /\[(\s*(?:[1-9]\d*|S[1-9]\d*)(?:\s*[,;、]\s*(?:[1-9]\d*|S[1-9]\d*))*)\s*\](?!\()/g;
+  /\[(\s*(?:[1-9]\d*|[SR][1-9]\d*)(?:\s*[,;、]\s*(?:[1-9]\d*|[SR][1-9]\d*))*)\s*\](?!\()/g;
 
 /**
- * Shared parser for single (`[1]`, `[S1]`) and compound (`[1, 2]`, `[S1, S2]`, `[1, S1]`)
- * bracketed citation groups in prose text. Ignores Markdown inline links `[1](https://...)`.
+ * Shared parser for single (`[1]`, `[S1]`, `[R1]`) and compound
+ * (`[1, 2]`, `[S1, S2]`, `[1, S1]`, `[1, R1]`) bracketed citation groups in prose text.
+ * Ignores Markdown inline links `[1](https://...)`, array/index accesses like `items[1]`,
+ * and 4-digit prose years like `[2026]`.
  */
 export function parseCitationBrackets(text: string): ParsedCitationBracket[] {
   if (!text) return [];
@@ -425,6 +435,11 @@ export function parseCitationBrackets(text: string): ParsedCitationBracket[] {
   const re = new RegExp(CITATION_BRACKET_RE.source, "g");
   let match: RegExpExecArray | null;
   while ((match = re.exec(text))) {
+    // Do not treat identifier indexing (e.g. `items[1]`, `arr[R1]`) as prose citations.
+    if (match.index > 0 && /[A-Za-z0-9_$]/.test(text[match.index - 1])) {
+      continue;
+    }
+
     const inner = match[1] ?? "";
     const parts = inner
       .split(/[,;、]/)
@@ -437,8 +452,15 @@ export function parseCitationBrackets(text: string): ParsedCitationBracket[] {
     for (const part of parts) {
       if (/^S[1-9]\d*$/.test(part)) {
         tokens.push({ kind: "session", ref: `S${Number.parseInt(part.slice(1), 10)}` });
+      } else if (/^R[1-9]\d*$/.test(part)) {
+        tokens.push({ kind: "operational", ref: `R${Number.parseInt(part.slice(1), 10)}` });
       } else if (/^[1-9]\d*$/.test(part)) {
-        tokens.push({ kind: "doc", number: String(Number.parseInt(part, 10)) });
+        const parsedNum = Number.parseInt(part, 10);
+        if (parsedNum > MAX_DOC_CITATION_NUMBER) {
+          allMalformedFree = false;
+          break;
+        }
+        tokens.push({ kind: "doc", number: String(parsedNum) });
       } else {
         allMalformedFree = false;
         break;
@@ -507,24 +529,28 @@ function stripMarkdownCodeForCitationScan(content: string): string {
 }
 
 /**
- * Extract both document (`1`, `2`) and session (`S1`, `S2`) citation markers referenced
- * in Markdown prose (single or compound `[1, 2]`, `[S1, S2]`, `[1, S1]`), ignoring
- * fenced code blocks, inline code, and Markdown links.
+ * Extract document (`1`, `2`), session (`S1`, `S2`), and operational (`R1`, `R2`)
+ * citation markers referenced in Markdown prose (single or compound `[1, 2]`,
+ * `[S1, S2]`, `[1, S1]`, `[1, R1]`), ignoring fenced code blocks, inline code,
+ * array indexing (`items[1]`), prose years (`[2026]`), and Markdown links.
  */
 export function extractAnswerCitationRefs(content: string): {
   docNumbers: Set<string>;
   sessionRefs: Set<string>;
+  operationalRefs: Set<string>;
 } {
   const docNumbers = new Set<string>();
   const sessionRefs = new Set<string>();
+  const operationalRefs = new Set<string>();
   const prose = stripMarkdownCodeForCitationScan(content);
   for (const bracket of parseCitationBrackets(prose)) {
     for (const token of bracket.tokens) {
       if (token.kind === "doc") docNumbers.add(token.number);
-      else sessionRefs.add(token.ref);
+      else if (token.kind === "session") sessionRefs.add(token.ref);
+      else operationalRefs.add(token.ref);
     }
   }
-  return { docNumbers, sessionRefs };
+  return { docNumbers, sessionRefs, operationalRefs };
 }
 
 /**
@@ -667,17 +693,28 @@ export function resolveSessionCitations({
         Number.isInteger(parsedNum) && parsedNum > 0
           ? parsedNum
           : citations.length + 1;
+      const explicitKind =
+        backendCit.kind === "short_verbatim"
+        || backendCit.kind === "recent_continuity"
+        || backendCit.kind === "evidence_group"
+          ? backendCit.kind
+          : null;
       const isShortVerbatim =
-        audit.selected_groups.length === 0
-        && (audit.view_weights.short_verbatim === 1 || audit.used_evidence_tokens === 0)
-        && backendCit.ref === "S1";
-      const kind: SessionCitation["kind"] = isShortVerbatim
-        ? "short_verbatim"
-        : "recent_continuity";
-      const closureReason = isShortVerbatim
-        ? "short_session_verbatim"
-        : "recent_continuity";
-      const tokenCost = isShortVerbatim
+        explicitKind !== null
+          ? explicitKind === "short_verbatim"
+          : audit.selected_groups.length === 0
+            && (audit.view_weights.short_verbatim === 1 || audit.used_evidence_tokens === 0)
+            && backendCit.ref === "S1";
+      const kind: SessionCitation["kind"] =
+        explicitKind ?? (isShortVerbatim ? "short_verbatim" : "recent_continuity");
+      const closureReason =
+        backendCit.closure_reason
+        || (kind === "short_verbatim"
+          ? "short_session_verbatim"
+          : kind === "evidence_group"
+            ? "direct_match"
+            : "recent_continuity");
+      const tokenCost = kind === "short_verbatim"
         ? audit.total_output_history_tokens
         : audit.used_recent_tokens;
       const turns = backendCit.message_ids.map((turnId, turnIdx) =>
@@ -776,6 +813,15 @@ const SUPERSEDED_BY_DETAIL_RE = /Superseded by confirmed turn ([A-Za-z0-9_-]+)/i
 export function extractSupersededByTurnId(detail: string): string | null {
   const match = SUPERSEDED_BY_DETAIL_RE.exec(detail);
   return match?.[1] ? match[1] : null;
+}
+
+/** Prefer backend-supplied structured `superseded_by_turn_id`, falling back to legacy detail parsing. */
+export function resolveSupersededByTurnId(
+  candidate: Pick<RejectedCandidateTrace, "superseded_by_turn_id" | "detail">,
+): string | null {
+  const structured = candidate.superseded_by_turn_id?.trim();
+  if (structured) return structured;
+  return extractSupersededByTurnId(candidate.detail);
 }
 
 const EPISTEMIC_LINEAGE_RANK: Record<EpistemicStatus, number> = {
@@ -917,7 +963,7 @@ export function buildDecisionLineage({
       }
       if (rejected.reason_code === "SUPERSEDED_BY_NEWER_DECISION") {
         setTurnStatus(rejected.turn_id, "SUPERSEDED");
-        const newerTurnId = extractSupersededByTurnId(rejected.detail);
+        const newerTurnId = resolveSupersededByTurnId(rejected);
         if (newerTurnId && newerTurnId !== rejected.turn_id) {
           supersededNextByTurn.set(rejected.turn_id, newerTurnId);
           setTurnStatus(newerTurnId, "CONFIRMED");

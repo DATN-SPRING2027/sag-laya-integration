@@ -1,3 +1,4 @@
+import { defaultLocale } from "@/i18n/config";
 import { parseUtcDate } from "@/lib/format";
 import type {
   ConflictAuditEntry,
@@ -134,7 +135,7 @@ function parseStrictIsoDate(raw: string): Date | null {
 
 export function formatConflictDate(
   iso: string | null | undefined,
-  locale = "en-US",
+  locale: string = defaultLocale,
 ): string | null {
   if (!iso) return null;
   const parsed = parseStrictIsoDate(iso);
@@ -148,7 +149,7 @@ export function formatConflictDate(
   try {
     return new Intl.DateTimeFormat(locale, options).format(parsed);
   } catch {
-    return new Intl.DateTimeFormat("en-US", options).format(parsed);
+    return new Intl.DateTimeFormat(defaultLocale, options).format(parsed);
   }
 }
 

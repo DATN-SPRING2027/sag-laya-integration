@@ -274,7 +274,8 @@
     "openSource": "Open source {number}",
     "source": "Source {number}",
     "openSessionSource": "Đi tới lượt hội thoại {ref}",
-    "sessionSource": "Bằng chứng phiên {ref}"
+    "sessionSource": "Bằng chứng phiên {ref}",
+    "operationalSource": "Bằng chứng vận hành trực tiếp {ref}"
   },
   "SourceForm": {
     "created": "Source created. You can upload documents now.",
@@ -740,7 +741,44 @@
     "testing": "Testing…",
     "testGeneration": "Test generation model",
     "saving": "Saving…",
-    "save": "Save and apply"
+    "save": "Save and apply",
+    "effectiveContextWindow": "Cửa sổ ngữ cảnh hiệu dụng (tùy chọn)",
+    "effectiveContextWindowPlaceholder": "Dùng toàn bộ cửa sổ ngữ cảnh",
+    "effectiveContextWindowDescription": "Tùy chọn giới hạn ngân sách token chặt hơn khi lắp ráp prompt; để trống để dùng toàn bộ cửa sổ ngữ cảnh.",
+    "embeddingBaseUrlPlaceholder": "https://api.openai.com/v1",
+    "decisionRouterTitle": "Bộ định tuyến quyết định (Decision Router)",
+    "decisionRouterDescription": "Bộ phân loại ý định tùy chọn quyết định câu hỏi có cần truy xuất hay không. Tự động fallback sang truy xuất khi tắt hoặc gặp lỗi.",
+    "decisionRouterRowTitle": "Mô hình quyết định",
+    "decisionRouterRowDescription": "Cấu hình tách riêng, không làm thay đổi LLM chính dùng để trả lời hoặc trích xuất.",
+    "decisionRouterProviderLabel": "Decision Router",
+    "decisionRouterDisabled": "Tắt — luôn truy xuất",
+    "decisionRouterSiliconFlow": "SiliconFlow",
+    "decisionRouterOpenAiCompatible": "Tương thích OpenAI",
+    "decisionRouterMainLlm": "Dùng lại LLM chính",
+    "decisionRouterDisabledDescription": "Không gọi mô hình quyết định; mọi câu hỏi đi thẳng vào bước truy xuất.",
+    "decisionRouterKeyConfigured": "Đã có API key cho Decision Router.",
+    "decisionRouterKeyMissing": "Thêm API key để bật bộ định tuyến ngoài; nếu thiếu, SAG sẽ fallback sang truy xuất.",
+    "decisionRouterMainLlmDescription": "Dùng trực tiếp mô hình sinh văn bản đã cấu hình để phân loại ý định.",
+    "decisionRouterModelLabel": "Mã mô hình quyết định",
+    "decisionRouterModelPlaceholder": "Nhập mã mô hình quyết định",
+    "decisionRouterApiKeyLabel": "API Key bộ định tuyến",
+    "decisionRouterSecretDescription": "Key được lưu ở SAG và không gửi về trình duyệt sau khi lưu. Hãy lưu cấu hình trước khi chạy kiểm tra.",
+    "decisionRouterTestTitle": "Kiểm tra Decision Router",
+    "decisionRouterTestPlaceholder": "Nhập câu hỏi thử nghiệm",
+    "decisionRouterTestDefaultQuery": "Xin chào bạn, hôm nay thế nào?",
+    "decisionRouterTestButton": "Kiểm tra bộ định tuyến",
+    "decisionRouterFallbackToast": "Decision Router đã fallback sang truy xuất: {reason}",
+    "decisionRouterSuccessToast": "Đã phân loại bằng {model} trong {latency}ms",
+    "decisionRouterErrorToast": "Không thể gọi Decision Router",
+    "decisionRouterUnknownReason": "không rõ",
+    "decisionRouterResultLabel": "Kết quả:",
+    "decisionRouterModelBadge": "Mô hình: {model}",
+    "decisionRouterFallbackBadge": "Fallback: {reason}",
+    "decisionRouterIntentLabel": "Ý định:",
+    "decisionRouterIntentChitchat": "Trò chuyện",
+    "decisionRouterIntentRetrieval": "Tra cứu",
+    "decisionRouterLatencyLabel": "Độ trễ:",
+    "decisionRouterConfidenceLabel": "Độ tin cậy:"
   },
   "AgentSettings": {
     "saved": "Assistant settings saved",
@@ -982,7 +1020,8 @@
     "turnUnavailable": "Lượt hội thoại tham chiếu không còn khả dụng trong phiên này",
     "inspectContext": "Ngữ cảnh ECCE",
     "inspectContextAria": "Mở bảng kiểm toán ngữ cảnh phiên (Context Inspector)",
-    "inspectContextTooltip": "Kiểm toán bằng chứng phiên, ngân sách token và chuỗi kế thừa quyết định"
+    "inspectContextTooltip": "Kiểm toán bằng chứng phiên, ngân sách token và chuỗi kế thừa quyết định",
+    "toolArgumentsLabel": "Tham số"
   },
   "Citations": {
     "visitExternal": "Visit external source: {title}",
@@ -1023,7 +1062,8 @@
       "SUPERSEDED": "Đã thay thế",
       "NEGATED": "Đã bác bỏ",
       "OPEN_ISSUE": "Vấn đề mở"
-    }
+    },
+    "operational": "Dữ liệu vận hành trực tiếp"
   },
   "PromptPreview": {
     "open": "View this run’s model input",
@@ -1064,7 +1104,12 @@
       "getEntity": "Look up entity",
       "getTime": "Check time",
       "webSearch": "Search the web",
-      "openWebPage": "Open webpage"
+      "openWebPage": "Open webpage",
+      "readDocumentSection": "Đọc mục tài liệu",
+      "expandEvidence": "Mở rộng bằng chứng",
+      "listDocuments": "Liệt kê tài liệu",
+      "executeCode": "Truy vấn dữ liệu trực tiếp",
+      "searchTools": "Tìm công cụ thao tác"
     },
     "sessionContext": {
       "label": "Ngữ cảnh phiên ECCE",
@@ -1073,7 +1118,8 @@
       "selected": "Đã chọn",
       "rejected": "Đã loại",
       "budget": "Ngân sách"
-    }
+    },
+    "operational": "Thao tác không gian làm việc"
   },
   "Search": {
     "searching": "Searching",

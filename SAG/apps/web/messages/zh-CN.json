@@ -274,7 +274,8 @@
     "openSource": "打开来源 {number}",
     "source": "来源 {number}",
     "openSessionSource": "定位到会话轮次 {ref}",
-    "sessionSource": "会话证据 {ref}"
+    "sessionSource": "会话证据 {ref}",
+    "operationalSource": "实时业务证据 {ref}"
   },
   "SourceForm": {
     "created": "信源已创建，去上传文档吧",
@@ -740,7 +741,44 @@
     "testing": "测试中…",
     "testGeneration": "测试生成模型",
     "saving": "保存中…",
-    "save": "保存并生效"
+    "save": "保存并生效",
+    "effectiveContextWindow": "有效上下文窗口（可选）",
+    "effectiveContextWindowPlaceholder": "使用完整上下文窗口",
+    "effectiveContextWindowDescription": "可选的更严格提示组装 token 预算上限；留空则使用完整上下文窗口。",
+    "embeddingBaseUrlPlaceholder": "https://api.openai.com/v1",
+    "decisionRouterTitle": "决策路由器（Decision Router）",
+    "decisionRouterDescription": "可选的意图分类器，用于判断问题是否需要检索；停用、缺少密钥或出错时自动回退到检索。",
+    "decisionRouterRowTitle": "决策模型",
+    "decisionRouterRowDescription": "独立配置，不会影响用于生成回答或信息抽取的主模型。",
+    "decisionRouterProviderLabel": "决策路由器",
+    "decisionRouterDisabled": "已关闭 — 始终检索",
+    "decisionRouterSiliconFlow": "SiliconFlow",
+    "decisionRouterOpenAiCompatible": "OpenAI 兼容接口",
+    "decisionRouterMainLlm": "复用主生成模型",
+    "decisionRouterDisabledDescription": "不调用决策模型；所有问题直接进入检索流程。",
+    "decisionRouterKeyConfigured": "已配置路由器 API Key。",
+    "decisionRouterKeyMissing": "添加 API Key 以启用外部路由；未配置时 SAG 将回退到检索。",
+    "decisionRouterMainLlmDescription": "使用已配置的主生成模型进行意图分类。",
+    "decisionRouterModelLabel": "决策模型 ID",
+    "decisionRouterModelPlaceholder": "输入决策模型 ID",
+    "decisionRouterApiKeyLabel": "路由器 API Key",
+    "decisionRouterSecretDescription": "密钥仅保存在 SAG 服务端且不会回显。请先保存配置再运行测试。",
+    "decisionRouterTestTitle": "测试决策路由器",
+    "decisionRouterTestPlaceholder": "输入测试问题",
+    "decisionRouterTestDefaultQuery": "你好，今天怎么样？",
+    "decisionRouterTestButton": "测试路由器",
+    "decisionRouterFallbackToast": "决策路由器已回退到检索：{reason}",
+    "decisionRouterSuccessToast": "已通过 {model} 分类，耗时 {latency}ms",
+    "decisionRouterErrorToast": "无法调用决策路由器",
+    "decisionRouterUnknownReason": "未知",
+    "decisionRouterResultLabel": "结果：",
+    "decisionRouterModelBadge": "模型：{model}",
+    "decisionRouterFallbackBadge": "回退：{reason}",
+    "decisionRouterIntentLabel": "意图：",
+    "decisionRouterIntentChitchat": "闲聊",
+    "decisionRouterIntentRetrieval": "检索",
+    "decisionRouterLatencyLabel": "延迟：",
+    "decisionRouterConfidenceLabel": "置信度："
   },
   "AgentSettings": {
     "saved": "助手设定已保存",
@@ -982,7 +1020,8 @@
     "turnUnavailable": "引用的会话轮次在当前对话中已不可用",
     "inspectContext": "上下文审计",
     "inspectContextAria": "打开会话上下文审计面板",
-    "inspectContextTooltip": "查看会话证据分组、Token 预算与决策演进链路"
+    "inspectContextTooltip": "查看会话证据分组、Token 预算与决策演进链路",
+    "toolArgumentsLabel": "调用参数"
   },
   "Citations": {
     "visitExternal": "访问外部来源：{title}",
@@ -1023,7 +1062,8 @@
       "SUPERSEDED": "已替代",
       "NEGATED": "已否决",
       "OPEN_ISSUE": "待决问题"
-    }
+    },
+    "operational": "实时业务数据"
   },
   "PromptPreview": {
     "open": "查看本轮模型输入",
@@ -1064,7 +1104,12 @@
       "getEntity": "查询实体",
       "getTime": "查询时间",
       "webSearch": "联网搜索",
-      "openWebPage": "打开网页"
+      "openWebPage": "打开网页",
+      "readDocumentSection": "读取文档章节",
+      "expandEvidence": "展开证据上下文",
+      "listDocuments": "列出文档目录",
+      "executeCode": "执行工作区查询",
+      "searchTools": "发现工作区工具"
     },
     "sessionContext": {
       "label": "会话上下文引擎 (ECCE)",
@@ -1073,7 +1118,8 @@
       "selected": "入选",
       "rejected": "淘汰",
       "budget": "预算"
-    }
+    },
+    "operational": "工作区实时操作"
   },
   "Search": {
     "searching": "检索中",

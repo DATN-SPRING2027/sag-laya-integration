@@ -64,20 +64,9 @@ function cleanNeuronLabel(unit: UniverseKnowledgeUnit): string {
   return knowledgeUnitTitle(unit);
 }
 
-const CRYPTIC_CLUSTER_LABELS = new Set([
-  "DOC", "ALL", "GRP", "HTTP", "SKU", "AUTHORIZED", "HMAC", "/P1",
-  "0 UNITS", "2 HOURS", "30 DAYS", "72 HOURS", "STAFF", "PENDING", "ADR-001", "NSC",
+const STRUCTURAL_ROUTING_CODES = new Set([
+  "DOC", "ALL", "GRP", "ORG",
 ]);
-
-const SEMANTIC_LOBE_FALLBACKS: Record<string, string> = {
-  HTTP: "API & transport",
-  SKU: "Catalog & inventory",
-  AUTHORIZED: "Access & governance",
-  HMAC: "Cryptographic authentication",
-  DOC: "Documents",
-  ALL: "Shared knowledge",
-  GRP: "Group policies",
-};
 
 function formatCorticalRegionLabel(
   node: UniverseTreeNode,
@@ -94,7 +83,10 @@ function formatCorticalRegionLabel(
     if (topic) return topic;
   }
   const upper = raw.toUpperCase();
-  const isCryptic = raw.length <= 6 || CRYPTIC_CLUSTER_LABELS.has(upper) || /^\d+\s+\w+$/i.test(raw);
+  const isCryptic =
+    STRUCTURAL_ROUTING_CODES.has(upper)
+    || /^\/[A-Za-z0-9_-]+$/.test(raw)
+    || /^\d+\s+\w+$/i.test(raw);
   if (!isCryptic) return raw;
 
   if (subtreeUnits.length > 0) {
@@ -109,18 +101,13 @@ function formatCorticalRegionLabel(
     }
   }
 
-  if (SEMANTIC_LOBE_FALLBACKS[upper]) {
-    return SEMANTIC_LOBE_FALLBACKS[upper];
-  }
-
   const topEnt = node.top_entities?.find((e) => {
     const trimmed = e.trim();
     const eu = trimmed.toUpperCase();
     return (
       eu !== upper &&
-      trimmed.length > 4 &&
-      trimmed !== eu &&
-      !CRYPTIC_CLUSTER_LABELS.has(eu) &&
+      trimmed.length >= 2 &&
+      !STRUCTURAL_ROUTING_CODES.has(eu) &&
       !/^\d+\s+\w+$/i.test(trimmed)
     );
   });
@@ -751,7 +738,10 @@ export function KnowledgeRoutingUniverse({ interactive = true }: { interactive?:
   }, [selected, allVisibleUnits, selectUnit, navigate]);
 
   const connectionReason = (synapse: UniverseKnowledgeSynapse) => {
-    const entities = synapse.shared_entities?.filter((entity) => entity.length > 4 && !/^(?:DOC|ALL|GRP|ORG|NSC|STAFF)$/i.test(entity));
+    const entities = synapse.shared_entities?.filter(
+      (entity) =>
+        entity.trim().length >= 2 && !STRUCTURAL_ROUTING_CODES.has(entity.trim().toUpperCase()),
+    );
     return entities?.length ? t("atlas.sharedEntity", { entity: entities.slice(0, 2).join(", ") }) : t(synapse.cross_document ? "atlas.sharedContext" : "atlas.sameDocument");
   };
 
