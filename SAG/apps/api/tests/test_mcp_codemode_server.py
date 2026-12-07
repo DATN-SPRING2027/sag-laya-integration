@@ -548,6 +548,7 @@ async def test_adversarial_edge_cases_nan_alias_dict_key_redaction_timeout_and_r
     from sag_api.core.config import settings
     from sag_api.mcp import mount as mcp_mount
     from sag_api.tools.monty_normalize import normalize_monty_code
+    from sag_api.tools.sandbox import _redact_value
 
     # 1. Aliased import is preserved by normalize_monty_code (never stripped silently)
     aliased_src = "from tools import search as s\nawait s(query='hi')"
@@ -570,6 +571,9 @@ async def test_adversarial_edge_cases_nan_alias_dict_key_redaction_timeout_and_r
             {
                 "code": (
                     "{'nan': float('nan'), 'inf': float('inf'), "
+                    "'secret_set': {'sk-secretsetleak123456'}, "
+                    "'headers': {'x-api-key': 'abc-secret-val', 'x-custom': 'hdr-val'}, "
+                    "'credentials': ['pw1-secret-val', {'token': 'tok-secret-val'}], "
                     "'Bearer secretKey1234567890': 'val', "
                     "'authorization': {'token': 'raw-secret-val'}}"
                 )
@@ -584,10 +588,21 @@ async def test_adversarial_edge_cases_nan_alias_dict_key_redaction_timeout_and_r
         assert parsed_nan["status"] == "ok"
         assert parsed_nan["result"]["nan"] is None
         assert parsed_nan["result"]["inf"] is None
+        assert "sk-secretsetleak123456" not in raw_text
+        assert "abc-secret-val" not in raw_text
+        assert "hdr-val" not in raw_text
+        assert "pw1-secret-val" not in raw_text
+        assert "tok-secret-val" not in raw_text
         assert "secretKey1234567890" not in raw_text
         assert "raw-secret-val" not in raw_text
         assert "[REDACTED]" in raw_text
         assert not math.isnan(0.0)
+
+        # Cyclic dict inside sensitive key returns clean [CIRCULAR] without deep recursion
+        cyclic_auth: dict = {"token": "tok"}
+        cyclic_auth["self"] = cyclic_auth
+        redacted_cyclic = _redact_value({"authorization": cyclic_auth})
+        assert redacted_cyclic["authorization"]["self"] == "[CIRCULAR]"
 
         # Non-str tool name in call_tool raises clean error rather than uncaught host bug
         raw_bad_call = await mcp._tool_manager.call_tool(
@@ -636,7 +651,14 @@ async def test_adversarial_edge_cases_nan_alias_dict_key_redaction_timeout_and_r
     wrapper = mcp_mount.ScopedKnowledgeMCP(fake_app, AsyncMock())
     monkeypatch.setattr(mcp_mount, "SessionLocal", lambda: _DummyAsyncCtx())
 
-    for qs in [b"mode=codemode&\xff=1", b"mode=codemode&mode=legacy", b"source_id=s1&source_id=s2"]:
+    for qs in [
+        b"mode=codemode&\xff=1",
+        b"mode=codemode&mode=legacy",
+        b"mode=codemode&MODE=legacy",
+        b"MODE=legacy",
+        b"MODE[foo]=bar",
+        b"source_id=s1&source_id=s2",
+    ]:
         sent_messages.clear()
         await wrapper(
             {

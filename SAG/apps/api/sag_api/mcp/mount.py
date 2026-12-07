@@ -67,9 +67,27 @@ class ScopedKnowledgeMCP:
                 await send({"type": "websocket.close", "code": 1008})
             return
 
-        params = parse_qs((scope.get("query_string") or b"").decode("utf-8", errors="replace"))
-        source_values = [item.strip() for item in (params.get("source_id") or []) if item.strip()]
-        mode_values = [item.strip().lower() for item in (params.get("mode") or []) if item.strip()]
+        params = parse_qs(
+            (scope.get("query_string") or b"").decode("utf-8", errors="replace"),
+            keep_blank_values=True,
+        )
+        source_values = [
+            item.strip()
+            for key, vals in params.items()
+            if key.lower() == "source_id"
+            for item in vals
+            if item.strip()
+        ]
+        mode_values = [
+            item.strip().lower()
+            for key, vals in params.items()
+            if key.lower() == "mode"
+            for item in vals
+            if item.strip()
+        ]
+        has_bracketed_mode = any(
+            key.lower().startswith("mode[") for key in params
+        )
         source_id = source_values[0] if len(source_values) == 1 else ""
         mode_param = mode_values[0] if len(mode_values) == 1 else ""
 
@@ -110,7 +128,7 @@ class ScopedKnowledgeMCP:
         if len(source_values) > 1:
             await _send_json(send, 400, {"error": "CONFLICTING_SOURCE_ID"})
             return
-        if len(mode_values) > 1 or mode_param not in ("", "codemode", "legacy"):
+        if has_bracketed_mode or len(mode_values) > 1 or mode_param not in ("", "codemode", "legacy"):
             await _send_json(send, 400, {"error": "INVALID_MCP_MODE"})
             return
 

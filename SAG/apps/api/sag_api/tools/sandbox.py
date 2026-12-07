@@ -43,7 +43,7 @@ _MONTY_RUNTIME_ERROR = getattr(_monty, "MontyRuntimeError", None)
 
 
 _SENSITIVE_KEY_RE = re.compile(
-    r"(?i)^(?:authorization|cookie|set-cookie|x-csrf-token|x-sag-principal-assertion|api[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|password|client[_-]?secret)$"
+    r"(?i)^(?:authorization|cookie|cookies|set-cookie|x[-_]?csrf[-_]?token|x[-_]?sag[-_]?principal[-_]?assertion|x[-_]?api[-_]?key|x[-_]?auth[-_]?token|api[_-]?keys?|secret[_-]?keys?|access[_-]?tokens?|refresh[_-]?tokens?|token|secret|secrets|password|passwords|passphrase|credential|credentials|client[_-]?secrets?)$"
 )
 
 
@@ -57,17 +57,36 @@ def redact_secrets(text: str) -> str:
     return cleaned
 
 
-def _redact_all_leaves(value: Any, *, depth: int = 0) -> Any:
+def _redact_all_leaves(
+    value: Any,
+    *,
+    _seen: set[int] | None = None,
+    depth: int = 0,
+) -> Any:
     if depth > 32:
         return "[REDACTED]"
-    if isinstance(value, (list, tuple)):
-        return [_redact_all_leaves(item, depth=depth + 1) for item in value]
-    if isinstance(value, dict):
-        return {
-            redact_secrets(str(k)): _redact_all_leaves(v, depth=depth + 1)
-            for k, v in value.items()
-        }
-    return "[REDACTED]"
+    if value is None or value == "" or value == []:
+        return value
+    if isinstance(value, (bool, int, float, str)):
+        return "[REDACTED]"
+
+    seen = _seen if _seen is not None else set()
+    obj_id = id(value)
+    if obj_id in seen:
+        return "[CIRCULAR]"
+    seen.add(obj_id)
+    try:
+        if isinstance(value, (list, tuple, set, frozenset)):
+            items = sorted(value, key=repr) if isinstance(value, (set, frozenset)) else value
+            return [_redact_all_leaves(item, _seen=seen, depth=depth + 1) for item in items]
+        if isinstance(value, Mapping):
+            return {
+                redact_secrets(str(k)): _redact_all_leaves(v, _seen=seen, depth=depth + 1)
+                for k, v in value.items()
+            }
+        return "[REDACTED]"
+    finally:
+        seen.discard(obj_id)
 
 
 def _redact_value(value: Any, *, _seen: set[int] | None = None, _depth: int = 0) -> Any:
@@ -90,16 +109,24 @@ def _redact_value(value: Any, *, _seen: set[int] | None = None, _depth: int = 0)
             return [_redact_value(item, _seen=seen, _depth=_depth + 1) for item in value]
         if isinstance(value, tuple):
             return [_redact_value(item, _seen=seen, _depth=_depth + 1) for item in value]
-        if isinstance(value, dict):
+        if isinstance(value, (set, frozenset)):
+            return [
+                _redact_value(item, _seen=seen, _depth=_depth + 1)
+                for item in sorted(value, key=repr)
+            ]
+        if isinstance(value, Mapping):
             cleaned: dict[str, Any] = {}
             for k, v in value.items():
                 key_str = redact_secrets(str(k))
-                if _SENSITIVE_KEY_RE.match(key_str) and v not in (None, "", []):
-                    cleaned[key_str] = _redact_all_leaves(v, depth=_depth + 1)
+                is_sensitive = bool(_SENSITIVE_KEY_RE.match(key_str)) or (
+                    key_str.lower() == "headers" and isinstance(v, Mapping)
+                )
+                if is_sensitive and v not in (None, "", []):
+                    cleaned[key_str] = _redact_all_leaves(v, _seen=seen, depth=_depth + 1)
                 else:
                     cleaned[key_str] = _redact_value(v, _seen=seen, _depth=_depth + 1)
             return cleaned
-        return value
+        return redact_secrets(str(value))
     finally:
         seen.discard(obj_id)
 
