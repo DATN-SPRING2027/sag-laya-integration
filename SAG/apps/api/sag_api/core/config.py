@@ -13,9 +13,10 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -35,6 +36,24 @@ _INSECURE_SECRETS = frozenset(
         "dev-secret-change-me",
     }
 )
+_LEGACY_DECISION_PROVIDERS = frozenset({"laya", "openrouter"})
+_LEGACY_DECISION_MODELS = frozenset({"typesafe/jev-1.14"})
+_MIGRATED_DECISION_PROVIDER = "siliconflow"
+_MIGRATED_DECISION_MODEL = "Kev-4b"
+
+
+def migrate_legacy_decision_config(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize legacy laya/openrouter decision router fields in one canonical place."""
+    migrated = dict(data)
+    provider = migrated.get("decision_provider")
+    normalized_provider = provider.strip().lower() if isinstance(provider, str) else provider
+    if normalized_provider in _LEGACY_DECISION_PROVIDERS:
+        migrated["decision_provider"] = _MIGRATED_DECISION_PROVIDER
+    elif normalized_provider == "":
+        migrated["decision_provider"] = "disabled"
+    if normalized_provider in _LEGACY_DECISION_PROVIDERS or migrated.get("decision_model") in _LEGACY_DECISION_MODELS:
+        migrated["decision_model"] = _MIGRATED_DECISION_MODEL
+    return migrated
 
 
 def _resolve_default_env_file() -> Path:
@@ -219,6 +238,7 @@ class Settings(BaseSettings):
         default=None,
         validation_alias=AliasChoices("sag_qdrant_api_key", "SAG_QDRANT_API_KEY", "SAG_SAG_QDRANT_API_KEY"),
     )
+    qdrant_timeout: float = Field(default=30.0, ge=1.0, le=300.0)
 
     # ── LLM（答案生成 + 抽取）─────────────────────────────────────────
     # 协议、路由规则和技术默认值统一由 model_providers 注册表维护。
@@ -278,9 +298,10 @@ class Settings(BaseSettings):
 
     # ── Embedding（OpenAI-compatible；仅 OpenAI provider 可复用生成配置）───────
     embedding_model: str = "bge-large-en-v1.5"
-    embedding_base_url: str | None = "https://api.302ai.cn/v1"
+    embedding_base_url: str | None = None
     embedding_api_key: str | None = None
     embedding_dimensions: int | None = None
+    embedding_max_tokens: int | None = Field(default=None, ge=64, le=131_072)
     # Per-engine embedding HTTP concurrency. llama.cpp --parallel 1 cannot
     # absorb the zleap default of 8; queued batches hit the client timeout
     # and the indexer rolls the whole document back.
@@ -359,6 +380,8 @@ class Settings(BaseSettings):
     search_chinese_segmentation_enabled: bool = False
     # 精确模式（multi）含查询侧 LLM 往返；超时/失败/空结果自动回退快速模式（vector）。
     search_source_timeout: float = 25.0
+    search_event_min_score: float = Field(default=0.30, ge=0.0, le=1.0)
+    search_event_relative_floor_ratio: float = Field(default=0.55, ge=0.0, le=1.0)
     search_fallback_vector: bool = True
     search_reconcile_interval_seconds: int = Field(default=3600, ge=0, le=86400)
 
@@ -464,6 +487,41 @@ class Settings(BaseSettings):
     entailment_verifier_timeout_seconds: float | None = Field(default=None, ge=1.0, le=300.0)
     # Stream assistant tokens progressively instead of buffering until post-gen verification finishes.
     streaming_progressive_enabled: bool = False
+    # ── Web Search (configurable gateway/provider; defaults preserve 302.AI compatibility) ─
+    web_search_base_url: str | None = None
+    web_search_allowed_hosts: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["api.302.ai", "api.302ai.cn"]
+    )
+    web_search_provider: str = Field(default="tavily", min_length=1, max_length=64)
+    web_search_api_key: str | None = None
+
+    @field_validator("web_search_base_url")
+    @classmethod
+    def _validate_web_search_base_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip().rstrip("/")
+        if not normalized:
+            return None
+        parsed = urlsplit(normalized)
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("web_search_base_url must be an HTTP(S) URL without credentials")
+        return normalized
+
+    @field_validator("web_search_provider")
+    @classmethod
+    def _normalize_web_search_provider(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("web_search_provider must be non-empty")
+        return normalized
 
     @field_validator("decision_base_url")
     @classmethod
@@ -515,18 +573,9 @@ class Settings(BaseSettings):
     def _migrate_legacy_decision_config(cls, value: object) -> object:
         if not isinstance(value, dict):
             return value
-        data = dict(value)
-        provider = data.get("decision_provider")
-        normalized_provider = provider.strip().lower() if isinstance(provider, str) else provider
-        if normalized_provider in ("laya", "openrouter"):
-            data["decision_provider"] = "siliconflow"
-        elif normalized_provider == "":
-            data["decision_provider"] = "disabled"
-        if normalized_provider in ("laya", "openrouter") or data.get("decision_model") == "typesafe/jev-1.14":
-            data["decision_model"] = "Kev-4b"
-        return data
+        return migrate_legacy_decision_config(value)
 
-    @field_validator("cors_origins", "mcp_stdio_allowed_commands", mode="before")
+    @field_validator("cors_origins", "mcp_stdio_allowed_commands", "web_search_allowed_hosts", mode="before")
     @classmethod
     def _split_origins(cls, v: object) -> object:
         """允许用逗号分隔的字符串配置列表项。"""
@@ -569,7 +618,12 @@ class Settings(BaseSettings):
             return stripped or None
         return value
 
-    @field_validator("embedding_dimensions", mode="before")
+    @field_validator(
+        "embedding_dimensions",
+        "embedding_max_tokens",
+        "llm_effective_context_window",
+        mode="before",
+    )
     @classmethod
     def _blank_embedding_dimensions_as_none(cls, value: object) -> object:
         """compose 以 ${SAG_EMBEDDING_DIMENSIONS} 透传、变量未设置时注入空串，等价于未配置。"""
@@ -640,7 +694,17 @@ class Settings(BaseSettings):
             raise ValueError("principal_assertion_jwks_url must be a fixed HTTPS URL without credentials")
         return normalized
 
-    @field_validator("service_api_key", "token_pricing_json", "mcp_source_id", "sag_qdrant_api_key", mode="before")
+    @field_validator(
+        "service_api_key",
+        "token_pricing_json",
+        "mcp_source_id",
+        "sag_qdrant_api_key",
+        "llm_base_url",
+        "embedding_base_url",
+        "web_search_base_url",
+        "web_search_api_key",
+        mode="before",
+    )
     @classmethod
     def _blank_optional_str_as_none(cls, value: object) -> object:
         if isinstance(value, str):
@@ -740,12 +804,9 @@ class Settings(BaseSettings):
 
     @property
     def effective_llm_context_window(self) -> int:
-        """Safe runtime context window avoiding phantom 128k budgets on 8B models."""
+        """Runtime context window: honors explicit llm_effective_context_window override, else llm_context_window."""
         if self.llm_effective_context_window is not None:
             return int(self.llm_effective_context_window)
-        lowered = (self.llm_model or "").strip().lower()
-        if ("qwen3-8b" in lowered or lowered.endswith("-8b")) and self.llm_context_window > 32_768:
-            return 32_768
         return int(self.llm_context_window)
 
     @property

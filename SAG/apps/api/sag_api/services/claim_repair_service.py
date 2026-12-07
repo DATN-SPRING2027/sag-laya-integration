@@ -78,10 +78,11 @@ _CORPUS_REFUSAL_MARKER_RE = re.compile(
     re.IGNORECASE,
 )
 # Prose citation bracket grammar: single [1], [R1], [S1] and compound [1, 2], [1, R1], [1; 2], [1、2].
-# Excludes identifier-attached indexing (`arr[0]`, `items[1]`), Markdown links (`[1](https://...)`),
-# and reference definitions (`[1]: https://...`).
+# Excludes ASCII identifier-attached indexing (`arr[0]`, `items[1]`), Markdown links (`[1](https://...)`),
+# and reference definitions (`[1]: https://...`), while keeping CJK/Vietnamese unspaced prose citations
+# (`根据报告[1]`, `500 tỷ[1]`) aligned with Web `session-context-presentation.ts`.
 _ANY_BRACKET_REF_RE = re.compile(
-    r"(?<!\w)\[(\s*(?:\d+|[RS]\d+)(?:\s*[,;、]\s*(?:\d+|[RS]\d+))*)\s*\](?!\([^)\n]*\)|:\s*(?:https?:|mailto:))",
+    r"(?<![A-Za-z0-9_$])\[(\s*(?:\d+|[RS]\d+)(?:\s*[,;、]\s*(?:\d+|[RS]\d+))*)\s*\](?!\([^)\n]*\)|:\s*(?:https?:|mailto:))",
     re.IGNORECASE,
 )
 _LIST_ENUM_PREFIX_RE = re.compile(

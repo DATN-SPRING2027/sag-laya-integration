@@ -74,8 +74,8 @@ _KNOWN_EMBEDDING_DIMENSIONS: dict[str, int] = {
     "baai/bge-large-en-v1.5": 1024,
     "baai/bge-m3": 1024,
     "bge-m3": 1024,
-    "qwen/qwen3-embedding-4b": 1024,
-    "qwen3-embedding-4b": 1024,
+    "qwen/qwen3-embedding-4b": 2560,
+    "qwen3-embedding-4b": 2560,
     "qwen/qwen3-embedding-0.6b": 1024,
     "qwen3-embedding-0.6b": 1024,
     "qwen/qwen3-embedding-8b": 4096,
@@ -89,6 +89,35 @@ _KNOWN_EMBEDDING_DIMENSIONS: dict[str, int] = {
     "nomic-embed-text": 768,
     "mxbai-embed-large": 1024,
 }
+
+_KNOWN_EMBEDDING_MAX_TOKENS: dict[str, int] = {
+    "bge-large-en-v1.5": 512,
+    "baai/bge-large-en-v1.5": 512,
+    "bge-base-en-v1.5": 512,
+    "baai/bge-base-en-v1.5": 512,
+    "bge-small-en-v1.5": 512,
+    "baai/bge-small-en-v1.5": 512,
+    "mxbai-embed-large": 512,
+    "baai/bge-m3": 8192,
+    "bge-m3": 8192,
+    "qwen/qwen3-embedding-0.6b": 8192,
+    "qwen3-embedding-0.6b": 8192,
+    "qwen/qwen3-embedding-4b": 8192,
+    "qwen3-embedding-4b": 8192,
+    "qwen/qwen3-embedding-8b": 8192,
+    "qwen3-embedding-8b": 8192,
+    "text-embedding-3-small": 8191,
+    "openai/text-embedding-3-small": 8191,
+    "text-embedding-3-large": 8191,
+    "openai/text-embedding-3-large": 8191,
+    "text-embedding-ada-002": 8191,
+    "openai/text-embedding-ada-002": 8191,
+    "nomic-embed-text": 8192,
+}
+
+QWEN3_QUERY_INSTRUCT = (
+    "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: "
+)
 
 
 def resolve_embedding_dimensions(
@@ -107,6 +136,42 @@ def resolve_embedding_dimensions(
     if normalized in _KNOWN_EMBEDDING_DIMENSIONS:
         return _KNOWN_EMBEDDING_DIMENSIONS[normalized]
     return 1024
+
+
+def resolve_embedding_max_tokens(
+    model_name: str | None = None,
+    configured_max_tokens: int | None = None,
+) -> int:
+    """Resolve embedding max token budget from explicit config or known model limits (default 512)."""
+    if configured_max_tokens is not None and configured_max_tokens != "":
+        if isinstance(configured_max_tokens, bool):
+            raise ValueError(f"Invalid embedding max_tokens: {configured_max_tokens!r}")
+        limit = int(configured_max_tokens)
+        if limit <= 0:
+            raise ValueError(f"Embedding max_tokens must be positive, got {limit}")
+        return limit
+    normalized = str(model_name or "").strip().lower()
+    if normalized in _KNOWN_EMBEDDING_MAX_TOKENS:
+        return _KNOWN_EMBEDDING_MAX_TOKENS[normalized]
+    return 512
+
+
+def format_query_for_embedding(
+    query: str,
+    embedder: Any | None = None,
+    *,
+    model_name: str | None = None,
+) -> str:
+    """Apply the Qwen3-Embedding query instruction prefix consistently across all query-embedding call sites."""
+    if not query:
+        return query
+    resolved_model = (
+        str(model_name or "").strip()
+        or str(_attr_from_embedder_or_delegates(embedder, "_model", "model", "model_name") or "").strip()
+    ).lower()
+    if "qwen3-embedding" in resolved_model and not query.startswith("Instruct:"):
+        return f"{QWEN3_QUERY_INSTRUCT}{query}"
+    return query
 
 
 def _attr_from_embedder_or_delegates(embedder: Any | None, *names: str) -> Any:

@@ -176,7 +176,10 @@ def build_engine_config(settings: Settings, *, overrides: dict[str, Any] | None 
         max_retries=settings.llm_max_retries,
         structured_output_mode=_structured_output_mode(settings),
     )
-    from sag_api.services.search_index_service import resolve_embedding_dimensions
+    from sag_api.services.search_index_service import (
+        resolve_embedding_dimensions,
+        resolve_embedding_max_tokens,
+    )
 
     emb_kwargs: dict[str, Any] = {
         "model": settings.embedding_model,
@@ -190,7 +193,10 @@ def build_engine_config(settings: Settings, *, overrides: dict[str, Any] | None 
         "timeout": settings.embedding_timeout,
     }
     if "max_tokens" in getattr(EmbeddingConfig, "model_fields", {}):
-        emb_kwargs["max_tokens"] = 8192
+        emb_kwargs["max_tokens"] = resolve_embedding_max_tokens(
+            settings.embedding_model,
+            settings.embedding_max_tokens,
+        )
     embedding = EmbeddingConfig(**emb_kwargs)
 
     config = EngineConfig(
@@ -216,6 +222,7 @@ def build_engine_config(settings: Settings, *, overrides: dict[str, Any] | None 
                 "vector": QdrantVectorConfig(
                     url=settings.sag_qdrant_url,
                     api_key=settings.sag_qdrant_api_key,
+                    timeout=settings.qdrant_timeout,
                 )
             }
         )

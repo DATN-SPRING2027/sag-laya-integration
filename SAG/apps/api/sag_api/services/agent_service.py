@@ -3825,17 +3825,14 @@ async def generate_stream(
                     ):
                         progressive_allowed = bool(
                             getattr(settings, "streaming_progressive_enabled", False)
-                            or (
-                                getattr(settings, "cognitive_stream_verified_mode", "")
-                                == "progressive_then_verify"
-                                and (
-                                    host_context.search_context_called
-                                    or host_context.knowledge_tool_called
-                                    or host_context.operational_tool_called
-                                )
-                                and not session_grounded_scope
-                                and not plan_session_citations
+                            and getattr(
+                                settings,
+                                "cognitive_stream_verified_mode",
+                                "progressive_then_verify",
                             )
+                            != "buffered_with_progress"
+                            and not session_grounded_scope
+                            and not plan_session_citations
                         )
                         if not progressive_allowed:
                             # Legacy/pre-retrieval/session-ACL buffered mode: hold deltas until RUN_COMPLETED.

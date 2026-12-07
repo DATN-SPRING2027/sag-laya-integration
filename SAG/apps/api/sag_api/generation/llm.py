@@ -83,19 +83,43 @@ def _attr(value: Any, name: str, default: Any = None) -> Any:
 
 
 _SECRET_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 [REDACTED]"),
-    (re.compile(r"(?i)\b(sk|pk|rk|api|token)[_-][A-Za-z0-9_-]{12,}\b"), "[REDACTED_KEY]"),
-    (re.compile(r"(?i)(api[_-]?key|authorization|token|password|secret)\s*[=:]\s*['\"]?[^\s,'\";}]+"), r"\1=[REDACTED]"),
-    (re.compile(r"(https?://)([^:@/\s]+):([^@/\s]+)@"), r"\1[REDACTED]:[REDACTED]@"),
+    # 1. Credentials embedded in URLs (http/https/postgresql/redis/etc.)
+    (re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^:@/\s]+):([^@/\s]+)@"), r"\1[REDACTED]:[REDACTED]@"),
+    # 2. Bearer / Basic auth headers
+    (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 [REDACTED]"),
+    # 3. Standalone JWTs (3-part base64url starting with eyJ)
+    (re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?![A-Za-z0-9_-])"), "[REDACTED]"),
+    # 4. Continuum MCP service tokens
+    (re.compile(r"\bctm_mcp_[A-Za-z0-9_-]{12,}\b"), "[REDACTED]"),
+    # 5. Prefixed API / secret keys (sk-, pk-, rk-, api_, token_)
+    (re.compile(r"(?i)\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}\b"), "[REDACTED]"),
+    (re.compile(r"(?i)\b(?:sk|pk|rk|api|token)[_-][A-Za-z0-9_-]{12,}\b"), "[REDACTED]"),
+    # 6. Key-value secret assignments (skip already-redacted values)
+    (
+        re.compile(
+            r"(?i)\b(api[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|authorization|token|password|passwd|secret)"
+            r"\s*[=:]\s*(?!\[REDACTED\]|(?:bearer|basic)\s+\[REDACTED\])['\"]?[^\s,'\";}\]]+['\"]?"
+        ),
+        r"\1=[REDACTED]",
+    ),
 )
+
+
+def redact_secrets(text: str) -> str:
+    """Canonical secret redaction for LLM error messages, sandbox stdout/errors, and traces."""
+    if not text:
+        return ""
+    cleaned = text
+    for pattern, repl in _SECRET_REDACTION_PATTERNS:
+        cleaned = pattern.sub(repl, cleaned)
+    return cleaned
 
 
 def sanitize_llm_error_message(error: object, *, max_length: int = 320) -> str:
     """Redact credentials, internal URLs/passwords, and control chars from upstream LLM errors (SAG-CHAT-003)."""
     text = str(error or "").replace("\r", " ").replace("\n", " ")
     text = " ".join(text.split())
-    for pattern, repl in _SECRET_REDACTION_PATTERNS:
-        text = pattern.sub(repl, text)
+    text = redact_secrets(text)
     if len(text) > max_length:
         text = text[: max_length - 1].rstrip() + "…"
     return text
@@ -219,10 +243,16 @@ class LLMClient:
             if tool_choice is not None:
                 request["tool_choice"] = tool_choice
         if response_format is not None:
-            request["response_format"] = response_format
-            # SAG-CHAT-003: avoid multiplicative retries across structured-output fallback tiers
-            if self._settings.llm_structured_output_mode == "auto":
-                request["num_retries"] = 0
+            structured_mode = self._settings.llm_structured_output_mode
+            if structured_mode == "prompt_only":
+                pass  # Honor prompt_only consistently by omitting response_format before LiteLLM calls.
+            elif structured_mode == "json_object" and response_format.get("type") == "json_schema":
+                request["response_format"] = {"type": "json_object"}
+            else:
+                request["response_format"] = response_format
+                # SAG-CHAT-003: avoid multiplicative retries across structured-output fallback tiers
+                if structured_mode == "auto":
+                    request["num_retries"] = 0
         if extra_body_override:
             merged_extra = dict(self._settings.llm_extra_body or {})
             merged_extra.update(extra_body_override)

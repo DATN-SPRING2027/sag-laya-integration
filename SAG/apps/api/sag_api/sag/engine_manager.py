@@ -260,7 +260,7 @@ class EngineManager:
         self._settings = settings
         self._slots: dict[str, _Slot] = {}
         self._search_unit_qdrant_client: httpx.AsyncClient | None = None
-        self._search_unit_qdrant_client_config: tuple[str, str | None, float] | None = None
+        self._search_unit_qdrant_client_config: tuple[str, str, str | None, float] | None = None
         self._search_unit_qdrant_client_lock = asyncio.Lock()
         self._canonical_embeddings: dict[str, Any] = {}
         self._canonical_embedding_lock = asyncio.Lock()
@@ -278,30 +278,30 @@ class EngineManager:
 
     async def get_search_unit_qdrant_client(self) -> httpx.AsyncClient:
         """Return a runtime-managed HTTP client for canonical SearchUnit queries."""
+        provider = self._settings.sag_vector_provider
         url = self._settings.sag_qdrant_url.rstrip("/")
         api_key = self._settings.sag_qdrant_api_key
         timeout = max(1.0, float(self._settings.search_source_timeout))
-        client_config = (url, api_key, timeout)
+        client_config = (provider, url, api_key, timeout)
         async with self._search_unit_qdrant_client_lock:
             if self._search_unit_qdrant_client_config != client_config:
                 await self._close_search_unit_qdrant_client_locked()
             if self._search_unit_qdrant_client is None:
+                from sag_api.sag.qdrant_store import build_qdrant_http_client
                 from sag_api.sag.search_unit_store import SearchIndexUnavailable
 
-                headers = {"api-key": api_key} if api_key else {}
+                per_request_timeout = httpx.Timeout(
+                    min(timeout, 8.0),
+                    connect=min(timeout, 4.0),
+                )
+                pool_limits = httpx.Limits(
+                    max_connections=20,
+                    max_keepalive_connections=10,
+                    keepalive_expiry=45.0,
+                )
                 try:
-                    per_request_timeout = httpx.Timeout(
-                        min(timeout, 8.0),
-                        connect=min(timeout, 4.0),
-                    )
-                    pool_limits = httpx.Limits(
-                        max_connections=20,
-                        max_keepalive_connections=10,
-                        keepalive_expiry=45.0,
-                    )
-                    self._search_unit_qdrant_client = httpx.AsyncClient(
-                        base_url=url,
-                        headers=headers,
+                    client = build_qdrant_http_client(
+                        self._settings,
                         timeout=per_request_timeout,
                         limits=pool_limits,
                     )
@@ -309,6 +309,9 @@ class EngineManager:
                     raise SearchIndexUnavailable(
                         "Search index request configuration is invalid"
                     ) from None
+                if client is None:
+                    raise SearchIndexUnavailable("Qdrant vector provider is not configured")
+                self._search_unit_qdrant_client = client
                 self._search_unit_qdrant_client_config = client_config
             return self._search_unit_qdrant_client
 
@@ -600,12 +603,21 @@ class EngineManager:
 
     def _configure_embedding_client(self, emb: Any) -> None:
         if emb is not None:
-            if getattr(emb, "max_tokens", 512) <= 512:
-                emb.max_tokens = 8192
-            for attr_name in ("inner", "_inner", "client", "_client", "_delegate"):
-                inner_emb = getattr(emb, attr_name, None)
-                if inner_emb is not None and getattr(inner_emb, "max_tokens", 512) <= 512:
-                    inner_emb.max_tokens = 8192
+            from sag_api.services.search_index_service import (
+                _KNOWN_EMBEDDING_MAX_TOKENS,
+                resolve_embedding_max_tokens,
+            )
+
+            emb_model = str(getattr(emb, "model", None) or self._settings.embedding_model or "").strip()
+            configured_max = self._settings.embedding_max_tokens
+            if configured_max is not None or emb_model.lower() in _KNOWN_EMBEDDING_MAX_TOKENS:
+                resolved_max = resolve_embedding_max_tokens(emb_model, configured_max)
+                if hasattr(emb, "max_tokens"):
+                    emb.max_tokens = resolved_max
+                for attr_name in ("inner", "_inner", "client", "_client", "_delegate"):
+                    inner_emb = getattr(emb, attr_name, None)
+                    if inner_emb is not None and hasattr(inner_emb, "max_tokens"):
+                        inner_emb.max_tokens = resolved_max
 
         if self._settings.embedding_dimensions is None:
             hostname = (urlparse(self._settings.effective_embedding_base_url or "").hostname or "").lower()
@@ -1376,8 +1388,16 @@ class EngineManager:
             slot = await self._slot(primary_config_id, sources_by_config[primary_config_id])
             engine = slot.engine
             from sag_api.core.token_usage import token_usage_scope
+            from sag_api.services.search_index_service import format_query_for_embedding
+
+            emb_client = engine.resources.embedding
+            embed_query = format_query_for_embedding(
+                query,
+                emb_client,
+                model_name=str(getattr(emb_client, "model", None) or self._settings.embedding_model or ""),
+            )
             with token_usage_scope(component="query_embedding"):
-                query_vector = await engine.resources.embedding.generate(query)
+                query_vector = await emb_client.generate(embed_query)
             timings["vector.embedding"] = round((time.perf_counter() - t0) * 1000, 2)
             t1 = time.perf_counter()
             exclusions = {
@@ -1501,8 +1521,16 @@ class EngineManager:
             slot = await self._slot(source_config_ids[0], sources_by_config[source_config_ids[0]])
             engine = slot.engine
             from sag_api.core.token_usage import token_usage_scope
+            from sag_api.services.search_index_service import format_query_for_embedding
+
+            emb_client = engine.resources.embedding
+            embed_query = format_query_for_embedding(
+                query,
+                emb_client,
+                model_name=str(getattr(emb_client, "model", None) or self._settings.embedding_model or ""),
+            )
             with token_usage_scope(component="query_embedding"):
-                query_vector = await engine.resources.embedding.generate(query)
+                query_vector = await emb_client.generate(embed_query)
             store = engine.resources.vector
             filters = Filter.one_of("data_source_id", tuple(source_config_ids))
 
@@ -1567,7 +1595,9 @@ class EngineManager:
 
         ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0]))
         strongest = ranked[0][1]
-        relevance_floor = max(0.20, strongest * 0.55)
+        min_score = float(getattr(self._settings, "search_event_min_score", 0.30))
+        relative_ratio = float(getattr(self._settings, "search_event_relative_floor_ratio", 0.55))
+        relevance_floor = max(min_score, strongest * relative_ratio)
         return {key: round(score, 6) for key, score in ranked[:bounded_limit] if score >= relevance_floor}
 
     async def graph_for_sections(
@@ -1739,20 +1769,33 @@ class EngineManager:
                     break
                 depth += 1
 
-            # 重复上传或重叠分块会抽取出同名事件；同一信源只保留相关度最高的一条。
-            seen_titles: set[tuple[str, str]] = set()
+            # Deduplicate per document/source by event_id (or (title, start_time)) so distinct
+            # recurring events like Q1/Q2/Q3 "Quarterly Review" are preserved.
+            seen_events: set[tuple[str, str, Any]] = set()
             event_rows = []
             for row in [
                 *direct_rows,
                 *(row for row in balanced_rows if (row["source_config_id"], row["id"]) not in selected_direct_keys),
             ]:
-                normalized_title = re.sub(
-                    r"\s+", "", normalize_text(str(row["title"] or ""))
-                ).casefold()
-                title_key = (row["source_config_id"], normalized_title or row["id"])
-                if title_key in seen_titles:
+                doc_scope = str(row.get("document_id") or row.get("source_id") or "").strip()
+                event_id = str(row.get("id") or "").strip()
+                if event_id:
+                    identity: Any = event_id
+                else:
+                    normalized_title = re.sub(
+                        r"\s+", "", normalize_text(str(row.get("title") or ""))
+                    ).casefold()
+                    raw_start = row.get("start_time")
+                    start_key = (
+                        raw_start.isoformat()
+                        if hasattr(raw_start, "isoformat")
+                        else str(raw_start or "").strip()
+                    )
+                    identity = (normalized_title, start_key)
+                dedup_key = (str(row["source_config_id"]), doc_scope, identity)
+                if dedup_key in seen_events:
                     continue
-                seen_titles.add(title_key)
+                seen_events.add(dedup_key)
                 event_rows.append(row)
                 if len(event_rows) >= bounded_event_limit:
                     break

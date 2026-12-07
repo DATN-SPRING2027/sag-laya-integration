@@ -554,13 +554,10 @@ async def delete_source(
             bind = session.get_bind()
             dialect_name = getattr(getattr(bind, "dialect", None), "name", "") if bind is not None else ""
             if dialect_name != "sqlite":
-                q_headers = {"api-key": settings.sag_qdrant_api_key} if settings.sag_qdrant_api_key else {}
-                resolved_client = httpx.AsyncClient(
-                    base_url=settings.sag_qdrant_url.rstrip("/"),
-                    headers=q_headers,
-                    timeout=30.0,
-                )
-                should_close_client = True
+                from sag_api.sag.qdrant_store import build_qdrant_http_client
+
+                resolved_client = build_qdrant_http_client(settings)
+                should_close_client = resolved_client is not None
         if resolved_client is not None:
             try:
                 for pid in project_ids:

@@ -78,6 +78,10 @@ from sag_api.services.query_routing_service import (
     scope_fingerprint,
 )
 from sag_api.services.query_strategy_planner import QueryStrategyPlan, plan_query, promote_multi_hop
+from sag_api.services.search_index_service import (
+    QWEN3_QUERY_INSTRUCT,
+    format_query_for_embedding,
+)
 from sag_api.services.unit_supersession_overlay import (
     SupersededUnitInfo,
     compute_scope_supersession_digest,
@@ -1051,9 +1055,7 @@ async def _query_routed_group_batch(
     )
 
 
-_QWEN3_QUERY_INSTRUCT = (
-    "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: "
-)
+_QWEN3_QUERY_INSTRUCT = QWEN3_QUERY_INSTRUCT
 
 
 async def _batch_subquery_vectors(
@@ -1085,9 +1087,8 @@ async def _batch_subquery_vectors(
         return ()
 
     emb_model = getattr(embedding, "model", None) or getattr(settings_obj, "embedding_model", "") or ""
-    model_name = str(emb_model).lower()
     prepared = [
-        f"{_QWEN3_QUERY_INSTRUCT}{sq}" if ("qwen3-embedding" in model_name and not sq.startswith("Instruct:")) else sq
+        format_query_for_embedding(sq, embedding, model_name=str(emb_model))
         for sq in subqueries
     ]
     emb_sig = build_embedding_model_signature(embedding, settings_obj=settings_obj)
@@ -1161,11 +1162,7 @@ async def _query_vector(engine_manager: Any, group: _SearchGroup, query: str) ->
         emb_exc = error
 
     emb_model = getattr(embedding, "model", None) or getattr(settings_obj, "embedding_model", "") or ""
-    model_name = str(emb_model).lower()
-    if "qwen3-embedding" in model_name and not query.startswith("Instruct:"):
-        embed_query = f"{_QWEN3_QUERY_INSTRUCT}{query}"
-    else:
-        embed_query = query
+    embed_query = format_query_for_embedding(query, embedding, model_name=str(emb_model))
 
     emb_sig = build_embedding_model_signature(embedding, settings_obj=settings_obj)
     cached = get_cached_text_embedding(embed_query, model_signature=emb_sig)

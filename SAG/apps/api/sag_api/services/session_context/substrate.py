@@ -30,6 +30,12 @@ from sag_api.services.search_index_service import (
     get_cached_text_embedding,
     put_cached_text_embedding,
 )
+from sag_api.services.search_index_service import (
+    QWEN3_QUERY_INSTRUCT as QWEN3_QUERY_INSTRUCT,
+)
+from sag_api.services.search_index_service import (
+    format_query_for_embedding as format_query_for_embedding,
+)
 from sag_api.services.session_context.extractor import (
     ExtractedTurnAnalysis,
     extract_content_terms,
@@ -47,9 +53,6 @@ from sag_api.services.session_context.models import (
 )
 
 FALLBACK_VECTOR_DIM = 256
-QWEN3_QUERY_INSTRUCT = (
-    "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: "
-)
 log = get_logger("sag.session_context.substrate")
 EPISODE_TIME_GAP_SECONDS = 1800.0  # 30 minutes
 EPISODE_CENTROID_COS_THRESHOLD = 0.72
@@ -126,22 +129,6 @@ def declared_embedder_dim(embedder: Any | None) -> int | None:
             if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
                 return raw
     return None
-
-
-def format_query_for_embedding(query: str, embedder: Any | None = None) -> str:
-    """Apply the Qwen3-Embedding query instruction prefix consistently when embedding queries."""
-    if not query or embedder is None:
-        return query
-    model_name = str(
-        getattr(embedder, "_model", "")
-        or getattr(embedder, "model", "")
-        or getattr(embedder, "model_name", "")
-        or getattr(getattr(embedder, "config", None), "model", "")
-        or ""
-    ).strip().lower()
-    if "qwen3-embedding" in model_name and not query.startswith("Instruct:"):
-        return f"{QWEN3_QUERY_INSTRUCT}{query}"
-    return query
 
 
 def compute_embedding_signature(embedder: Any | None) -> str:

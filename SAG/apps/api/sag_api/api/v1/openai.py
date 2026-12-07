@@ -36,10 +36,12 @@ from sag_api.generation import LLMClient
 from sag_api.sag import EngineManager
 from sag_api.services import agent_domain as svc
 from sag_api.services import agent_service
+from sag_api.services.agent_domain import KNOWLEDGE_TOOL_NAMES
 from sag_api.services.decision_router import route_query_async
 from sag_api.tools import ToolRegistry
 
 router = APIRouter(prefix="/openai", tags=["openai"])
+_GROUNDED_TOOL_NAMES: frozenset[str] = KNOWLEDGE_TOOL_NAMES | {"execute_code"}
 
 
 class ChatMessage(BaseModel):
@@ -69,8 +71,9 @@ def _split_query(messages: list[ChatMessage]) -> tuple[str, list[dict[str, str]]
     return query, history
 
 
+_ASCII_IDENT_CHAR_RE = re.compile(r"[A-Za-z0-9_$]")
 _COMPLETE_CITATION_BRACKET_RE = re.compile(
-    r"\[(\s*+[sS]?\d++(?:\s*+[,;、]\s*+[sS]?\d++)*+\s*+)\](?!\(\s*+(?:https?:|mailto:)|:\s*+(?:https?:|mailto:))",
+    r"(?<![A-Za-z0-9_$])\[(\s*+[rRsS]?\d++(?:\s*+[,;、]\s*+[rRsS]?\d++)*+\s*+)\](?!\(\s*+(?:https?:|mailto:)|:\s*+(?:https?:|mailto:))",
     re.IGNORECASE,
 )
 _SPACE_BEFORE_PUNCT_RE = re.compile(r"(?<![ \t])[ \t]++([，。！？；：,.!?;:])")
@@ -81,24 +84,31 @@ def _is_zero_math_bracket(inner: str) -> bool:
     items = [part.strip() for part in re.split(r"[,;、]", inner) if part.strip()]
     if not items:
         return False
-    if any(item[:1].upper() == "S" and item[1:].isdigit() for item in items):
+    if any(item[:1].upper() in {"R", "S"} and item[1:].isdigit() for item in items):
         return False
-    return any(item.isdigit() and int(item) == 0 for item in items)
+    if any(item.isdigit() and int(item) == 0 for item in items):
+        return True
+    # Ignore 4-digit prose years like [2026] or [2025, 2026].
+    return all(len(item) == 4 and item.isdigit() and 1000 <= int(item) <= 2999 for item in items)
 
 
 def _find_incomplete_citation_tail_start(segment: str) -> int | None:
-    """Linear O(N) scan for an unclosed trailing citation prefix (e.g. ' [1, ', ' [S1')."""
+    """Linear O(N) scan for an unclosed trailing citation prefix (e.g. ' [1, ', ' [S1', ' [R1')."""
     bracket_idx = segment.rfind("[")
     if bracket_idx == -1:
         return None
-    # States: 0 = expect item (optional ws, then S or digit), 1 = after S (expect digit),
+    # ASCII identifier-attached indexing like items[1 / arr[0 is not a prose citation marker,
+    # whereas CJK/Vietnamese non-ASCII characters (e.g. 根据报告[1, 500 tỷ[1) remain valid prose citations.
+    if bracket_idx > 0 and _ASCII_IDENT_CHAR_RE.match(segment[bracket_idx - 1]):
+        return None
+    # States: 0 = expect item (optional ws, then R/S or digit), 1 = after R/S (expect digit),
     # 2 = inside digits, 3 = whitespace after digits (expect separator).
     state = 0
     for ch in segment[bracket_idx + 1 :]:
         if state == 0:
             if ch.isspace():
                 continue
-            if ch in "sS":
+            if ch in "rRsS":
                 state = 1
             elif ch.isdigit():
                 state = 2
@@ -512,7 +522,7 @@ async def chat_completions(
                     flushed_eof = _rotate_streamed_turn()
                     if flushed_eof:
                         yield chunk({"content": flushed_eof})
-                    if payload.get("name") in {"search_context", "get_entity"}:
+                    if payload.get("name") in _GROUNDED_TOOL_NAMES:
                         should_buffer = True
                 elif event.type == EventType.TOOL_FAILED.value:
                     flushed_eof = _rotate_streamed_turn()
@@ -629,7 +639,7 @@ async def chat_completions(
             if payload.get("grounding_required"):
                 grounding_active = True
         elif event.type == EventType.TOOL_STARTED.value:
-            if payload.get("name") in {"search_context", "get_entity"}:
+            if payload.get("name") in _GROUNDED_TOOL_NAMES:
                 grounding_active = True
         elif event.type == EventType.MESSAGE_DELTA.value:
             parts.append(payload["delta"])

@@ -746,7 +746,8 @@ def test_resolve_embedding_dimensions_and_config_builder():
 
     assert resolve_embedding_dimensions("bge-large-en-v1.5", None) == 1024
     assert resolve_embedding_dimensions("BAAI/bge-m3", None) == 1024
-    assert resolve_embedding_dimensions("Qwen/Qwen3-Embedding-4B", None) == 1024
+    assert resolve_embedding_dimensions("Qwen/Qwen3-Embedding-4B", None) == 2560
+    assert resolve_embedding_dimensions("Qwen/Qwen3-Embedding-4B", 1024) == 1024
     assert resolve_embedding_dimensions("text-embedding-3-small", None) == 1536
     assert resolve_embedding_dimensions("text-embedding-3-large", None) == 3072
     assert resolve_embedding_dimensions("custom-unknown-model", None) == 1024
