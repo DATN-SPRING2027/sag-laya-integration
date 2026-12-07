@@ -85,37 +85,37 @@ def _attr(value: Any, name: str, default: Any = None) -> Any:
 _URL_CRED_RE = re.compile(
     r"(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,31}+://)([^:@/\s]*+):([^@/\s]++)@"
 )
-_AUTH_HEADER_RE = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}")
+_AUTH_HEADER_RE = re.compile(r"(?ia)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}")
 _JWT_RE = re.compile(
     r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?![A-Za-z0-9_-])"
 )
 _CTM_MCP_RE = re.compile(r"\bctm_mcp_[A-Za-z0-9_-]{12,}\b")
-_PREFIX_DASH_KEY_RE = re.compile(r"(?i)\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}\b")
-_PREFIX_SEP_KEY_RE = re.compile(r"(?i)\b(?:sk|pk|rk|api|token)[_-][A-Za-z0-9_-]{12,}\b")
+_PREFIX_DASH_KEY_RE = re.compile(r"(?ia)\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}\b")
+_PREFIX_SEP_KEY_RE = re.compile(r"(?ia)\b(?:sk|pk|rk|api|token)[_-][A-Za-z0-9_-]{12,}\b")
 
 _KV_SECRET_NAMES = (
     r"api[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token"
     r"|authorization|token|password|passwd|secret"
 )
 _KV_DOUBLE_ESCAPED_JSON_RE = re.compile(
-    rf'(?i)\\\\"({_KV_SECRET_NAMES})\\\\"\s*+[=:]\s*+\\\\"'
-    r'(?!(?:\[REDACTED\]|(?:bearer|basic)\s++\[REDACTED\])\\\\")'
-    r'(?:\\\\\\\\\\\\"|\\\\\\\\|[^"\\])*+(?:\\\\"|(?=$))'
+    rf'(?ia)\\\\"({_KV_SECRET_NAMES})\\\\"\s*+[=:]\s*+\\\\"'
+    r'(?!(?:\[REDACTED\]|(?:bearer|basic|token)\s++\[REDACTED\])\\\\")'
+    r'(?:\\\\\\\\\\\\\\\\|\\\\\\\\\\\\"|\\\\\\\\[^"\\]|[^"\\])*+(?:\\\\"|(?=")|\\*+$)'
 )
 _KV_SINGLE_ESCAPED_JSON_RE = re.compile(
-    rf'(?i)(?<!\\)\\"({_KV_SECRET_NAMES})\\"\s*+[=:]\s*+\\"'
-    r'(?!(?:\[REDACTED\]|(?:bearer|basic)\s++\[REDACTED\])\\")'
-    r'(?:\\\\\\"|\\\\|[^"\\])*+(?:\\"|(?=$))'
+    rf'(?ia)(?<!\\)\\"({_KV_SECRET_NAMES})\\"\s*+[=:]\s*+\\"'
+    r'(?!(?:\[REDACTED\]|(?:bearer|basic|token)\s++\[REDACTED\])\\")'
+    r'(?:\\\\\\\\|\\\\\\"|\\\\[^"\\]|[^"\\])*+(?:\\"|(?=")|\\*+$)'
 )
 _KV_QUOTED_RE = re.compile(
-    rf"""(?i)(['"]?)\b({_KV_SECRET_NAMES})\1\s*+[=:]\s*+"""
-    r"""(?:"(?!\[REDACTED\]"|(?:bearer|basic)\s++\[REDACTED\]")(?:\\[\s\S]|[^"\\])*+(?:"|$)"""
-    r"""|'(?!\[REDACTED\]'|(?:bearer|basic)\s++\[REDACTED\]')(?:\\[\s\S]|[^'\\])*+(?:'|$))"""
+    rf"""(?ia)(['"]?)\b({_KV_SECRET_NAMES})\1\s*+[=:]\s*+"""
+    r"""(?:"(?!\[REDACTED\]"|(?:bearer|basic|token)\s++\[REDACTED\]")(?:\\[\s\S]|[^"\\])*+(?:"|\\?$)"""
+    r"""|'(?!\[REDACTED\]'|(?:bearer|basic|token)\s++\[REDACTED\]')(?:\\[\s\S]|[^'\\])*+(?:'|\\?$))"""
 )
 _KV_UNQUOTED_RE = re.compile(
-    rf"""(?i)(['"]?)\b({_KV_SECRET_NAMES})\1\s*+[=:]\s*+"""
-    r"""(?![{\["'\\]|\[REDACTED\]|(?:bearer|basic)\s++\[REDACTED\])"""
-    r"""(?:(?:bearer|basic|token)[ \t]++)?[^\s,'";}\]]++"""
+    rf"""(?ia)(['"]?)\b({_KV_SECRET_NAMES})\1\s*+[=:]\s*+"""
+    r"""(?![{"'\\]|\[(?!REDACTED\])|(?:\[REDACTED\]|(?:bearer|basic|token)\s++\[REDACTED\])(?=$|[\s,'";}\]]))"""
+    r"""(?:(?:bearer|basic|token)[ \t]++)?(?:\[REDACTED\]|[^\s,'";}\]])++"""
 )
 
 _SECRET_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (

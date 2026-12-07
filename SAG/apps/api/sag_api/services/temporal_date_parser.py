@@ -153,9 +153,9 @@ _EARLY_YEAR_RE = re.compile(
 # Exclude non-temporal Vietnamese compound modifiers immediately preceding "đầu <YEAR>"
 # (e.g., "Top công ty hàng đầu 2025", "lần đầu 2025", "ban đầu 2025", "tốp đầu 2025").
 _EARLY_NON_TEMPORAL_PREFIX_RE = re.compile(
-    r"""(?:^|[\s,(;:'"“‘])(?:"""
+    r"(?<![a-zà-ỹ0-9_])(?:"
     r"hàng|hang|lần|lan|ban|bước|buoc|giai đoạn|giai doan|tốp|top|dẫn|dan|đứng|dung|"
-    r"bắt|bat|khởi|khoi|cầm|cam|xếp|xep"
+    r"bắt|bat|khởi|khoi|cầm|cam|xếp|xep|mở|mo|đối|doi"
     r") $"
 )
 _EN_MONTH_SUBSTRS: tuple[str, ...] = (

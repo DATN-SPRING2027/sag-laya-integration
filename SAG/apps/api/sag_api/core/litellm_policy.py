@@ -300,6 +300,8 @@ def apply_litellm_completion_policy(
         normalized["extra_body"] = extra_body
         if req_enabled and normalized.get("reasoning_effort") == "none":
             normalized.pop("reasoning_effort", None)
+        elif not req_enabled:
+            normalized["reasoning_effort"] = "none"
 
     thinking = _thinking_override(normalized.get("extra_body"))
     default_thinking = bool(getattr(settings, "llm_default_thinking", False))

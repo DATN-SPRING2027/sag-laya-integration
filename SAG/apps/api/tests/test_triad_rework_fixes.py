@@ -1038,3 +1038,103 @@ def test_r3_redact_truncated_escaped_quotes_redis_acl_qwen_thinking_and_negation
     assert "t2(" in OperationalCatalog("h", [spec_dict_req]).render_tool_signature(spec_dict_req)
     for phrase in ("Dự án bắt đầu 2025", "Kế hoạch khởi đầu 2025", 'Top "dẫn đầu 2025"'):
         assert temporal_date_parser.extract_as_of_datetime(phrase) is None, phrase
+
+
+def test_r4_redact_compound_tail_nested_json_backslash_and_claim_multiplicity_order() -> None:
+    import json
+
+    from sag_api.core.litellm_policy import apply_litellm_completion_policy
+
+    # 1) Challenger R4 B1: unquoted compound credentials never leak tail after partial redaction
+    for secret_tail, sample in [
+        ("secret999999", "Authorization: Bearer key12345678:secret999999"),
+        ("secret999999", "Authorization: Bearer key12345678$secret999999"),
+        ("real_secret_part2", "token=sk-12345678:real_secret_part2"),
+    ]:
+        redacted = llm_module.redact_secrets(sample)
+        assert secret_tail not in redacted, (sample, redacted)
+        assert llm_module.redact_secrets(redacted) == redacted
+
+    # Compound Token + sk-... keeps clean non-doubled brackets
+    assert llm_module.redact_secrets("Authorization: Token sk-1234567890") == "Authorization: Token [REDACTED]"
+
+    # 2) Challenger R4 B2a/b/c: valid 2-layer json.dumps trailing backslashes, truncated nested JSON
+    #    inside outer JSON envelope, and backslash-truncated quoted values
+    nested_bs_1 = json.dumps({"error": json.dumps({"api_key": "my_secret_999\\"})})
+    nested_bs_2 = json.dumps({"error": json.dumps({"api_key": "my_secret_999\\\\"})})
+    nested_bs_adj = json.dumps({"error": json.dumps({"api_key": "my_secret_999\\", "ok": 1})})
+    for sample in (
+        nested_bs_1,
+        nested_bs_2,
+        nested_bs_adj,
+        r'{"error": "{\"api_key\": \"raw_secret_999", "status": 400}',
+        r'{"error": "{\\"api_key\\": \\"raw_secret_999", "ok": 1}',
+        '{"api_key": "my_secret_999\\',
+        "{'password': 'my_secret_999\\",
+        r'body="{\"api_key\": \"raw_secret_999' + "\\",
+    ):
+        redacted = llm_module.redact_secrets(sample)
+        assert "my_secret_999" not in redacted and "raw_secret_999" not in redacted, (sample, redacted)
+        assert llm_module.redact_secrets(redacted) == redacted
+    # Adjacent non-secret field preserved cleanly after 2-layer trailing-backslash secret
+    assert '\\"ok\\": 1' in llm_module.redact_secrets(nested_bs_adj)
+
+    # 3) Challenger R4 B3a/b: multiplicity drop, directional order swap, and bare ít hơn / nhiều hơn / exceeding
+    for query_txt, ans_txt, ev_txt in [
+        (
+            "Nhân viên chia sẻ mật khẩu thiết bị thế nào?",
+            "Nhân viên không chia sẻ mật khẩu và truy cập thiết bị lạ [1].",
+            "Nhân viên không chia sẻ mật khẩu và không truy cập thiết bị lạ.",
+        ),
+        (
+            "Security policy?",
+            "Employees must not share passwords and access unknown devices [1].",
+            "Employees must not share passwords and not access unknown devices.",
+        ),
+        (
+            "Hạn mức chi phí?",
+            "Chi phí không quá 10 triệu và phụ cấp 5 triệu [1].",
+            "Chi phí không quá 10 triệu và phụ cấp không quá 5 triệu.",
+        ),
+        (
+            "Ngân sách dự án hàng tháng?",
+            "Ngân sách dự án cần 10 triệu đồng mỗi tháng [1].",
+            "Ngân sách dự án cần nhiều hơn 10 triệu đồng mỗi tháng.",
+        ),
+        (
+            "Thời gian xử lý?",
+            "Thời gian xử lý 5 ngày làm việc [1].",
+            "Thời gian xử lý ít hơn 5 ngày làm việc.",
+        ),
+        (
+            "Approval threshold?",
+            "Costs 10 million require director approval [1].",
+            "Costs exceeding 10 million require director approval.",
+        ),
+        (
+            "Biến động doanh thu quý 1 và quý 2?",
+            "Quý 1 giảm 10% và quý 2 tăng 5% [1].",
+            "Quý 1 tăng 10% và quý 2 giảm 5%.",
+        ),
+    ]:
+        assert not claim_repair_service.can_fast_pass_claim_audit(
+            query=query_txt,
+            answer=ans_txt,
+            evidence_by_n={1: ev_txt},
+            search_context_called=True,
+        ), (ans_txt, ev_txt)
+
+    # 4) Challenger R4 NB2 & NB4: explicit disable overrides stale reasoning_effort="high"; bracket/verb prefixes
+    qwen_s = Settings(_env_file=None, llm_provider="openai", llm_model="Qwen/Qwen3.5-35B-A3B", llm_api_key="sk-test12345678")
+    qwen_disabled = apply_litellm_completion_policy(
+        qwen_s,
+        {
+            "model": "Qwen/Qwen3.5-35B-A3B",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "high",
+            "_sag_thinking_override": (False, None),
+        },
+    )
+    assert qwen_disabled["reasoning_effort"] == "none"
+    for phrase in ("Top [dẫn đầu 2025]", "Top/hàng đầu 2025", "Lễ mở đầu 2025", "Trận đối đầu 2025"):
+        assert temporal_date_parser.extract_as_of_datetime(phrase) is None, phrase
