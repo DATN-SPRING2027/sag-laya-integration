@@ -84,3 +84,43 @@
   git log -1 --stat
   git push -u origin feat/Thang-knowledge-handover-workflow-sag-be-api
   ```
+
+---
+
+## Review round 3 — Handover AI Chat Conversational Intelligence & Package Context (`feat/Thang-handover-ai-chat-sag-be-api`)
+
+### 1. Problem & Baseline Findings (`68863eb`)
+Live end-to-end evaluation across 16 real Role B (Successor) and Role A (Departing) scenarios exposed 6 systemic gaps in `QUESTION_ANSWER` mode (`sag_api/schemas/handover_assist.py`, `sag_api/services/handover_assist_service.py`):
+1. **Blind to Handover Package Context:** `HandoverAssistRequest` accepted only official `sources[]`. Questions about handover tasks (`PULSE-9`, `PULSE-13`), priority order, missing handover notes, checklist progress (`2/3 understood`), overdue deadlines, or departing readiness either returned `INSUFFICIENT_EVIDENCE` (S2, A1, A2, A3, E2) or caused the LLM to hallucinate task status from architecture docs (S3).
+2. **Stateless Single-Turn Only:** No `conversationHistory` field; multi-turn pronoun follow-ups (`"nó"`, `"các mục đó"`) failed or hallucinated (S7, A5).
+3. **No Actor Role Awareness:** System prompt hardcoded `"answering a successor's question"`, failing Role A (Departing) self-audit and readiness workflows (A1–A3).
+4. **No Language Matching Rule:** English queries (S10) received Vietnamese replies; colloquial unaccented Vietnamese (`"tom tat nhanh..."`, E2) failed with `INSUFFICIENT_EVIDENCE`.
+5. **Raw Prompt Reference Leakage & Non-Query-Aware Evidence Selection:** Responses leaked internal `[1]`/`[4]` indices in prose (S4), and `_build_evidence_units` selected chunks strictly by document order rather than query relevance.
+6. **Strict Security Invariants That MUST Remain Intact:**
+   - `TASK_NOTE` sources MUST still be rejected (`422`) in `SOURCE_PROPOSAL` and `QUESTION_ANSWER`.
+   - `packageContext` carries ONLY server-authorized metadata (booleans like `hasNote`, task keys/statuses, `AVAILABLE` published items, actor-scoped follow-ups) — NEVER raw private Task Note bodies.
+   - When `packageContext` is absent, every section MUST still carry `>= 1` verified official-source citation (`min_length=1` preserved via model validator).
+   - When `packageContext` is present, sections grounded solely in server-authorized `packageContext` MUST explicitly mark `groundedInPackageContext=True` and MUST NEVER fabricate citations; any citation listed MUST still resolve to a valid input evidence unit.
+   - Prompt injections and out-of-scope requests (secrets, credentials, ungrounded claims) MUST still fail closed to `INSUFFICIENT_EVIDENCE` with `sections=[]`.
+
+### 2. Planned Changes (Zero DB / Migration / Config Impact)
+- `SAG/apps/api/sag_api/schemas/handover_assist.py`: add optional, strictly bounded (`extra="forbid"`) `actorRole`, `conversationHistory` (max 12 turns), `packageContext` (`HandoverPackageContextInput`), and `GroundedAnswerSectionOut.groundedInPackageContext: bool = False`.
+- `SAG/apps/api/sag_api/services/handover_assist_service.py`:
+  - Add query-aware relevance ranking (Vietnamese diacritic-insensitive + heading boost) inside `_build_evidence_units` for `QUESTION_ANSWER` while preserving round-robin fairness across all sources and exact truncation/coverage accounting.
+  - Render compact, prompt-injection-safe `packageContext` + `conversationHistory` blocks for `QUESTION_ANSWER`.
+  - Upgrade `QUESTION_ANSWER` system prompt for strict bilingual language matching, role awareness (`SUCCESSOR`/`DEPARTING`/`COORDINATOR`), zero-hallucination grounding, clean Markdown without `[1]` prose leakage, and strict abstention/injection defense.
+- `SAG/apps/api/tests/test_handover_assist.py`: add regression tests covering Role B & Role A `packageContext` grounding, `conversationHistory` forwarding, query-aware chunk ranking, strict fail-closed citation validation when `packageContext` is omitted, and `TASK_NOTE` rejection invariant.
+
+### 3. Round 3 Verification & Live Benchmark Results
+- **Automated Checks:**
+  - `pytest tests/test_handover_assist.py tests/test_p2_downstream_mindmap_handover.py -q`: **26 passed (`0` failures)** — covers Role B & Role A `packageContext` grounding, `conversationHistory`, deterministic English/Vietnamese language lock, `_sanitize_answer_prose`, strict fail-closed citation validation when `packageContext` is absent, and `TASK_NOTE` `422` rejection.
+  - `ruff check` & `ruff format --check` on `sag_api/schemas/handover_assist.py`, `sag_api/services/handover_assist_service.py`, `tests/test_handover_assist.py`: **All checks passed (`0` errors)**.
+- **Live End-to-End 16-Scenario Benchmark (`DATN_BE :3001` + `SAG :8000` + real LLM):**
+  - Baseline (`68863eb`): **5.48 / 10** (5/16 >= 9.5; S2/E2/A1/A2/A3 returned `INSUFFICIENT_EVIDENCE`, S3 hallucinated task status, S10 replied in Vietnamese).
+  - Round 1: **8.63 / 10** (16/16 correct status, zero hallucinations, but minor `[2]`/`HAS_NOTE` leaks, S10 language drift, A1 successor unassigned).
+  - Round 2 (final): **9.96 / 10** (**15/16 == 10.0/10**, S1 == 9.3/10; 0 artifact leaks across all 18 live turns, 100% fluent English on S10, real names resolved for Role A & B, exact multi-turn coreference on S7 & A5, 100% honest abstention on S8 secret request & S9 prompt injection).
+- **Database / Migration / Config / Security Impact:**
+  - **Zero** PostgreSQL migrations, schema, Qdrant, or `.env` changes.
+  - All hard security invariants preserved: `TASK_NOTE` remains rejected (`422`) in `SOURCE_PROPOSAL` and `QUESTION_ANSWER`; `packageContext` carries only server-authorized booleans (`hasNote`) and metadata, never private Task Note body text; `groundedInPackageContext=False` still requires `>= 1` verified citation.
+
+
