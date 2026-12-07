@@ -281,6 +281,7 @@ def apply_litellm_completion_policy(
             extra_body.pop("thinking_budget", None)
             extra_body["thinking"] = {"type": "enabled" if req_enabled else "disabled"}
         elif uses_enable_body:
+            extra_body.pop("thinking", None)
             extra_body["enable_thinking"] = bool(req_enabled)
             if req_enabled and req_budget is not None and int(req_budget) > 0:
                 extra_body["thinking_budget"] = int(req_budget)
@@ -297,6 +298,8 @@ def apply_litellm_completion_policy(
             else:
                 extra_body["thinking"] = {"type": "disabled"}
         normalized["extra_body"] = extra_body
+        if req_enabled and normalized.get("reasoning_effort") == "none":
+            normalized.pop("reasoning_effort", None)
 
     thinking = _thinking_override(normalized.get("extra_body"))
     default_thinking = bool(getattr(settings, "llm_default_thinking", False))

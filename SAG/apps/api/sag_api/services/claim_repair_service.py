@@ -917,10 +917,10 @@ _NEGATION_PARITY_RE = re.compile(
 _DIRECTIONAL_POLARITY_RE = re.compile(
     r"(?:"
     r"\b(?:trên|dưới|tăng|giảm|tối\s+thiểu|tối\s+đa|ít\s+nhất|nhiều\s+nhất|"
-    r"không\s+quá|không\s+dưới|không\s+vượt\s+quá|"
+    r"không\s+quá|không\s+dưới|không\s+vượt\s+quá|không\s+ít\s+hơn|không\s+nhiều\s+hơn|vượt\s+quá|"
     r"lớn\s+hơn|nhỏ\s+hơn|cao\s+hơn|thấp\s+hơn|trước|sau|"
     r"above|below|over|under|increase[ds]?|increasing|decrease[ds]?|decreasing|"
-    r"minimum|maximum|at\s+least|at\s+most|no\s+more\s+than|no\s+less\s+than|not\s+exceed(?:ing)?|"
+    r"minimum|maximum|at\s+least|at\s+most|no\s+more\s+than|no\s+less\s+than|not\s+exceed(?:ing)?|exceeds?|"
     r"more\s+than|less\s+than|greater\s+than|fewer\s+than|"
     r"before|after)\b"
     r"|>=|<=|>|<|≥|≤"
@@ -1128,9 +1128,13 @@ def can_fast_pass_claim_audit(
                 if not _number_matches_passage_boundary(raw_num, has_pct, cited_body):
                     return False
 
-            clause_negs = {m.group(0).lower() for m in _NEGATION_PARITY_RE.finditer(clean_clause)}
-            passage_negs = {m.group(0).lower() for m in _NEGATION_PARITY_RE.finditer(cited_body)}
-            if bool(clause_negs) != bool(passage_negs) or (clause_negs and not (clause_negs <= passage_negs)):
+            clause_negs = {
+                " ".join(m.group(0).lower().split()) for m in _NEGATION_PARITY_RE.finditer(clean_clause)
+            }
+            passage_negs = {
+                " ".join(m.group(0).lower().split()) for m in _NEGATION_PARITY_RE.finditer(cited_body)
+            }
+            if clause_negs != passage_negs:
                 return False
 
             clause_dirs = {

@@ -428,7 +428,7 @@ class OperationalCatalog:
             else None
         )
         required = (
-            set(raw_required)
+            {str(item) for item in raw_required}
             if isinstance(raw_required, (list, tuple, set, frozenset))
             else set()
         )

@@ -936,3 +936,105 @@ def test_r2_operational_catalog_nested_required_and_litellm_stale_thinking_clean
     # 3) Temporal non-temporal "dẫn đầu 2025" / "đứng đầu 2025" excluded
     assert temporal_date_parser.extract_as_of_datetime("Top công ty dẫn đầu 2025") is None
     assert temporal_date_parser.extract_as_of_datetime("Doanh nghiệp đứng đầu 2025") is None
+
+
+def test_r3_redact_truncated_escaped_quotes_redis_acl_qwen_thinking_and_negation_parity() -> None:
+    from sag_api.core.litellm_policy import apply_litellm_completion_policy
+
+    # 1) Challenger R3 B1 + NB2: truncated/unclosed quoted secrets, inner escaped quotes,
+    #    double-escaped JSON, multiline secrets, Redis empty-user ACL URL, and unquoted Authorization headers
+    for secret_token, sample in [
+        ("my_raw_provider_key_999", 'BadRequestError: status=400 body={"error": "bad", "api_key": "my_raw_provider_key_999'),
+        ("raw_secret_999_truncated", '{"api_key": "raw_secret_999_truncated'),
+        ("my_password_999_trunc", "{'password': 'my_password_999_trunc"),
+        ("line2_secret_888", '{"secret": "line1_secret_999\nline2_secret_888"}'),
+        ("secret_pass_999", r'{"password": "my\"secret_pass_999", "ok": 1}'),
+        ("s_my_secret_999", r"{'password': 'it\'s_my_secret_999'}"),
+        ("def_secret_999", r'body="{\"password\": \"abc\\\"def_secret_999\"}"'),
+        ("def_secret_999", r'body="{\"password\": \"abc\\\\def_secret_999\"}"'),
+        ("raw_secret_999", r'body="{\\"api_key\\": \\"raw_secret_999\\"}"'),
+        ("redis_acl_pass99", "redis://:redis_acl_pass99@cache:6379/0"),
+        ("my_raw_auth_token_999", "Authorization: Token my_raw_auth_token_999"),
+        ("short99", "Authorization: Bearer short99"),
+    ]:
+        redacted = llm_module.redact_secrets(sample)
+        assert secret_token not in redacted, (sample, redacted)
+        # Strict idempotency
+        assert llm_module.redact_secrets(redacted) == redacted, (sample, redacted)
+
+    # Preserves adjacent non-secret fields after escaped-quote value
+    assert '"ok": 1' in llm_module.redact_secrets(r'{"password": "my\"secret_pass_999", "ok": 1}')
+
+    # 2) Challenger R3 B2: Qwen pops stale `thinking`, and explicit enable clears stale `reasoning_effort="none"`
+    qwen_s = Settings(_env_file=None, llm_provider="openai", llm_model="Qwen/Qwen3.5-35B-A3B", llm_api_key="sk-test12345678")
+    qwen_off = apply_litellm_completion_policy(
+        qwen_s,
+        {
+            "model": "Qwen/Qwen3.5-35B-A3B",
+            "messages": [{"role": "user", "content": "hi"}],
+            "extra_body": {"thinking": {"type": "enabled", "budget_tokens": 1024}},
+            "_sag_thinking_override": (False, None),
+        },
+    )
+    assert "thinking" not in qwen_off["extra_body"]
+    assert qwen_off["extra_body"]["enable_thinking"] is False
+
+    qwen_on = apply_litellm_completion_policy(
+        qwen_s,
+        {
+            "model": "Qwen/Qwen3.5-35B-A3B",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "none",
+            "extra_body": {"thinking": {"type": "disabled"}},
+            "_sag_thinking_override": (True, 512),
+        },
+    )
+    assert "thinking" not in qwen_on["extra_body"]
+    assert "reasoning_effort" not in qwen_on
+    assert qwen_on["extra_body"]["enable_thinking"] is True
+    assert qwen_on["extra_body"]["thinking_budget"] == 512
+
+    # 3) Challenger R3 B3: Negation parity requires exact set match (dropping cấm/trừ khi/unless/miễn defers to Critic)
+    for query_txt, ans_txt, ev_txt in [
+        (
+            "Quy định bảo mật thế nào?",
+            "Nhân viên không chia sẻ mật khẩu và truy cập thiết bị lạ [1].",
+            "Nhân viên không chia sẻ mật khẩu và cấm truy cập thiết bị lạ.",
+        ),
+        (
+            "Điều kiện hoàn tiền?",
+            "Nhân viên không được hoàn tiền có hóa đơn gốc hợp lệ [1].",
+            "Nhân viên không được hoàn tiền trừ khi có hóa đơn gốc hợp lệ.",
+        ),
+        (
+            "Reimbursement rule?",
+            "Employees are not reimbursed with original receipts [1].",
+            "Employees are not reimbursed unless with original receipts.",
+        ),
+        (
+            "Quy định phí thuế?",
+            "Khách hàng không nộp phí và chịu thuế dịch vụ [1].",
+            "Khách hàng không nộp phí và miễn chịu thuế dịch vụ.",
+        ),
+    ]:
+        assert not claim_repair_service.can_fast_pass_claim_audit(
+            query=query_txt,
+            answer=ans_txt,
+            evidence_by_n={1: ev_txt},
+            search_context_called=True,
+        ), (ans_txt, ev_txt)
+
+    # 4) Challenger R3 NB1 & NB4: unhashable top-level `required` & quote/verb non-temporal prefixes
+    spec_dict_req = OperationalToolSpec(
+        name="t2",
+        summary="s",
+        description="d",
+        input_schema={"properties": {"a": {"type": "string"}}, "required": [{"a": 1}]},
+        read_only=True,
+        destructive=False,
+        write_policy="read",
+        output_hint="",
+    )
+    assert "t2(" in OperationalCatalog("h", [spec_dict_req]).render_tool_signature(spec_dict_req)
+    for phrase in ("Dự án bắt đầu 2025", "Kế hoạch khởi đầu 2025", 'Top "dẫn đầu 2025"'):
+        assert temporal_date_parser.extract_as_of_datetime(phrase) is None, phrase
