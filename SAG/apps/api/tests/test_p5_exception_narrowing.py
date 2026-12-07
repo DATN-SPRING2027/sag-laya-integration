@@ -135,7 +135,7 @@ async def test_mcp_legacy_tools_narrow_exceptions_and_propagate_programming_erro
         session.add(src)
         await session.commit()
 
-        mcp = mcp_server.build_source_mcp()
+        mcp = mcp_server.build_source_mcp(mode="legacy")
         principal = _principal()
 
         # Operational/DB/HTTP error degrades cleanly with warning log

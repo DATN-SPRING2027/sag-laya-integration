@@ -420,10 +420,11 @@
   },
   "SourceMcp": {
     "title": "作为 MCP 挂载",
-    "description": "把这个信源接入 Claude Desktop / Cursor 等 MCP 宿主，直接检索它的内容。提供以下只读工具：",
+    "description": "把这个信源接入 Claude Desktop / Cursor 等 MCP 宿主，通过 CodeMode（search_tools + execute_code）调用以下只读知识库能力：",
     "http": "HTTP（Streamable-HTTP）",
     "stdio": "stdio（配置片段）",
-    "configuration": "配置"
+    "configuration": "配置",
+    "underlyingCapabilities": "底层知识库能力（{count}）"
   },
   "DocumentList": {
     "requeued": "已重新加入处理队列",
@@ -840,13 +841,17 @@
     "allKnowledge": "全部知识库",
     "sourceCount": "{count, number} 个信源",
     "toolCount": "{count, number} 个工具",
+    "codemodeBadge": "CodeMode",
+    "underlyingToolCount": "{count, number} 项底层能力",
     "connectionDescription": "选择客户端支持的传输方式并复制完整配置。",
     "connectionAria": "知识库 MCP 连接方式",
     "localCommand": "本地命令",
     "mcpConfig": "MCP 配置",
     "tokenNote": "复制时会带入当前访问令牌。{note}",
     "availableTools": "可用工具",
-    "toolsDescription": "外部客户端可调用的只读知识库能力。"
+    "toolsDescription": "向外部 MCP 宿主开放的 CodeMode 元工具（`search_tools` + `execute_code`）。",
+    "underlyingTools": "底层知识库能力",
+    "underlyingToolsDescription": "可在 `execute_code` 沙箱内调用的只读 SAG 知识函数。"
   },
   "DshService": {
     "title": "DeepSeek Harness",

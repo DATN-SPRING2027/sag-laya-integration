@@ -103,6 +103,15 @@ class Settings(BaseSettings):
     # Operator opt-in for stdio MCP server bindings (default disabled for multi-tenant safety).
     allow_stdio_mcp: bool = False
     mcp_stdio_allowed_commands: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    # External Knowledge MCP Server (Cloudflare CodeMode by default; ?mode=legacy opt-in only).
+    mcp_codemode_enabled: bool = True
+    mcp_legacy_mode_enabled: bool = False
+    mcp_codemode_max_tool_calls: int = Field(default=30, ge=1, le=200)
+    mcp_codemode_max_concurrent_global: int = Field(default=8, ge=1, le=64)
+    mcp_codemode_max_concurrent_per_principal: int = Field(default=3, ge=1, le=16)
+    mcp_codemode_max_output_bytes: int = Field(default=32_768, ge=1024, le=131_072)
+    mcp_codemode_max_memory_mb: int = Field(default=32, ge=4, le=256)
+    mcp_codemode_timeout_seconds: float = Field(default=20.0, ge=1.0, le=120.0)
     # Logging format: auto selects JSON in prod and human-readable text in dev.
     log_format: Literal["auto", "text", "json"] = "auto"
     # Desktop sidecar bind host/port.

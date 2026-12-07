@@ -38,8 +38,8 @@ function stdioConfig(descriptor: KnowledgeMcpDescriptor) {
   return {
     mcpServers: {
       [SAG_KNOWLEDGE_MCP_SERVER_KEY]: {
-        command: descriptor.stdio.command,
-        args: descriptor.stdio.args,
+        command: descriptor.stdio.command ?? "disabled",
+        args: descriptor.stdio.args ?? [],
       },
     },
   };
@@ -145,8 +145,16 @@ export function McpServiceSettings() {
             <Database />
             {t("allKnowledge")}
           </Badge>
+          {descriptor.mode === "codemode" ? (
+            <Badge variant="secondary">{t("codemodeBadge")}</Badge>
+          ) : null}
           <Badge variant="outline">{t("sourceCount", { count: descriptor.source_count })}</Badge>
           <Badge variant="outline">{t("toolCount", { count: descriptor.tools.length })}</Badge>
+          {descriptor.underlying_tools?.length ? (
+            <Badge variant="outline">
+              {t("underlyingToolCount", { count: descriptor.underlying_tools.length })}
+            </Badge>
+          ) : null}
         </div>
       </SettingsRow>
 
@@ -191,6 +199,11 @@ export function McpServiceSettings() {
       <SettingsRow title={t("availableTools")} description={t("toolsDescription")}>
         <McpToolList tools={descriptor.tool_details} />
       </SettingsRow>
+      {descriptor.underlying_tool_details?.length ? (
+        <SettingsRow title={t("underlyingTools")} description={t("underlyingToolsDescription")}>
+          <McpToolList tools={descriptor.underlying_tool_details} />
+        </SettingsRow>
+      ) : null}
     </SettingsSection>
   );
 }

@@ -271,30 +271,50 @@ export interface McpToolDetail {
 export interface SourceMcpDescriptor {
   source_id: string;
   source_name: string;
+  mode?: "codemode" | "legacy";
   tools: string[];
   tool_details: McpToolDetail[];
+  underlying_tools?: string[];
+  underlying_tool_details?: McpToolDetail[];
+  legacy_mode_enabled?: boolean;
   http: {
     transport: string;
     url: string;
     headers?: Record<string, string>;
     note: string;
   };
-  stdio: { command: string; args: string[]; env: Record<string, string>; note: string };
+  stdio: {
+    available?: boolean;
+    command?: string;
+    args?: string[];
+    env?: Record<string, string>;
+    note: string;
+  };
 }
 
 export interface KnowledgeMcpDescriptor {
   name: string;
   scope: "knowledge_base";
   source_count: number;
+  mode?: "codemode" | "legacy";
   tools: string[];
   tool_details: McpToolDetail[];
+  underlying_tools?: string[];
+  underlying_tool_details?: McpToolDetail[];
+  legacy_mode_enabled?: boolean;
   http: {
     transport: string;
     url: string;
     headers: Record<string, string>;
     note: string;
   };
-  stdio: { command: string; args: string[]; env: Record<string, string>; note: string };
+  stdio: {
+    available?: boolean;
+    command?: string;
+    args?: string[];
+    env?: Record<string, string>;
+    note: string;
+  };
 }
 
 export interface DshIntegrationDescriptor {

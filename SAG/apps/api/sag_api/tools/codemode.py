@@ -10,6 +10,12 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sag_api.tools.base import Tool, ToolContext, ToolMeta, ToolResult
+from sag_api.tools.monty_normalize import (
+    INJECTED_IMPORT_MODULES as _INJECTED_IMPORT_MODULES,
+    MontyNextCompatTransformer as _MontyNextCompatTransformer,
+    has_zero_required_args as _has_zero_required_args,
+    normalize_monty_code as _normalize_monty_code,
+)
 from sag_api.tools.operational_catalog import (
     OPERATIONAL_TOOL_DENYLIST,
     OperationalCatalog,
@@ -21,118 +27,6 @@ _MAX_RAW_EVIDENCE_SUMMARY_CHARS = 3000
 _HEX24_ID_RE = re.compile(r"^[a-fA-F0-9]{24}$")
 _ACTOR_PERSONAL_TOOLS = frozenset({"continuum_get_context", "continuum_notifications"})
 _ROOM_RESTRICTED_PERSONAL_TOOLS = frozenset({"continuum_notifications"})
-_ASYNCIO_USAGE_RE = re.compile(r"\basyncio\s*\.")
-_ASYNCIO_IMPORT_RE = re.compile(r"(?m)^\s*(?:import\s+asyncio\b|from\s+asyncio\s+import\b)")
-
-
-class _MontyNextCompatTransformer(ast.NodeTransformer):
-    """Rewrite `next(genexp, ...)` into `next(iter([...]), ...)` for pydantic-monty."""
-
-    def visit_Call(self, node: ast.Call) -> ast.AST:
-        self.generic_visit(node)
-        if isinstance(node.func, ast.Name) and node.func.id == "next" and node.args:
-            first = node.args[0]
-            if isinstance(first, ast.GeneratorExp):
-                as_list = ast.ListComp(elt=first.elt, generators=first.generators)
-                node.args[0] = ast.Call(
-                    func=ast.Name(id="iter", ctx=ast.Load()),
-                    args=[as_list],
-                    keywords=[],
-                )
-            elif not (
-                isinstance(first, ast.Call)
-                and isinstance(first.func, ast.Name)
-                and first.func.id == "iter"
-            ):
-                node.args[0] = ast.Call(
-                    func=ast.Name(id="iter", ctx=ast.Load()),
-                    args=[first],
-                    keywords=[],
-                )
-        return node
-
-
-_INJECTED_IMPORT_MODULES = frozenset({"tools", "sag_tools", "continuum_tools", "runtime", "sandbox"})
-
-
-def _has_zero_required_args(fn: ast.AsyncFunctionDef | ast.FunctionDef) -> bool:
-    pos_total = len(fn.args.posonlyargs) + len(fn.args.args)
-    if pos_total - len(fn.args.defaults) > 0:
-        return False
-    for default in fn.args.kw_defaults:
-        if default is None:
-            return False
-    return True
-
-
-def _normalize_monty_code(code: str) -> str:
-    """Normalize LLM Python snippets for pydantic-monty:
-    1. Strip hallucinated `from tools import call_tool` (already injected).
-    2. Rewrite `next(genexp, ...)` into `next(iter([...]), ...)`.
-    3. Auto-invoke a dangling top-level `async def main(): ...` / `def main(): ...`
-       when the script only defined the entry function without calling it.
-    4. Auto-evaluate a dangling final `result = ...` assignment so Monty returns its value.
-    5. Auto-import `asyncio` when `asyncio.*` is used without an import.
-    """
-    normalized = code
-    try:
-        tree = ast.parse(normalized)
-        changed = False
-
-        # 1. Strip hallucinated `from tools import call_tool`
-        filtered_body: list[ast.stmt] = []
-        for stmt in tree.body:
-            if (
-                isinstance(stmt, ast.ImportFrom)
-                and stmt.module in _INJECTED_IMPORT_MODULES
-                and stmt.names
-                and all(alias.name == "call_tool" for alias in stmt.names)
-            ):
-                changed = True
-                continue
-            filtered_body.append(stmt)
-        tree.body = filtered_body
-
-        # 2. Rewrite `next(...)` generator expressions for Monty
-        if "next" in normalized:
-            transformer = _MontyNextCompatTransformer()
-            tree = transformer.visit(tree)
-            changed = True
-
-        # 3. Auto-invoke dangling top-level `async def fn(): ...` / `def fn(): ...`
-        if tree.body and isinstance(tree.body[-1], (ast.AsyncFunctionDef, ast.FunctionDef)):
-            last_fn = tree.body[-1]
-            if _has_zero_required_args(last_fn):
-                call_node: ast.expr = ast.Call(
-                    func=ast.Name(id=last_fn.name, ctx=ast.Load()),
-                    args=[],
-                    keywords=[],
-                )
-                if isinstance(last_fn, ast.AsyncFunctionDef):
-                    call_node = ast.Await(value=call_node)
-                tree.body.append(ast.Expr(value=call_node))
-                changed = True
-
-        # 4. Auto-evaluate dangling final assignment `result = ...`
-        elif (
-            tree.body
-            and isinstance(tree.body[-1], ast.Assign)
-            and len(tree.body[-1].targets) == 1
-            and isinstance(tree.body[-1].targets[0], ast.Name)
-        ):
-            target_name = tree.body[-1].targets[0].id
-            tree.body.append(ast.Expr(value=ast.Name(id=target_name, ctx=ast.Load())))
-            changed = True
-
-        if changed:
-            ast.fix_missing_locations(tree)
-            normalized = ast.unparse(tree)
-    except SyntaxError:
-        pass
-
-    if _ASYNCIO_USAGE_RE.search(normalized) and not _ASYNCIO_IMPORT_RE.search(normalized):
-        return f"import asyncio\n{normalized}"
-    return normalized
 
 
 def _collect_hex24(value: Any, out: set[str]) -> None:
