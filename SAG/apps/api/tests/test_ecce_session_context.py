@@ -943,10 +943,11 @@ async def test_pr46_compound_citations_and_recent_turn_provenance() -> None:
         },
         embedder=embedder,
     )
-    # session_history recent_count is 2 -> exact recent_turn_ids must be u7, u8 (not u5..u8)
-    assert list(pack.audit_trace.recent_turn_ids) == ["u7", "u8"]
+    # S08-001: 8 short turns fit inside budget_tokens=1200 with no superseded turns -> all 8 kept verbatim
+    expected_recent = [f"u{i}" for i in range(1, 9)]
+    assert list(pack.audit_trace.recent_turn_ids) == expected_recent
     audit_dict = pack.audit_trace.to_dict()
-    assert audit_dict["recent_turn_ids"] == ["u7", "u8"]
+    assert audit_dict["recent_turn_ids"] == expected_recent
 
     # Compound citation validation & sanitization for both document and session markers
     doc_pool = [

@@ -25,7 +25,14 @@ from sag_api.core.errors import (
 )
 from sag_api.parsing.local_worker import convert_local_isolated
 from sag_api.parsing.mineru import MinerUClient, PauseCallback
-from sag_api.parsing.text import TextDecodingError, is_plain_text_path, read_text_file
+from sag_api.parsing.text import (
+    TextDecodingError,
+    is_plain_text_path,
+    read_text_file,
+)
+from sag_api.parsing.text import (
+    is_meaningful_markdown as _is_meaningful_markdown,
+)
 
 ParseStateCallback = Callable[[dict[str, Any]], Awaitable[None]]
 _PARSE_LOCKS: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
@@ -720,18 +727,6 @@ def _convert_plain_text(path: str) -> str:
     if not _is_meaningful_markdown(text):
         raise ValidationError("Tệp văn bản không có nội dung hợp lệ để phân tích")
     return text + "\n"
-
-
-def _is_meaningful_markdown(markdown: str) -> bool:
-    normalized = markdown.strip().casefold()
-    return bool(normalized) and normalized not in {
-        "none",
-        "null",
-        "undefined",
-        "nan",
-        "{}",
-        "[]",
-    }
 
 
 def _without_dangling_docx_image_relationships(content: bytes) -> bytes:

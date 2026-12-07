@@ -83,7 +83,7 @@ _QUERY_BATCH_SIZE = 32
 _MAX_VERSION_FILTER_IDS = 2048
 _MIN_UNIT_TEXT_CHARS = 25
 _MAX_CLASSIFIER_TEXT_CHARS = 1500
-_SCOPED_EXCEPTION_AUDIT_MIN_COSINE = 0.80
+_SCOPED_EXCEPTION_AUDIT_MIN_COSINE = 0.72
 _VALID_CLASSIFICATIONS = frozenset(member.value for member in ConflictSubtype)
 _VALID_WINNERS = frozenset({"NEW", "EXISTING", "NONE"})
 
@@ -981,11 +981,23 @@ def _desired_classifier_response_format() -> dict[str, Any] | None:
     }
 
 
-def _clip_text(text: str, limit: int = _MAX_CLASSIFIER_TEXT_CHARS) -> str:
+def _effective_scoped_exception_min_cosine() -> float:
+    override = getattr(settings, "conflict_scoped_exception_min_cosine", None)
+    if override is not None:
+        return float(override)
+    return float(settings.conflict_vector_min_cosine)
+
+
+def _clip_text(text: str, limit: int | None = None) -> str:
+    eff_limit = int(
+        limit
+        if limit is not None
+        else getattr(settings, "conflict_classifier_max_text_chars", _MAX_CLASSIFIER_TEXT_CHARS)
+    )
     cleaned = (text or "").strip()
-    if len(cleaned) <= limit:
+    if len(cleaned) <= eff_limit:
         return cleaned
-    return cleaned[:limit] + "..."
+    return cleaned[:eff_limit] + "..."
 
 
 def _build_classifier_messages(batch: Sequence[ConflictCandidate]) -> list[dict[str, str]]:
@@ -1191,7 +1203,7 @@ async def classify_conflict_candidates(
                 decisions.extend(_fallback_classify_candidate(c, reason=reason) for c in batch)
                 continue
 
-            parsed = decode_json_object(raw_content or "")
+            parsed = decode_json_object(raw_content) if isinstance(raw_content, str) else None
             raw_items = parsed.get("items") if isinstance(parsed, dict) else None
             if not isinstance(raw_items, list):
                 reason = "classifier_invalid_json"
@@ -1517,6 +1529,7 @@ async def persist_conflict_decisions(
         return PersistConflictSummary()
 
     min_auto_conf = float(settings.conflict_auto_supersede_min_confidence)
+    scoped_min_cos = _effective_scoped_exception_min_cosine()
     edge_count_cache: dict[str, int] = {}
 
     for decision in decisions:
@@ -1547,17 +1560,22 @@ async def persist_conflict_decisions(
             else None
         )
 
-        if subtype in (
-            ConflictSubtype.SUPPORTS_OR_EQUIVALENT,
-            ConflictSubtype.DIFFERENT_PERSPECTIVE,
-        ):
-            ignored_non_conflicts += 1
-            continue
+        # Fail-closed V2-MISS-02: evaluate degraded status BEFORE skipping non-conflicts so
+        # candidates misclassified during LLM timeouts/failures are NEVER permanently discarded.
+        effective_degraded = bool(decision.degraded_fallback or conf_invalid)
 
-        if subtype == ConflictSubtype.SCOPED_EXCEPTION:
-            if safe_cosine is None or safe_cosine < _SCOPED_EXCEPTION_AUDIT_MIN_COSINE:
+        if not effective_degraded:
+            if subtype in (
+                ConflictSubtype.SUPPORTS_OR_EQUIVALENT,
+                ConflictSubtype.DIFFERENT_PERSPECTIVE,
+            ):
                 ignored_non_conflicts += 1
                 continue
+
+            if subtype == ConflictSubtype.SCOPED_EXCEPTION:
+                if safe_cosine is None or safe_cosine < scoped_min_cos:
+                    ignored_non_conflicts += 1
+                    continue
 
         # Resolve symmetric winner vs loser orientation.
         if decision.winner == "EXISTING":
@@ -1609,7 +1627,6 @@ async def persist_conflict_decisions(
         target_status: ConflictResolutionStatus
         target_mode: ConflictResolutionMode
         effective_valid_to: datetime | None = None
-        effective_degraded = bool(decision.degraded_fallback or conf_invalid)
 
         if subtype == ConflictSubtype.SCOPED_EXCEPTION:
             target_status = ConflictResolutionStatus.DISMISSED_SCOPED

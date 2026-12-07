@@ -62,6 +62,7 @@ from sag_api.services.agent_domain import (
     get_agent,
     get_thread,
     load_segment_messages_chronological,
+    resolve_sources,
     resolve_thread_lineage_segments,
     resolve_user_display_name,
     serialize_thread_out,
@@ -1190,7 +1191,13 @@ async def prepare_regenerate(
         requested_source_ids=None,
     )
 
-    budget_tokens = int(settings.llm_context_window * 0.4)
+    budget_tokens = int(
+        settings.effective_llm_context_window
+        * float(getattr(settings, "history_budget_ratio", 0.4))
+    )
+    resolved_has_sources = bool(
+        await resolve_sources(session, agent, None, principal=principal)
+    )
     audit_trace: dict[str, Any] | None = None
     route_decision: dict[str, Any] | None = None
     session_citations: list[dict[str, Any]] = []
@@ -1211,7 +1218,7 @@ async def prepare_regenerate(
                 query_text,
                 prior_turns=prior_turns_payload or None,
                 has_thread_history=bool(allowed_turns),
-                has_sources=True,
+                has_sources=resolved_has_sources,
                 web_enabled=web_enabled,
                 context={
                     "has_thread_history": bool(allowed_turns),
@@ -1242,7 +1249,7 @@ async def prepare_regenerate(
                 query_text,
                 prior_turns=history,
                 has_thread_history=bool(history),
-                has_sources=True,
+                has_sources=resolved_has_sources,
                 web_enabled=web_enabled,
                 llm_client=llm if settings.decision_provider == "llm" else None,
             )

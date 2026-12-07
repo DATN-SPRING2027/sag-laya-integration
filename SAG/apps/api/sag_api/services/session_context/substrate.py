@@ -30,6 +30,12 @@ from sag_api.services.search_index_service import (
     get_cached_text_embedding,
     put_cached_text_embedding,
 )
+from sag_api.services.search_index_service import (
+    QWEN3_QUERY_INSTRUCT as QWEN3_QUERY_INSTRUCT,
+)
+from sag_api.services.search_index_service import (
+    format_query_for_embedding as format_query_for_embedding,
+)
 from sag_api.services.session_context.extractor import (
     ExtractedTurnAnalysis,
     extract_content_terms,
@@ -112,13 +118,13 @@ def declared_embedder_dim(embedder: Any | None) -> int | None:
     """Return explicit positive integer vector dimension declared on `embedder`, if any."""
     if embedder is None:
         return FALLBACK_VECTOR_DIM
-    for attr in ("dim", "dimensions", "_dimensions"):
+    for attr in ("dim", "dimensions", "_dimensions", "embedding_dimensions"):
         raw = getattr(embedder, attr, None)
         if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
             return raw
     cfg = getattr(embedder, "config", None)
     if cfg is not None:
-        for attr in ("dim", "dimensions"):
+        for attr in ("dim", "dimensions", "embedding_dimensions"):
             raw = getattr(cfg, attr, None)
             if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
                 return raw
@@ -136,9 +142,11 @@ def compute_embedding_signature(embedder: Any | None) -> str:
         or getattr(getattr(embedder, "config", None), "model", "")
         or ""
     ).strip()
-    if model_name:
-        return f"http:{model_name}"[:128]
     dim_val = declared_embedder_dim(embedder)
+    if model_name:
+        if dim_val is not None:
+            return f"http:{model_name}:d{dim_val}"[:128]
+        return f"http:{model_name}"[:128]
     cls_name = f"{type(embedder).__module__}.{type(embedder).__qualname__}"
     if dim_val is not None:
         return f"embedder:{cls_name}:d{dim_val}"[:128]
@@ -149,6 +157,7 @@ async def embed_texts_with_provenance(
     texts: Sequence[str],
     *,
     embedder: Any | None = None,
+    is_query: bool = False,
 ) -> tuple[list[tuple[float, ...]], str]:
     """Batch-embed texts with model-scoped cache keys and return `(vectors, actual_source_signature)`."""
     if not texts:
@@ -156,15 +165,20 @@ async def embed_texts_with_provenance(
     if embedder is None:
         return [deterministic_ngram_vector(t) for t in texts], "deterministic-ngram-v1"
 
+    prepared_texts = (
+        [format_query_for_embedding(t, embedder) for t in texts]
+        if is_query
+        else list(texts)
+    )
     emb_sig = compute_embedding_signature(embedder)
     from sag_api.services.search_index_service import build_embedding_model_signature
 
     cache_sig = build_embedding_model_signature(embedder)
     expected_dim = declared_embedder_dim(embedder)
-    results: list[tuple[float, ...] | None] = [None] * len(texts)
+    results: list[tuple[float, ...] | None] = [None] * len(prepared_texts)
     missing_indices: list[int] = []
     missing_texts: list[str] = []
-    for idx, txt in enumerate(texts):
+    for idx, txt in enumerate(prepared_texts):
         cached = get_cached_text_embedding(txt, model_signature=cache_sig)
         if (
             cached is not None
@@ -207,14 +221,14 @@ async def embed_texts_with_provenance(
         if any(len(v) != first_dim for v in finalized):
             # Re-embed cleanly if a stale cache entry had a drifted dimension for the same model label
             try:
-                recomputed = await compute_unit_embeddings(embedder, list(texts))
-                if len(recomputed) != len(texts) or any(not rv for rv in recomputed):
+                recomputed = await compute_unit_embeddings(embedder, list(prepared_texts))
+                if len(recomputed) != len(prepared_texts) or any(not rv for rv in recomputed):
                     raise ValueError("Invalid recomputed vector batch")
                 ref_dim = len(recomputed[0])
                 if any(len(rv) != ref_dim for rv in recomputed):
                     raise ValueError("Inconsistent vector dimensions within single embedder batch")
                 rebuilt: list[tuple[float, ...]] = []
-                for txt, raw_vec in zip(texts, recomputed, strict=True):
+                for txt, raw_vec in zip(prepared_texts, recomputed, strict=True):
                     put_cached_text_embedding(txt, raw_vec, model_signature=cache_sig)
                     rebuilt.append(l2_normalize(raw_vec))
                 return rebuilt, emb_sig
@@ -234,9 +248,10 @@ async def embed_texts_with_main_cache(
     texts: Sequence[str],
     *,
     embedder: Any | None = None,
+    is_query: bool = False,
 ) -> list[tuple[float, ...]]:
     """Batch-embed texts via SAG main's HTTP/SiliconFlow embedder + model-scoped LRU cache."""
-    vectors, _ = await embed_texts_with_provenance(texts, embedder=embedder)
+    vectors, _ = await embed_texts_with_provenance(texts, embedder=embedder, is_query=is_query)
     return vectors
 
 
@@ -698,33 +713,30 @@ class IncrementalSessionIndex:
             return
 
         superseded_set = set(turn.superseded_entity_keys)
-        non_replaced_entities = [e.key for e in turn.entities if e.key not in superseded_set]
-        fallback_ent = non_replaced_entities[0] if non_replaced_entities else (
-            turn.entities[0].key if turn.entities else None
-        )
-        slot = turn.topic_slot_key or fallback_ent
-        if slot is None and turn.epistemic_status not in {"OPEN_ISSUE", "CONFIRMED"}:
-            return
-        slot_key = slot or f"slot:general:{turn.episode_id}"
+        explicit_slot = turn.topic_slot_key
+        # Never synthesize a single-valued decision slot from arbitrary turn.entities[0].key (S08-004).
+        # Unscoped turns receive a turn-unique slot unless adopting an explicit replacement target.
+        slot_key = explicit_slot or f"slot:turn:{turn.turn_id}"
 
         superseded_ids: list[str] = []
         adopted_slot: str | None = None
-        if turn.epistemic_status in {"CONFIRMED", "NEGATED"} and (slot is not None or superseded_set):
+        if turn.epistemic_status in {"CONFIRMED", "NEGATED"} and (explicit_slot is not None or superseded_set):
+            turn_active_entities = {e.key for e in turn.entities} - superseded_set
             for prior_entry in self.decision_ledger:
                 if prior_entry.valid_to_ts is not None:
                     continue
-                same_slot = slot is not None and prior_entry.topic_slot_key == slot_key
+                same_explicit_slot = explicit_slot is not None and prior_entry.topic_slot_key == explicit_slot
+                prior_turn = self.turns_by_id.get(prior_entry.turn_id)
+                prior_superseded = set(prior_turn.superseded_entity_keys) if prior_turn is not None else set()
+                prior_active_entities = set(prior_entry.entity_keys) - prior_superseded
                 explicit_entity_replace = bool(superseded_set) and (
                     prior_entry.topic_slot_key in superseded_set
-                    or (
-                        prior_entry.topic_slot_key.startswith("entity:")
-                        and bool(set(prior_entry.entity_keys) & superseded_set)
-                    )
+                    or bool(prior_active_entities & superseded_set)
                 )
-                if not same_slot and not explicit_entity_replace:
+                if not same_explicit_slot and not explicit_entity_replace:
                     continue
 
-                if turn.topic_slot_key is None and explicit_entity_replace and adopted_slot is None:
+                if explicit_slot is None and explicit_entity_replace and adopted_slot is None:
                     adopted_slot = prior_entry.topic_slot_key
 
                 if prior_entry.turn_id in companion_turn_ids:
@@ -732,30 +744,38 @@ class IncrementalSessionIndex:
                     prior_entry.valid_to_ts = turn.created_at_ts
                     prior_entry.superseded_by_turn_id = turn.turn_id
                     continue
-                if turn.epistemic_status == "CONFIRMED" and prior_entry.epistemic_status in {
-                    "PROPOSED",
-                    "CONSIDERING",
-                    "CONFIRMED",
-                    "NEGATED",
-                }:
+
+                should_supersede = False
+                if turn.epistemic_status == "NEGATED":
+                    if prior_entry.epistemic_status in {"PROPOSED", "CONSIDERING", "CONFIRMED"}:
+                        should_supersede = True
+                elif turn.epistemic_status == "CONFIRMED":
+                    if explicit_entity_replace and prior_entry.epistemic_status in {
+                        "PROPOSED",
+                        "CONSIDERING",
+                        "CONFIRMED",
+                        "NEGATED",
+                    }:
+                        should_supersede = True
+                    elif same_explicit_slot and prior_entry.epistemic_status in {
+                        "PROPOSED",
+                        "CONSIDERING",
+                        "NEGATED",
+                    }:
+                        should_supersede = True
+                    elif (
+                        same_explicit_slot
+                        and prior_entry.epistemic_status == "CONFIRMED"
+                        and bool(superseded_set)
+                        and (not prior_active_entities or turn_active_entities != prior_active_entities)
+                    ):
+                        should_supersede = True
+
+                if should_supersede:
                     prior_entry.valid_to_ts = turn.created_at_ts
                     prior_entry.superseded_by_turn_id = turn.turn_id
                     prior_entry.epistemic_status = "SUPERSEDED"
                     superseded_ids.append(prior_entry.turn_id)
-                    prior_turn = self.turns_by_id.get(prior_entry.turn_id)
-                    if prior_turn is not None:
-                        prior_turn.epistemic_status = "SUPERSEDED"
-                        prior_turn.superseded_by_turn_id = turn.turn_id
-                elif turn.epistemic_status == "NEGATED" and prior_entry.epistemic_status in {
-                    "PROPOSED",
-                    "CONSIDERING",
-                    "CONFIRMED",
-                }:
-                    prior_entry.valid_to_ts = turn.created_at_ts
-                    prior_entry.superseded_by_turn_id = turn.turn_id
-                    prior_entry.epistemic_status = "SUPERSEDED"
-                    superseded_ids.append(prior_entry.turn_id)
-                    prior_turn = self.turns_by_id.get(prior_entry.turn_id)
                     if prior_turn is not None:
                         prior_turn.epistemic_status = "SUPERSEDED"
                         prior_turn.superseded_by_turn_id = turn.turn_id

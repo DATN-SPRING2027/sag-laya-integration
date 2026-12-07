@@ -3,7 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from packaging.version import InvalidVersion, Version
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,6 +13,7 @@ from sag_api.db.models import OctxRelease, OctxSourceBinding, OctxTransfer, Sour
 from sag_api.db.models.octx import transition_transfer
 from sag_api.enums import OctxImportAction, OctxTransferStatus
 from sag_api.octx.decision_token import DecisionTokenError, verify_decision_token
+from sag_api.octx.semver import parse_semver
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,8 +51,8 @@ def _identity(validated: Any) -> tuple[str, str, str]:
         release = validated.manifest["release"]
         version = str(release["version"])
         digest = str(release["package_digest"])
-        Version(version)
-    except (KeyError, TypeError, InvalidVersion) as error:
+        parse_semver(version)
+    except (KeyError, TypeError, ValueError) as error:
         raise ValidationError(
             "OCTX manifest has invalid asset/release identity",
             code=ErrorCode.OCTX_INVALID_PACKAGE,
@@ -105,7 +105,7 @@ async def resolve_import_conflict(
                 digest,
                 (),
                 source_id=binding.source_id,
-                highest_version=max(releases, key=lambda item: Version(item.version)).version,
+                highest_version=max(releases, key=lambda item: parse_semver(item.version)).version,
             )
 
     rows = (
@@ -117,7 +117,7 @@ async def resolve_import_conflict(
             .order_by(Source.id)
         )
     ).all()
-    highest = max(releases, key=lambda item: Version(item.version)).version
+    highest = max(releases, key=lambda item: parse_semver(item.version)).version
     conflicts = tuple(
         ConflictCandidate(
             source_id=source.id,
@@ -130,7 +130,7 @@ async def resolve_import_conflict(
     )
     actions = (
         ("update", "new", "cancel")
-        if conflicts and Version(version) > Version(highest)
+        if conflicts and parse_semver(version) > parse_semver(highest)
         else ("new", "cancel")
     )
     return ConflictResolution(

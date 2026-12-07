@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sag_api.core.config import settings
 from sag_api.core.db import get_session
 from sag_api.core.deps import get_current_user
-from sag_api.core.errors import ForbiddenError, ValidationError
+from sag_api.core.errors import AuthError, ForbiddenError, ValidationError
 from sag_api.core.principal_assertion import require_bff_service_token, required_bff_header
 from sag_api.core.security import create_access_token
 from sag_api.db.models import User
@@ -63,7 +63,11 @@ async def login(
     if settings.auth_mode == "continuum":
         raise ForbiddenError("Sign in through Continuum")
     if settings.auth_mode == "password":
-        user = await authenticate(session, email=body.email, password=body.password or "")
+        if not (body.email or "").strip():
+            raise ValidationError("Vui lòng nhập email")
+        if not body.password:
+            raise AuthError("Email hoặc mật khẩu không chính xác")
+        user = await authenticate(session, email=body.email, password=body.password)
     else:
         user = await authenticate_or_register(
             session,

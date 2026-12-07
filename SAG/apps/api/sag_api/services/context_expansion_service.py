@@ -51,11 +51,19 @@ _CONTINUATION_OPEN_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Clause lead-in or heading pattern (e.g., "3. Phạt tiền ... sau đây:", "Điều 23. ...")
+# Peer top-level numbered clause (e.g. "3. Phạt tiền...", "4) Penalty...") — NOT nested sub-clause "3.1."
+_NUMBERED_CLAUSE_OPEN_RE = re.compile(r"^\s*\d+[.)]\s+\S+")
+
+# Structural article/chapter/section header (may serve as parent heading even if stored as paragraph)
+_STRUCTURAL_HEADER_RE = re.compile(
+    r"^\s*(?:#{1,6}\s+|(?:điều|chương|mục|phần|article|section|chapter)\s+[0-9ivxlcdm]+)",
+    re.IGNORECASE,
+)
+
+# Clause/list lead-in or structural header (NEVER plain sibling numbered clauses like "3. Phạt tiền...")
 _LEAD_IN_LINE_RE = re.compile(
     r"(?:"
-    r"^\s*(?:điều|chương|mục|phần|khoản|article|section|chapter)\s+[0-9ivxlcdm]+|"
-    r"^\s*\d+[.)]\s+\S+|"
+    r"^\s*(?:điều|chương|mục|phần|article|section|chapter)\s+[0-9ivxlcdm]+|"
     r":\s*$"
     r")",
     re.IGNORECASE,
@@ -257,33 +265,67 @@ async def _load_document_block_metadata(
     return max_page_by_ver, headings_by_ver, lead_by_ver
 
 
-def _needs_parent_context(content: str) -> bool:
+def _is_nested_continuation(content: str) -> bool:
+    """True when content opens with a nested sub-item (a), (1), bullet, 3.1., điểm...) or lowercase continuation."""
     stripped = (content or "").lstrip()
     if not stripped:
         return False
     if _CONTINUATION_OPEN_RE.match(stripped):
         return True
-    first_char = stripped[0]
-    if first_char.islower():
-        return True
-    # Also stitch if the first line does NOT already look like a top heading/article header
-    first_line = stripped.splitlines()[0].strip()
-    if len(first_line) > 0 and not re.match(
-        r"^(?:#{1,6}\s+|điều\s+\d+|chương\s+|section\s+|article\s+)",
-        first_line,
-        re.IGNORECASE,
-    ):
-        return True
-    return False
+    return stripped[0].islower()
 
 
-def _is_lead_in_block(block: CanonicalBlock) -> bool:
+def _is_standalone_numbered_clause(content: str) -> bool:
+    """True when content opens with a top-level numbered clause ('4. ...'), not a nested sub-clause ('3.1. ...')."""
+    stripped = (content or "").lstrip()
+    if not stripped or _CONTINUATION_OPEN_RE.match(stripped):
+        return False
+    return bool(_NUMBERED_CLAUSE_OPEN_RE.match(stripped))
+
+
+def _is_structural_header_block(block: CanonicalBlock) -> bool:
     text = (block.normalized_text or "").strip()
     if not text:
         return False
     if block.block_type == "heading":
         return True
-    return bool(_LEAD_IN_LINE_RE.search(text))
+    return bool(_STRUCTURAL_HEADER_RE.match(text))
+
+
+def _needs_parent_context(content: str) -> bool:
+    stripped = (content or "").lstrip()
+    if not stripped:
+        return False
+    if _is_nested_continuation(stripped):
+        return True
+    # Also stitch a parent heading/article header when the first line is not already a structural header
+    first_line = stripped.splitlines()[0].strip()
+    if len(first_line) > 0 and not _STRUCTURAL_HEADER_RE.match(first_line):
+        return True
+    return False
+
+
+def _is_lead_in_block(block: CanonicalBlock, *, target_content: str | None = None) -> bool:
+    """Return True iff ``block`` is a valid parent lead-in for ``target_content`` (S06-009).
+
+    Only qualifies if:
+    (a) ``block.block_type == "heading"``, OR
+    (b) starts with a structural article/chapter/section header (Điều/Chương/Mục/Phần/Article/Section/Chapter), OR
+    (c) ends with ``:`` introducing nested sub-items AND ``target_content`` (when provided) is a nested
+        continuation/sub-item rather than a peer top-level numbered clause (e.g. ``4. ...`` following ``3. ...``).
+    """
+    text = (block.normalized_text or "").strip()
+    if not text:
+        return False
+    if _is_structural_header_block(block):
+        return True
+    if not text.endswith(":"):
+        return False
+    if target_content is None:
+        return True
+    if _is_standalone_numbered_clause(target_content):
+        return False
+    return _is_nested_continuation(target_content)
 
 
 def _section_path_compatible(child_path: str, candidate_path: str) -> bool:
@@ -309,6 +351,9 @@ def _select_parent_prefix_blocks(
     if not preceding_desc:
         return []
     content_folded = _norm_fold(section_content)
+    allow_colon_lead_in = _is_nested_continuation(section_content) and not _is_standalone_numbered_clause(
+        section_content
+    )
     picked_lead: CanonicalBlock | None = None
     picked_heading: CanonicalBlock | None = None
 
@@ -326,17 +371,19 @@ def _select_parent_prefix_blocks(
         folded = _norm_fold(text)
         if folded and folded in content_folded:
             continue
-        if picked_lead is None and block.block_type != "heading" and _is_lead_in_block(block):
+        if _is_structural_header_block(block):
+            if picked_heading is None:
+                picked_heading = block
+                if picked_lead is not None or not allow_colon_lead_in:
+                    break
+            continue
+        if (
+            allow_colon_lead_in
+            and picked_lead is None
+            and _is_lead_in_block(block, target_content=section_content)
+        ):
             picked_lead = block
             continue
-        if picked_heading is None and block.block_type == "heading":
-            picked_heading = block
-            if picked_lead is not None:
-                break
-            continue
-        # If the immediately preceding block is a short prose intro ending with ':', pick it
-        if picked_lead is None and text.endswith(":"):
-            picked_lead = block
 
     ordered: list[CanonicalBlock] = []
     if picked_heading is not None:

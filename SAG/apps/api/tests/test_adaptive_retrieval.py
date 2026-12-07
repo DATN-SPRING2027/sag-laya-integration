@@ -30,7 +30,7 @@ def sections(count):
 @pytest.mark.parametrize(
     "query,requested,route_kwargs,expected,expected_auto,expected_first_wave",
     [
-        ("policies", None, None, 5, False, 32),
+        ("policies", None, None, 8, False, 32),
         ("policies", 5, None, 5, False, 32),
         ("policies", 3, None, 3, False, 32),
         ("policies", 70, None, 50, False, 200),
@@ -119,7 +119,8 @@ async def test_cross_scope_hydration_truncation_is_not_reported_as_exhausted_cor
 
 
 @pytest.mark.asyncio
-async def test_load_more_is_not_offered_after_five_results(monkeypatch):
+async def test_has_more_reflects_real_remaining_pool_size(monkeypatch):
+    """V2-MISS-01: has_more reports True when pool_after_filter/relevant exceeds returned count, False otherwise."""
     monkeypatch.setattr(settings, "search_unit_candidate_limit", 32)
     monkeypatch.setattr(
         retrieval,
@@ -128,12 +129,26 @@ async def test_load_more_is_not_offered_after_five_results(monkeypatch):
             return_value=SearchOutcome(
                 query="q",
                 sections=sections(5),
-                stats={"candidate_pool_saturated": False, "relevant": 8},
+                stats={"candidate_pool_saturated": False, "relevant": 8, "pool_after_filter_count": 8},
             )
         ),
     )
-    result = await retrieval.retrieve_search_unit_sections(None, [], "q", principal=None, top_k=5)
-    assert result.stats["has_more"] is False
+    result_more = await retrieval.retrieve_search_unit_sections(None, [], "q", principal=None, top_k=5)
+    assert result_more.stats["has_more"] is True
+
+    monkeypatch.setattr(
+        retrieval,
+        "_retrieve_search_unit_sections",
+        AsyncMock(
+            return_value=SearchOutcome(
+                query="q",
+                sections=sections(5),
+                stats={"candidate_pool_saturated": False, "relevant": 5, "pool_after_filter_count": 5},
+            )
+        ),
+    )
+    result_done = await retrieval.retrieve_search_unit_sections(None, [], "q", principal=None, top_k=5)
+    assert result_done.stats["has_more"] is False
 
 
 @pytest.mark.asyncio

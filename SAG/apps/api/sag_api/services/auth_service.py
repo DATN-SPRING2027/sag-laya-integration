@@ -44,7 +44,10 @@ async def register_user(session: AsyncSession, *, email: str, password: str, nam
 
 
 async def authenticate(session: AsyncSession, *, email: str, password: str) -> User:
-    user = await session.scalar(select(User).where(User.email == email))
+    normalized_email = (email or "").strip().lower()
+    if not normalized_email or not password:
+        raise AuthError("Email hoặc mật khẩu không chính xác")
+    user = await session.scalar(select(User).where(User.email == normalized_email))
     if user is None or not verify_password(password, user.password_hash):
         raise AuthError("Email hoặc mật khẩu không chính xác")
     if not user.is_active:
@@ -64,7 +67,7 @@ async def authenticate_or_register(
     name = name.strip()
     email = email.strip().lower()
     password_supplied = bool(password)
-    password = password or "admin"
+    password = password or secrets.token_urlsafe(32)
     rename_local_user = False
 
     if email:

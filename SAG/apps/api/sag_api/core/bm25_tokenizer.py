@@ -20,13 +20,27 @@ COMMON_STOPWORDS: frozenset[str] = frozenset(
         "this", "that", "these", "those", "it", "its", "as",
         "what", "when", "where", "who", "whom", "whose", "which", "why", "how",
         # Vietnamese function words, prepositions, conjunctions & question particles
+        # Productive compound syllables ("ra", "vào", "chỉ", "sao", "từ", "lên", "xuống", "bao", "thế")
+        # are intentionally excluded so compounds like "đầu vào"/"đầu ra", "chỉ số", "sao lưu", "từ khóa",
+        # and "tải lên" retain full lexical discrimination.
         "là", "và", "của", "cho", "với", "trong", "được", "có", "đã", "đang", "sẽ",
-        "các", "những", "một", "này", "đó", "tại", "về", "từ", "theo", "khi", "như",
-        "bởi", "vì", "nếu", "thì", "mà", "để", "đến", "tới", "ra", "vào", "lên", "xuống",
-        "cũng", "vẫn", "đều", "chỉ", "rất", "quá", "lắm", "rồi", "hay", "hoặc", "nhưng",
-        "gì", "nào", "ai", "đâu", "sao", "thế", "bao", "nhiêu",
+        "các", "những", "một", "này", "đó", "tại", "về", "theo", "khi", "như",
+        "bởi", "vì", "nếu", "thì", "mà", "để", "đến", "tới",
+        "cũng", "vẫn", "đều", "rất", "quá", "lắm", "rồi", "hay", "hoặc", "nhưng",
+        "gì", "nào", "ai", "đâu", "nhiêu",
     }
 )
+
+# Sentence-initial query-framing starters that should not be treated as proper nouns solely
+# because they are capitalized at token position 0.
+_SENTENCE_INITIAL_FRAMING_STARTERS: frozenset[str] = frozenset(
+    {
+        "please", "explain", "describe", "tell", "give", "show", "find", "list",
+        "compare", "summarize", "provide", "discuss", "check", "verify", "count",
+        "open", "read", "hãy", "vui", "liệt", "tóm", "mở", "tìm", "cho", "giải",
+    }
+)
+_ASCII_VOWELS: frozenset[str] = frozenset("aeiouy")
 
 _UNICODE_TOKEN_RE = regex.compile(r"[\p{L}\p{M}\d]+")
 _GLUED_ALNUM_SPLIT_RE = regex.compile(r"[\p{L}\p{M}]+|\d+")
@@ -81,16 +95,30 @@ def english_stem(word: str) -> str | None:
     """Safe secondary ASCII English stemmer aligned across index and query."""
     if not (word.isascii() and word.isalpha()):
         return None
-    stem = (
-        word[:-3]
-        if len(word) >= 7 and word.endswith("ing")
-        else word[:-2]
-        if len(word) >= 6 and word.endswith("ed") and not word.endswith("eed")
-        else word[:-1]
-        if len(word) >= 5 and word.endswith("s") and not word.endswith(("ss", "us", "is"))
-        else None
-    )
+    stem: str | None = None
+    if len(word) >= 6 and word.endswith("ies"):
+        stem = word[:-3] + "y"
+    elif len(word) >= 7 and word.endswith("ing"):
+        base = word[:-3]
+        if len(base) >= 5 and base[-1] == base[-2] and base[-1] not in "lsz":
+            base = base[:-1]
+        stem = base
+    elif len(word) >= 6 and word.endswith("ed") and not word.endswith("eed"):
+        base = word[:-2]
+        if len(base) >= 5 and base[-1] == base[-2] and base[-1] not in "lsz":
+            base = base[:-1]
+        stem = base
+    elif len(word) >= 6 and word.endswith("es") and word[-3] not in _ASCII_VOWELS:
+        stem = word[:-2]
+    elif len(word) >= 5 and word.endswith("s") and not word.endswith(("ss", "us", "is")):
+        stem = word[:-1]
+    elif len(word) >= 5 and word.endswith("e") and word[-2] not in _ASCII_VOWELS:
+        stem = word[:-1]
     return stem if stem and len(stem) >= 4 else None
+
+
+def _is_all_caps_acronym(tok: str) -> bool:
+    return len(tok) >= 2 and any(ch.isalpha() for ch in tok) and tok.isupper()
 
 
 def tokenize_bm25_tokens(
@@ -101,6 +129,7 @@ def tokenize_bm25_tokens(
     """Tokenize NFC Unicode text for BM25 index, query, and session scoring.
 
     - Preserves Vietnamese/Unicode diacritics via NFC normalization before regex matching.
+    - Preserves all-caps technical acronyms (AI, IT, US, AWS, ...) BEFORE stopword filtering.
     - Does NOT rewrite R&D -> rd and does NOT strip commas in 1,500 (protects Vietnamese decimals).
     - Splits glued Unicode alphanumeric tokens (điều15 -> điều, 15; tầng2 -> tầng, 2; v2 -> v, 2).
     - Applies unified COMMON_STOPWORDS filtering (falling back to raw tokens if all are stopwords).
@@ -113,29 +142,57 @@ def tokenize_bm25_tokens(
     if not orig_tokens:
         return BM25TokenResult(tokens=[], expanded_tokens=[], proper_tokens=frozenset())
 
-    proper_tokens = frozenset(
-        tok.lower()
-        for idx, tok in enumerate(orig_tokens)
-        if idx > 0 and any(ch.isupper() for ch in tok) and len(tok) >= 2
-    )
+    proper_set: set[str] = set()
+    for idx, tok in enumerate(orig_tokens):
+        if len(tok) < 2:
+            continue
+        low = tok.lower()
+        if idx > 0:
+            if any(ch.isupper() for ch in tok):
+                proper_set.add(low)
+        else:
+            is_acr = _is_all_caps_acronym(tok)
+            is_camel_or_multicap = sum(1 for ch in tok if ch.isupper()) >= 2 or any(
+                ch.isupper() for ch in tok[1:]
+            )
+            is_sentence_initial_proper = (
+                tok[0].isupper()
+                and low not in COMMON_STOPWORDS
+                and low not in _SENTENCE_INITIAL_FRAMING_STARTERS
+            )
+            if is_acr or is_camel_or_multicap or is_sentence_initial_proper:
+                proper_set.add(low)
+    proper_tokens = frozenset(proper_set)
 
-    lower_tokens = [tok.lower() for tok in orig_tokens]
-    if _CONTINUOUS_SCRIPT_RUN_RE.search(nfc_text):
-        lower_tokens = expand_continuous_script_tokens(lower_tokens)
+    token_pairs: list[tuple[str, bool]] = []
+    has_continuous = bool(_CONTINUOUS_SCRIPT_RUN_RE.search(nfc_text))
+    for tok in orig_tokens:
+        is_acr = _is_all_caps_acronym(tok)
+        lower_tok = tok.lower()
+        if has_continuous and _CONTINUOUS_SCRIPT_RUN_RE.search(tok):
+            for exp in expand_continuous_script_tokens([lower_tok]):
+                token_pairs.append((exp, False))
+        else:
+            token_pairs.append((lower_tok, is_acr))
 
     if filter_stopwords:
-        filtered = [tok for tok in lower_tokens if tok not in COMMON_STOPWORDS]
-        active_tokens = filtered if filtered else lower_tokens
+        filtered_pairs = [
+            (tok, is_acr)
+            for tok, is_acr in token_pairs
+            if is_acr or tok not in COMMON_STOPWORDS
+        ]
+        active_pairs = filtered_pairs if filtered_pairs else token_pairs
     else:
-        active_tokens = lower_tokens
+        active_pairs = token_pairs
 
+    active_tokens = [tok for tok, _is_acr in active_pairs]
     expanded_tokens: list[str] = list(active_tokens)
-    for tok in active_tokens:
+    for tok, is_acr in active_pairs:
         if any(ch.isdigit() for ch in tok) and any(ch.isalpha() for ch in tok):
             for sub in _GLUED_ALNUM_SPLIT_RE.findall(tok):
                 if sub == tok:
                     continue
-                if filter_stopwords and sub in COMMON_STOPWORDS:
+                if filter_stopwords and not is_acr and sub in COMMON_STOPWORDS:
                     continue
                 expanded_tokens.append(sub)
 

@@ -32,6 +32,44 @@ class QdrantVectorConfig:
     timeout: float = 30.0
 
 
+def build_qdrant_http_client(
+    settings_obj: Any,
+    *,
+    timeout: float | httpx.Timeout | None = None,
+    limits: httpx.Limits | None = None,
+) -> httpx.AsyncClient | None:
+    """Build one canonical async HTTP client for Qdrant REST calls.
+
+    Enforces ``sag_vector_provider == "qdrant"`` and consistent connect/read
+    timeouts derived from ``settings.qdrant_timeout`` unless explicitly overridden.
+    """
+    if getattr(settings_obj, "sag_vector_provider", None) != "qdrant":
+        return None
+    raw_url = str(getattr(settings_obj, "sag_qdrant_url", "") or "").strip()
+    if not raw_url:
+        return None
+    base_url = raw_url.rstrip("/")
+    api_key = getattr(settings_obj, "sag_qdrant_api_key", None)
+    headers = {"api-key": str(api_key)} if api_key else {}
+    if isinstance(timeout, httpx.Timeout):
+        resolved_timeout = timeout
+    else:
+        default_timeout = float(getattr(settings_obj, "qdrant_timeout", 30.0) or 30.0)
+        total_seconds = max(1.0, float(timeout if timeout is not None else default_timeout))
+        resolved_timeout = httpx.Timeout(
+            total_seconds,
+            connect=min(total_seconds, 10.0),
+        )
+    client_kwargs: dict[str, Any] = {
+        "base_url": base_url,
+        "headers": headers,
+        "timeout": resolved_timeout,
+    }
+    if limits is not None:
+        client_kwargs["limits"] = limits
+    return httpx.AsyncClient(**client_kwargs)
+
+
 def _json_value(value: Any) -> Any:
     if isinstance(value, (datetime, date)):
         return value.isoformat()
@@ -130,10 +168,11 @@ class QdrantVectorStore:
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
             headers = {"api-key": self._config.api_key} if self._config.api_key else None
+            total = max(1.0, float(self._config.timeout))
             self._client = httpx.AsyncClient(
                 base_url=self._config.url.rstrip("/"),
                 headers=headers,
-                timeout=self._config.timeout,
+                timeout=httpx.Timeout(total, connect=min(total, 10.0)),
             )
         return self._client
 
@@ -409,13 +448,15 @@ class QdrantVectorStore:
 
     @staticmethod
     def _normalize_score(score: float, distance: str) -> float:
+        if not math.isfinite(score):
+            return 0.0
         d = (distance or "cosine").strip().lower()
         if d == "dot":
             clamped = max(-50.0, min(50.0, score))
             return 1.0 / (1.0 + math.exp(-clamped))
         if d in {"euclid", "manhattan"}:
             return 1.0 / (1.0 + max(0.0, score))
-        return (score + 1.0) / 2.0
+        return max(0.0, min(1.0, float(score)))
 
     async def query(self, collection: str, request: VectorQuery) -> list[VectorHit]:
         if request.text:
@@ -533,4 +574,4 @@ class QdrantVectorStore:
 registry.register("vector", "qdrant", QdrantVectorStore)
 
 
-__all__ = ["QdrantVectorConfig", "QdrantVectorStore"]
+__all__ = ["QdrantVectorConfig", "QdrantVectorStore", "build_qdrant_http_client"]

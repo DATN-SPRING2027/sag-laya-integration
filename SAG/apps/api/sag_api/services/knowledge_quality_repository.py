@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from collections import defaultdict
 from datetime import UTC, datetime
@@ -38,6 +37,10 @@ from sag_api.services.knowledge_quality_service import (
     score_topic,
 )
 from sag_api.services.knowledge_service import checksum
+from sag_api.services.tree_publish_service import (
+    PublishVerificationError,
+    compute_manifest_checksum,
+)
 
 MAX_CONTRADICTION_CANDIDATES = 5000
 
@@ -85,12 +88,10 @@ def _tree_manifest_checksum_is_valid(manifest: TreeManifest) -> bool:
         or payload.get("checksum") != manifest.checksum
     ):
         return False
-    canonical = dict(payload)
-    for key in ("tree_version", "checksum", "unit_count", "node_count", "status", "lineage_events"):
-        canonical.pop(key, None)
-    digest = hashlib.sha256(
-        json.dumps(canonical, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-    ).hexdigest()
+    try:
+        digest = compute_manifest_checksum(payload)
+    except PublishVerificationError:
+        return False
     return digest == manifest.checksum
 
 

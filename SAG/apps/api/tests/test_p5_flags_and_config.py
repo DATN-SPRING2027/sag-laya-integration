@@ -95,11 +95,12 @@ async def test_incremental_processor_extract_honors_language_and_zleap_boundary(
     """_extract honors detected zh/en and maps vi -> en only at PromptManager boundary."""
     from zleap.sag.core.prompt.manager import PromptManager
 
-    pm = PromptManager(language="en" if detected == "zh" else "zh")
+    original_pm_lang = "en" if detected == "zh" else "zh"
+    pm = PromptManager(language=original_pm_lang)
     captured: dict[str, object] = {}
 
     async def fake_extract(chunk_set, options, observer=None, cancellation=None):
-        captured["pm_language"] = pm.language
+        captured["pm_language"] = engine.resources.prompts.language
         captured["guidance_rules"] = options.guidance_rules
         return SimpleNamespace(stats={"token_usage": 0, "zero_event_chunks": []})
 
@@ -127,6 +128,8 @@ async def test_incremental_processor_extract_honors_language_and_zleap_boundary(
     assert cancelled is False
     assert proc._detected_language == detected
     assert captured["pm_language"] == expected_pm_lang
+    # Shared PromptManager singleton MUST NOT be mutated in place
+    assert pm.language == original_pm_lang
     assert len(captured["guidance_rules"]) >= 1
 
 

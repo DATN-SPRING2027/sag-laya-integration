@@ -140,15 +140,40 @@ def plan_query(
     requested = _normalize_mode(requested_mode)
     reasons: list[str] = []
     modifiers: list[RetrievalMode] = []
+    has_heuristic_exact = bool(
+        effective_features.identifier_terms or effective_features.path_terms
+    )
+    semantic_hint_modes: dict[str, tuple[RetrievalMode, str]] = {
+        "entity_relational": (RetrievalMode.ENTITY_RELATIONAL, "ROUTER_MODE_ENTITY_RELATIONAL"),
+        "global_topic": (RetrievalMode.GLOBAL_TOPIC, "ROUTER_MODE_GLOBAL_TOPIC"),
+        "temporal": (RetrievalMode.TEMPORAL, "ROUTER_MODE_TEMPORAL"),
+        "multi_hop": (RetrievalMode.MULTI_HOP, "ROUTER_MODE_MULTI_HOP"),
+        "multi": (RetrievalMode.MULTI_HOP, "ROUTER_MODE_MULTI_HOP"),
+    }
     if requested is not None:
         primary = requested
         reasons.append("EXPLICIT_MODE_OVERRIDE")
         if requested == RetrievalMode.MULTI_HOP:
             reasons.append("MULTI_HOP_EXPLICITLY_REQUESTED")
-    elif effective_features.exact_terms or effective_features.identifier_terms or effective_features.path_terms:
+    elif effective_features.exact_terms:
         primary = RetrievalMode.EXACT
-        if effective_features.exact_terms:
-            reasons.append("EXACT_PHRASE_PRESENT")
+        reasons.append("EXACT_PHRASE_PRESENT")
+        if effective_features.identifier_terms:
+            reasons.append("EXACT_IDENTIFIER_PRESENT")
+        if effective_features.path_terms:
+            reasons.append("EXACT_PATH_PRESENT")
+    elif hint_norm in semantic_hint_modes:
+        primary, reason = semantic_hint_modes[hint_norm]
+        reasons.append(reason)
+        if has_heuristic_exact:
+            modifiers.append(RetrievalMode.EXACT)
+            if effective_features.identifier_terms:
+                reasons.append("EXACT_IDENTIFIER_PRESENT")
+            if effective_features.path_terms:
+                reasons.append("EXACT_PATH_PRESENT")
+            reasons.append("EXACT_MODIFIER_PRESENT")
+    elif has_heuristic_exact:
+        primary = RetrievalMode.EXACT
         if effective_features.identifier_terms:
             reasons.append("EXACT_IDENTIFIER_PRESENT")
         if effective_features.path_terms:
@@ -156,18 +181,6 @@ def plan_query(
     elif hint_norm == "exact":
         primary = RetrievalMode.EXACT
         reasons.append("ROUTER_MODE_EXACT")
-    elif hint_norm == "entity_relational":
-        primary = RetrievalMode.ENTITY_RELATIONAL
-        reasons.append("ROUTER_MODE_ENTITY_RELATIONAL")
-    elif hint_norm == "global_topic":
-        primary = RetrievalMode.GLOBAL_TOPIC
-        reasons.append("ROUTER_MODE_GLOBAL_TOPIC")
-    elif hint_norm == "temporal":
-        primary = RetrievalMode.TEMPORAL
-        reasons.append("ROUTER_MODE_TEMPORAL")
-    elif hint_norm in {"multi_hop", "multi"}:
-        primary = RetrievalMode.MULTI_HOP
-        reasons.append("ROUTER_MODE_MULTI_HOP")
     elif effective_features.temporal_cues:
         primary = RetrievalMode.TEMPORAL
         reasons.append("TEMPORAL_CUE_PRESENT")

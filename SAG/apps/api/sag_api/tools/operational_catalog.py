@@ -12,8 +12,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+from sag_api.core.logging import get_logger
+
 if TYPE_CHECKING:
     from sag_api.tools.operational_ipc import OperationalIpcClient
+
+log = get_logger("codemode.catalog")
 
 WritePolicy = Literal["read", "safe_write", "confirm"]
 
@@ -38,6 +42,21 @@ SAFE_WRITE_ALLOWLIST: frozenset[str] = frozenset(
         "continuum_save_work_report_draft",
     }
 )
+
+# Centralized single-source metadata defaults when the remote catalog payload omits them.
+_DEFAULT_ACTOR_PERSONAL_TOOLS: frozenset[str] = frozenset(
+    {
+        "continuum_get_context",
+        "continuum_notifications",
+    }
+)
+_DEFAULT_DUAL_MODE_READ_ACTIONS: Mapping[str, tuple[str, ...]] = {
+    "continuum_notifications": ("LIST", "UNREAD_COUNT"),
+    "continuum_manage_project_members": ("LIST_CANDIDATES", "LIST_LEADER_CANDIDATES"),
+}
+_DEFAULT_ESCALATING_CONFIRM_FLAGS: Mapping[str, tuple[str, ...]] = {
+    "continuum_save_work_report_draft": ("submit",),
+}
 
 _COMPACT_ENV_SKIP_KEYS: frozenset[str] = frozenset(
     {
@@ -159,7 +178,7 @@ _TOKEN_RE = re.compile(r"[a-z0-9_]+")
 
 
 def _strip_accents(text: str) -> str:
-    norm = unicodedata.normalize("NFD", text.lower())
+    norm = unicodedata.normalize("NFD", text.lower().replace("đ", "d"))
     return "".join(ch for ch in norm if unicodedata.category(ch) != "Mn")
 
 
@@ -219,7 +238,12 @@ def _json_type_to_py(prop: Mapping[str, Any], *, depth: int = 0) -> str:
     if t == "object":
         sub_props = prop.get("properties")
         if isinstance(sub_props, Mapping) and sub_props and depth < 2 and len(sub_props) <= 6:
-            sub_req = set(prop.get("required") or ())
+            raw_sub_req = prop.get("required")
+            sub_req = (
+                {str(item) for item in raw_sub_req}
+                if isinstance(raw_sub_req, (list, tuple, set, frozenset))
+                else set()
+            )
             fields: list[str] = []
             for sk, sv in sub_props.items():
                 st = _json_type_to_py(sv, depth=depth + 1) if isinstance(sv, Mapping) else "Any"
@@ -240,6 +264,9 @@ class OperationalToolSpec:
     write_policy: WritePolicy
     output_hint: str
     required_scope: str = "READ_ONLY"
+    actor_personal: bool = False
+    dual_mode_read_actions: tuple[str, ...] = ()
+    escalating_confirm_flags: tuple[str, ...] = ()
 
 
 class OperationalCatalog:
@@ -249,11 +276,15 @@ class OperationalCatalog:
         self.catalog_hash = catalog_hash
         self.tools: tuple[OperationalToolSpec, ...] = tuple(tools)
         self._by_name: dict[str, OperationalToolSpec] = {t.name: t for t in self.tools}
-        self._compact_index_cache: str | None = None
+        self._compact_index_cache: dict[bool, str] = {}
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> OperationalCatalog:
-        raw_tools = payload.get("tools") or []
+        if not isinstance(payload, Mapping):
+            payload = {}
+        raw_tools = payload.get("tools")
+        if not isinstance(raw_tools, (list, tuple)):
+            raw_tools = ()
         specs: list[OperationalToolSpec] = []
         for item in raw_tools:
             if not isinstance(item, Mapping):
@@ -285,6 +316,26 @@ class OperationalCatalog:
                     else "dict[str, Any]"
                 )
             )
+            raw_personal = item.get("actor_personal", item.get("actorPersonal"))
+            actor_personal = (
+                raw_personal
+                if isinstance(raw_personal, bool)
+                else (name in _DEFAULT_ACTOR_PERSONAL_TOOLS)
+            )
+            raw_dual = item.get("dual_mode_read_actions", item.get("dualModeReadActions"))
+            if isinstance(raw_dual, (list, tuple)):
+                dual_mode_read_actions = tuple(
+                    str(act).strip().upper() for act in raw_dual if str(act).strip()
+                )
+            else:
+                dual_mode_read_actions = _DEFAULT_DUAL_MODE_READ_ACTIONS.get(name, ())
+            raw_escalating = item.get("escalating_confirm_flags", item.get("escalatingConfirmFlags"))
+            if isinstance(raw_escalating, (list, tuple)):
+                escalating_confirm_flags = tuple(
+                    str(flag).strip() for flag in raw_escalating if str(flag).strip()
+                )
+            else:
+                escalating_confirm_flags = _DEFAULT_ESCALATING_CONFIRM_FLAGS.get(name, ())
             specs.append(
                 OperationalToolSpec(
                     name=name,
@@ -296,6 +347,9 @@ class OperationalCatalog:
                     write_policy=policy,
                     output_hint=output_hint,
                     required_scope=str(item.get("required_scope", item.get("requiredScope", "READ_ONLY"))),
+                    actor_personal=actor_personal,
+                    dual_mode_read_actions=dual_mode_read_actions,
+                    escalating_confirm_flags=escalating_confirm_flags,
                 )
             )
         raw_hash = str(payload.get("hash") or "").strip()
@@ -307,39 +361,43 @@ class OperationalCatalog:
     def get(self, name: str) -> OperationalToolSpec | None:
         return self._by_name.get(name)
 
+    def is_actor_personal(self, tool_name: str) -> bool:
+        spec = self._by_name.get(tool_name)
+        if spec is not None:
+            return spec.actor_personal
+        return tool_name in _DEFAULT_ACTOR_PERSONAL_TOOLS
+
     def effective_write_policy(self, tool_name: str, args: Mapping[str, Any] | None = None) -> WritePolicy:
-        """Resolve dynamic read/write policy for dual-mode or escalating-flag tools."""
+        """Resolve dynamic read/write policy from tool metadata for dual-mode or escalating-flag tools."""
         spec = self._by_name.get(tool_name)
         if spec is None:
             return "confirm"
         a = args or {}
-        if tool_name == "continuum_notifications":
+        if spec.dual_mode_read_actions:
             action = str(a.get("action") or "").upper()
-            if action in {"LIST", "UNREAD_COUNT"}:
-                return "read"
-            return "confirm"
-        if tool_name == "continuum_manage_project_members":
-            action = str(a.get("action") or "").upper()
-            if action in {"LIST_CANDIDATES", "LIST_LEADER_CANDIDATES"}:
+            if action in spec.dual_mode_read_actions:
                 return "read"
             return "confirm"
         if spec.read_only:
             return "read"
-        if tool_name == "continuum_save_work_report_draft" and a.get("submit") is True:
+        if any(a.get(flag) is True for flag in spec.escalating_confirm_flags):
             return "confirm"
         return spec.write_policy
 
     def is_read_invocation(self, tool_name: str, args: Mapping[str, Any] | None = None) -> bool:
         return self.effective_write_policy(tool_name, args) == "read"
 
-    def render_compact_index(self) -> str:
-        if self._compact_index_cache is not None:
-            return self._compact_index_cache
+    def render_compact_index(self, *, allow_personal: bool = True) -> str:
+        cached = self._compact_index_cache.get(allow_personal)
+        if cached is not None:
+            return cached
         lines: list[str] = []
         for t in self.tools:
+            if not allow_personal and t.actor_personal:
+                continue
             if t.read_only:
                 tag = "R"
-            elif t.name in {"continuum_notifications", "continuum_manage_project_members"}:
+            elif t.dual_mode_read_actions:
                 tag = "R/W:confirm"
             elif t.write_policy == "safe_write":
                 tag = "W:safe"
@@ -347,8 +405,9 @@ class OperationalCatalog:
                 tag = "W:confirm"
             env_hint = _derive_compact_envelope_hint(t.output_hint, read_only=t.read_only)
             lines.append(f"- {t.name} [{tag}]{env_hint}: {t.summary}")
-        self._compact_index_cache = "\n".join(lines)
-        return self._compact_index_cache
+        rendered = "\n".join(lines)
+        self._compact_index_cache[allow_personal] = rendered
+        return rendered
 
     def render_type_check_stubs(self) -> str:
         return (
@@ -357,8 +416,22 @@ class OperationalCatalog:
         )
 
     def render_tool_signature(self, tool: OperationalToolSpec) -> str:
-        props = tool.input_schema.get("properties") or {}
-        required = set(tool.input_schema.get("required") or ())
+        raw_props = (
+            tool.input_schema.get("properties")
+            if isinstance(tool.input_schema, Mapping)
+            else None
+        )
+        props = raw_props if isinstance(raw_props, Mapping) else {}
+        raw_required = (
+            tool.input_schema.get("required")
+            if isinstance(tool.input_schema, Mapping)
+            else None
+        )
+        required = (
+            {str(item) for item in raw_required}
+            if isinstance(raw_required, (list, tuple, set, frozenset))
+            else set()
+        )
         params: list[str] = []
         param_notes: list[str] = []
         for pname, pschema in props.items():
@@ -386,11 +459,7 @@ class OperationalCatalog:
                 params.append(f"{pname}: {py_t}{suffix}")
             else:
                 params.append(f"{pname}?: {py_t}{suffix}")
-        policy_tag = (
-            "read/confirm"
-            if tool.name in {"continuum_notifications", "continuum_manage_project_members"}
-            else tool.write_policy
-        )
+        policy_tag = "read/confirm" if tool.dual_mode_read_actions else tool.write_policy
         notes_suffix = f" | Params: {'; '.join(param_notes)}" if param_notes else ""
         if tool.name == "continuum_list_project_members":
             notes_suffix += " | Note: leaders are included in members; deduplicate by userId/id (never add len(members)+len(leaders))."
@@ -401,10 +470,17 @@ class OperationalCatalog:
             f"[{policy_tag}]: {tool.description}{notes_suffix}"
         )
 
-    def search(self, query: str, *, limit: int = 5) -> list[OperationalToolSpec]:
+    def search(
+        self,
+        query: str,
+        *,
+        limit: int = 12,
+        allow_personal: bool = True,
+    ) -> list[OperationalToolSpec]:
+        permitted = [t for t in self.tools if allow_personal or not t.actor_personal]
         q_raw = (query or "").strip()
         if not q_raw:
-            return list(self.tools[:limit])
+            return list(permitted[:limit])
 
         q_norm = _strip_accents(q_raw)
         tokens = set(_TOKEN_RE.findall(q_norm))
@@ -412,54 +488,46 @@ class OperationalCatalog:
             if pattern.search(q_raw):
                 tokens.update(extra)
 
-        wants_mutation = bool(
-            tokens
-            & {
-                "create",
-                "add",
-                "transition",
-                "review",
-                "update",
-                "delete",
-                "remove",
-                "save",
-                "submit",
-                "assign",
-                "revoke",
-                "cancel",
-                "complete",
-                "accept",
-                "bundle",
-                "archive",
-            }
-        )
         scored: list[tuple[float, int, OperationalToolSpec]] = []
-        for idx, tool in enumerate(self.tools):
+        for idx, tool in enumerate(permitted):
             name_l = tool.name.lower()
-            name_parts = set(_TOKEN_RE.findall(name_l.replace("_", " ")))
-            desc_parts = set(_TOKEN_RE.findall(_strip_accents(tool.description)))
+            short_name = name_l.removeprefix("continuum_")
+            name_parts = {
+                p for p in _TOKEN_RE.findall(short_name.replace("_", " ")) if p != "continuum"
+            }
+            desc_parts = {
+                p
+                for p in _TOKEN_RE.findall(_strip_accents(tool.description))
+                if p != "continuum"
+            }
+            raw_props = (
+                tool.input_schema.get("properties")
+                if isinstance(tool.input_schema, Mapping)
+                else None
+            )
+            prop_keys = raw_props.keys() if isinstance(raw_props, Mapping) else ()
             prop_parts = set(
                 _TOKEN_RE.findall(
-                    " ".join(str(k).lower() for k in (tool.input_schema.get("properties") or {}).keys())
+                    " ".join(str(k).lower() for k in prop_keys)
                 )
             )
             score = 0.0
-            if q_norm in name_l:
+            if len(q_norm) >= 4 and (q_norm in short_name or q_norm == name_l):
                 score += 12.0
             for tok in tokens:
-                if len(tok) < 2:
+                if len(tok) < 2 or tok == "continuum":
                     continue
                 if tok in name_parts:
                     score += 4.5
-                elif any(tok in p or p in tok for p in name_parts if len(p) >= 3):
+                elif len(tok) >= 4 and any(
+                    tok in p or p in tok for p in name_parts if len(p) >= 4
+                ):
                     score += 2.5
                 if tok in desc_parts:
                     score += 1.5
                 if tok in prop_parts:
                     score += 1.0
             if score > 0:
-                if not wants_mutation and tool.read_only:
-                    score += 2.0
                 scored.append((score, -idx, tool))
 
         scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
@@ -467,50 +535,29 @@ class OperationalCatalog:
 
     def select_planning_signatures(
         self,
-        query: str,
+        query: str = "",
         *,
         project_scoped: bool = True,
         allow_personal: bool = True,
-        limit: int = 10,
+        limit: int | None = None,
     ) -> list[OperationalToolSpec]:
-        """Return query-matched signatures merged with core workspace signatures so open-ended queries never fly blind."""
-        core_names: tuple[str, ...] = (
-            (
-                "continuum_get_project",
-                "continuum_get_project_task_summary",
-                "continuum_list_tasks",
-                "continuum_list_project_members",
-                "continuum_list_sprints",
-                "continuum_list_work_notes",
-                "continuum_list_documents",
-            )
-            if project_scoped
-            else (
-                "continuum_list_projects",
-                "continuum_get_project",
-                "continuum_get_project_task_summary",
-                "continuum_list_tasks",
-            )
-        )
-        matched = self.search(query, limit=min(6, max(1, limit)))
-        out: list[OperationalToolSpec] = []
+        """Return all permitted operational tool signatures (both read and write) without keyword blindfolding."""
+        del project_scoped
+        permitted = [t for t in self.tools if allow_personal or not t.actor_personal]
+        ordered: list[OperationalToolSpec] = []
         seen: set[str] = set()
-        for spec in matched:
-            if not allow_personal and spec.name == "continuum_notifications":
-                continue
+        if (query or "").strip():
+            for spec in self.search(query, limit=len(permitted), allow_personal=allow_personal):
+                if spec.name not in seen:
+                    seen.add(spec.name)
+                    ordered.append(spec)
+        for spec in permitted:
             if spec.name not in seen:
                 seen.add(spec.name)
-                out.append(spec)
-        for name in core_names:
-            if len(out) >= limit:
-                break
-            if name in seen:
-                continue
-            spec = self.get(name)
-            if spec is not None:
-                seen.add(name)
-                out.append(spec)
-        return out
+                ordered.append(spec)
+        if limit is None:
+            return ordered
+        return ordered[: max(0, int(limit))]
 
 
 
@@ -541,6 +588,12 @@ class OperationalCatalogCache:
             ):
                 return self._catalog
             payload = await self._client.get_catalog(cap=cap)
+            if not isinstance(payload, Mapping):
+                log.warning(
+                    "Operational catalog IPC returned non-mapping payload (%s); failing closed",
+                    type(payload).__name__,
+                )
+                return OperationalCatalog.from_payload({})
             remote_hash = str(payload.get("hash") or "").strip()
             if self._catalog is not None and remote_hash and remote_hash == self._catalog.catalog_hash:
                 self._fetched_at = time.monotonic()

@@ -268,6 +268,22 @@ async def test_latency_fallback_filters_boilerplate_superseded_and_low_raw_dense
 
     monkeypatch.setattr(retrieval, "capture_routing_decisions", AsyncMock(return_value={}))
     monkeypatch.setattr(retrieval, "_query_vector", AsyncMock(return_value=[1.0, 0.0]))
+    monkeypatch.setattr(
+        retrieval,
+        "load_superseded_unit_ids_for_scope",
+        AsyncMock(
+            return_value={
+                "unit-sup": retrieval.SupersededUnitInfo(
+                    loser_unit_id="unit-sup",
+                    winner_unit_id="unit-good",
+                    winner_version_id="version-a",
+                    winner_document_id="doc-a",
+                    effective_valid_to=datetime(2025, 1, 1, tzinfo=UTC),
+                    resolution_id="res-sup-1",
+                )
+            }
+        ),
+    )
     monkeypatch.setattr(settings, "search_rerank_min_remaining_seconds", 999.0)
     try:
         async with httpx.AsyncClient(
@@ -292,8 +308,8 @@ async def test_latency_fallback_filters_boilerplate_superseded_and_low_raw_dense
 
 
 @pytest.mark.asyncio
-async def test_dify_retrieval_compares_score_threshold_on_raw_dense_score(monkeypatch):
-    """S4-02: Dify score_threshold must compare raw_dense_score, not inflated hybrid_score."""
+async def test_dify_retrieval_compares_score_threshold_on_effective_hybrid_score(monkeypatch):
+    """12B-007: Dify score_threshold uses max(raw_dense_score, hybrid_score) so BM25 exact hits are kept while weak hits are dropped."""
     source = SimpleNamespace(id="source-a", name="Project A", sag_source_config_id="config-a")
     monkeypatch.setattr(dify_api, "get_authorized_source", AsyncMock(return_value=source))
     monkeypatch.setattr(dify_api, "versioned_source_ids", AsyncMock(return_value={"source-a"}))
@@ -301,9 +317,19 @@ async def test_dify_retrieval_compares_score_threshold_on_raw_dense_score(monkey
     weak_sec = RetrievedSection(
         chunk_id="c-weak",
         search_unit_id="c-weak",
-        document_id="doc-1",
+        document_id="doc-0",
         heading="Weak",
-        content="Weak match inflated by hybrid RRF",
+        content="Weak match below threshold on both dense and hybrid scores",
+        score=0.35,
+        raw_dense_score=0.20,
+        source_id="source-a",
+    )
+    bm25_sec = RetrievedSection(
+        chunk_id="c-bm25",
+        search_unit_id="c-bm25",
+        document_id="doc-1",
+        heading="Exact Code",
+        content="Exact ticket ERR-42 match with high hybrid score",
         score=0.68,
         raw_dense_score=0.20,
         source_id="source-a",
@@ -321,7 +347,7 @@ async def test_dify_retrieval_compares_score_threshold_on_raw_dense_score(monkey
     monkeypatch.setattr(
         retrieval,
         "retrieve_search_unit_sections",
-        AsyncMock(return_value=SearchOutcome(query="q", sections=[weak_sec, strong_sec], stats={})),
+        AsyncMock(return_value=SearchOutcome(query="q", sections=[weak_sec, bm25_sec, strong_sec], stats={})),
     )
 
     req = DifyRetrievalRequest(
@@ -336,8 +362,9 @@ async def test_dify_retrieval_compares_score_threshold_on_raw_dense_score(monkey
         session=SimpleNamespace(),
         engine_manager=SimpleNamespace(),
     )
-    assert [r.metadata["chunk_id"] for r in resp.records] == ["c-strong"]
-    assert resp.records[0].score == pytest.approx(0.60)
+    assert [r.metadata["chunk_id"] for r in resp.records] == ["c-bm25", "c-strong"]
+    assert resp.records[0].score == pytest.approx(0.68)
+    assert resp.records[1].score == pytest.approx(0.72)
 
 
 def test_group_sections_by_document_enforces_absolute_floor_on_top_item():

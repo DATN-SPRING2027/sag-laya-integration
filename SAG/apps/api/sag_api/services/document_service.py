@@ -265,19 +265,13 @@ async def _sync_temporal_payloads_with_reconcile(
         if resolved_client is None:
             if engine_manager is not None and hasattr(engine_manager, "get_search_unit_qdrant_client"):
                 resolved_client = await engine_manager.get_search_unit_qdrant_client()
-            elif settings.sag_vector_provider == "qdrant":
-                qdrant_url = getattr(settings, "sag_qdrant_url", "http://localhost:6333").rstrip("/")
-                qdrant_headers = {}
-                if getattr(settings, "sag_qdrant_api_key", None):
-                    qdrant_headers["api-key"] = settings.sag_qdrant_api_key
-                resolved_client = httpx.AsyncClient(
-                    base_url=qdrant_url,
-                    headers=qdrant_headers,
-                    timeout=15.0,
-                )
-                should_close = True
             else:
-                return (False, False, None)
+                from sag_api.sag.qdrant_store import build_qdrant_http_client
+
+                resolved_client = build_qdrant_http_client(settings, timeout=15.0)
+                if resolved_client is None:
+                    return (False, False, None)
+                should_close = True
 
         await sync_version_temporal_payloads_to_qdrant(
             resolved_client,

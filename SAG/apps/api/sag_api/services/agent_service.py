@@ -43,6 +43,8 @@ from sag_api.generation.json_parser import decode_json_values
 from sag_api.generation.prompt import estimate_tokens
 from sag_api.sag import EngineManager, SourceGraphInfo
 from sag_api.services.agent_domain import (
+    KNOWLEDGE_TOOL_NAMES,
+    KNOWLEDGE_TOOLS,
     AskPlan,
     persist_answer,
     resolve_mcp_specs,
@@ -51,7 +53,10 @@ from sag_api.services.agent_domain import (
 from sag_api.services.decision_router import CHAT_HIGH_CONFIDENCE, IntentFlags, route_query_async
 from sag_api.services.evidence_service import no_answer_text
 from sag_api.services.rag_evidence_trace import RagEvidenceCapture
-from sag_api.services.temporal_metadata_format import format_evidence_metadata_suffix
+from sag_api.services.temporal_metadata_format import (
+    format_evidence_metadata_suffix,
+    has_risky_evidence_metadata,
+)
 from sag_api.tools import ToolContext as HostToolContext
 from sag_api.tools import ToolRegistry
 from sag_api.tools.builtin import WebSearchTool
@@ -70,14 +75,8 @@ _SPACE_BEFORE_PUNCT_RE = re.compile(r"(?<![ \t])[ \t]++([，。！？；：,.!?;
 _MAX_PENDING_INLINE_CODE_CHARS = 64
 _MAX_PENDING_FENCE_HEADER_CHARS = 256
 
-_KNOWLEDGE_TOOLS = [
-    "search_context",
-    "expand_evidence",
-    "read_document_section",
-    "list_documents",
-    "get_entity",
-]
-_CITATION_KNOWLEDGE_TOOL_SET = frozenset(_KNOWLEDGE_TOOLS)
+_KNOWLEDGE_TOOLS = list(KNOWLEDGE_TOOLS)
+_CITATION_KNOWLEDGE_TOOL_SET = KNOWLEDGE_TOOL_NAMES
 _WEB_TOOLS = ["web_search", "open_webpage"]
 _ALWAYS_TOOLS = ["get_time"]
 _TOOL_LABELS = {
@@ -96,9 +95,12 @@ _TOOL_LABELS = {
 # Numeric knowledge markers are plain ``[n]``, session markers are ``[Sn]``,
 # and operational live-evidence markers are ``[Rn]`` (or compound ``[1, R1]``).
 # A Markdown link label (``[n](https://...)``) is an external link and must not be stripped.
-_CITATION_REFERENCE = re.compile(r"\[(\d+)](?!\(\s*(?:https?:|mailto:)|:\s*(?:https?:|mailto:))", re.IGNORECASE)
+_CITATION_REFERENCE = re.compile(
+    r"(?<![A-Za-z0-9_$])\[(\d+)](?!\(\s*(?:https?:|mailto:)|:\s*(?:https?:|mailto:))",
+    re.IGNORECASE,
+)
 _COMPOUND_CITATION_BRACKET = re.compile(
-    r"\[(\s*(?:\d+|[RS]\d+)(?:\s*[,;、]\s*(?:\d+|[RS]\d+))*)\s*](?!\(\s*(?:https?:|mailto:)|:\s*(?:https?:|mailto:))",
+    r"(?<![A-Za-z0-9_$])\[(\s*(?:\d+|[RS]\d+)(?:\s*[,;、]\s*(?:\d+|[RS]\d+))*)\s*](?!\(\s*(?:https?:|mailto:)|:\s*(?:https?:|mailto:))",
     re.IGNORECASE,
 )
 _ANSWER_URL = re.compile(r"https?://[^\s<>\"'`，。；：！？、（）【】《》]+", re.IGNORECASE)
@@ -302,7 +304,12 @@ async def _initial_tool_choice(
         if "get_time" in names:
             return _named_tool_choice("get_time")
 
-    if session_grounded and not scoped and not flags.needs_time:
+    operational_turn = (
+        coarse_intent == "COMMAND"
+        or question_scope == "application"
+        or ("execute_code" in names and coarse_intent in {"COMMAND", "AMBIGUOUS"})
+    )
+    if session_grounded and not scoped and not flags.needs_time and not operational_turn:
         return "auto"
 
     if (knowledge_only or scoped or require_project_grounding) and "search_context" in names:
@@ -313,7 +320,11 @@ async def _initial_tool_choice(
             return _named_tool_choice("list_documents")
         return _named_tool_choice("search_context")
 
-    if question_scope == "application" and "execute_code" in names:
+    if (
+        question_scope == "application"
+        or coarse_intent == "COMMAND"
+        or (coarse_intent == "AMBIGUOUS" and "search_context" not in names)
+    ) and "execute_code" in names:
         if "search_context" in names and not scoped:
             return "required"
         return _named_tool_choice("execute_code")
@@ -331,10 +342,140 @@ _VI_DIACRITIC_RE = re.compile(
     re.IGNORECASE,
 )
 _VI_WORD_CUE_RE = re.compile(
-    r"\b(?:xin\s+chao|giup|kiem\s+tra|du\s+an|cong\s+viec|nhiem\s+vu|bao\s+cao|"
-    r"thong\s+bao|tien\s+do|thanh\s+vien|tao|them|sua|hien\s+tai|cho\s+toi|cua\s+toi)\b",
+    r"\b(?:xin\s+chao|kiem\s+tra|du\s+an|cong\s+viec|nhiem\s+vu|bao\s+cao|"
+    r"thong\s+bao|tien\s+do|thanh\s+vien|hien\s+tai|cho\s+toi|cua\s+toi|"
+    r"co\s+gi|xem\s+co|gi\s+moi|tuan\s+nay|hom\s+nay|hom\s+qua|lam\s+gi|lam\s+di|"
+    r"giup\s+minh|giup\s+toi|bao\s+nhieu|the\s+nao|ra\s+sao|khi\s+nao|o\s+dau|"
+    r"chua\s+xong|qua\s+han|bi\s+ket|khong\s+co|co\s+khong|moi\s+khong|duoc\s+khong|"
+    r"ban\s+giao|tai\s+lieu|quy\s+dinh|ke\s+hoach|uu\s+tien|trang\s+thai)\b",
     re.IGNORECASE,
 )
+_VI_STRONG_ASCII_WORDS = frozenset(
+    {
+        "khong",
+        "duoc",
+        "nhung",
+        "chua",
+        "dang",
+        "phai",
+        "hoac",
+        "trong",
+        "cua",
+        "voi",
+        "minh",
+        "nhe",
+        "nha",
+        "xem",
+        "giup",
+        "kiem",
+        "nhiem",
+        "thong",
+        "tien",
+        "thanh",
+        "vien",
+        "hien",
+        "tuan",
+        "ngay",
+        "thang",
+        "chot",
+        "luon",
+        "sua",
+        "tao",
+        "them",
+        "nguoi",
+        "chuyen",
+        "cuoc",
+        "hop",
+        "nay",
+        "moi",
+        "cho",
+        "viec",
+        "duyet",
+        "huy",
+    }
+)
+_VI_WEAK_ASCII_WORDS = frozenset(
+    {
+        "co",
+        "gi",
+        "lam",
+        "ban",
+        "anh",
+        "chi",
+        "em",
+        "da",
+        "se",
+        "can",
+        "nen",
+        "de",
+        "ve",
+        "cac",
+        "di",
+        "xong",
+    }
+)
+_EN_MEETING_HINT_WORDS = frozenset(
+    {
+        "the",
+        "is",
+        "are",
+        "was",
+        "were",
+        "what",
+        "when",
+        "where",
+        "who",
+        "why",
+        "how",
+        "which",
+        "this",
+        "that",
+        "these",
+        "those",
+        "with",
+        "from",
+        "for",
+        "about",
+        "have",
+        "has",
+        "had",
+        "will",
+        "would",
+        "should",
+        "could",
+        "can",
+        "please",
+        "show",
+        "list",
+        "summary",
+        "summarize",
+        "status",
+        "tasks",
+        "project",
+        "create",
+        "update",
+        "check",
+        "all",
+        "any",
+        "our",
+        "your",
+        "my",
+        "we",
+        "you",
+        "they",
+        "there",
+        "their",
+        "today",
+        "tomorrow",
+        "yesterday",
+        "between",
+        "current",
+        "open",
+        "blocked",
+        "overdue",
+    }
+)
+_ASCII_TOKEN_RE = re.compile(r"[a-z]+")
 _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 
 
@@ -349,6 +490,11 @@ def _meeting_or_default_no_answer_text(
             return (
                 "I couldn't find matching project data for that just yet — "
                 "could you clarify which task, sprint, or doc you'd like me to check?"
+            )
+        if lang == "zh":
+            return (
+                "我目前还没有找到与该问题匹配的项目数据 — "
+                "请说明您希望我查看哪个任务、冲刺或文档？"
             )
         return (
             "Mình chưa tìm thấy dữ liệu khớp với ý bạn vừa hỏi — "
@@ -365,6 +511,15 @@ def detect_meeting_response_language(query: str | None) -> Literal["vi", "en", "
         return "zh"
     if _VI_DIACRITIC_RE.search(text) or _VI_WORD_CUE_RE.search(text):
         return "vi"
+    words = _ASCII_TOKEN_RE.findall(text.lower())
+    if words:
+        vi_strong = sum(1 for w in words if w in _VI_STRONG_ASCII_WORDS)
+        vi_weak = sum(1 for w in words if w in _VI_WEAK_ASCII_WORDS)
+        en_hits = sum(1 for w in words if w in _EN_MEETING_HINT_WORDS)
+        if vi_strong >= 1 and (vi_strong * 2 + vi_weak) >= en_hits:
+            return "vi"
+        if vi_weak >= 2 and vi_weak > en_hits:
+            return "vi"
     if re.search(r"[A-Za-z]{2,}", text):
         return "en"
     return "vi"
@@ -406,6 +561,18 @@ def build_meeting_voice_scene_note(
             "with concise `- **...**:` points on the side panel grounded strictly in `[R#]`/`[1]`/`[S#]` "
             "(no `###` headings, and NEVER expose raw 24-hex ObjectIds)."
         )
+    if lang == "zh":
+        return (
+            "[Meeting Voice Channel — 中文会议语音协同模式]"
+            f"{room_meta} "
+            "你是 Javis，正在 Continuum 实时项目会议中协助团队的高级项目经理/技术负责人 AI 伙伴。"
+            "请严格使用自然流畅的中文回答。"
+            "输入可能来自语音转写（STT），请结合项目上下文理解同音或近音词。"
+            "双通道输出：开头先用 1 段简洁口语（最多 2-4 句短句）直接给出核心结论——语音播报仅朗读该首段。"
+            "若仅为快速查询或确认，说完首段即可结束；若涉及总览、风险、瓶颈或优先级分析，"
+            "请在首段后使用 `- **...**:` 列表补充要点（不要使用 `###` 标题），严格保留 `[R1]`/`[1]`/`[S1]` 引用，"
+            "绝不暴露 24 位十六进制 ObjectId。"
+        )
     return (
         "[Meeting Voice Channel — Chế độ Đồng nghiệp Giọng nói & Chuyên gia Dự án]"
         f"{room_meta} "
@@ -429,6 +596,15 @@ def build_meeting_private_scene_note(
     """Return private in-meeting Senior Co-Pilot delivery instructions."""
     lang = detect_meeting_response_language(query)
     room_meta = _format_meeting_room_meta(meeting_title, participants)
+    if lang == "zh":
+        return (
+            "[Meeting Private Co-Pilot — 私密顾问模式 'Only you']"
+            f"{room_meta} "
+            "你是 Javis，在会议中私密协助提问者的高级 AI 顾问（仅提问者可见，不通过扬声器播放）。"
+            "请严格使用自然流畅的中文回答。"
+            "在 320px 窄栏中按问题深度精炼呈现；准备写入草稿（任务、笔记、报告）时，"
+            "明确说明已准备好草稿等待确认。绝不暴露 24 位十六进制 ObjectId，必须保留 `[R1]`、`[1]`、`[S1]` 引用。"
+        )
     lang_rule = (
         "Respond STRICTLY in English (NEVER output Chinese/CJK characters)."
         if lang == "en"
@@ -810,14 +986,21 @@ def _traceable_answer_citations(
     }
 
 
+def _is_prose_year_citation_token(token: str) -> bool:
+    return len(token) == 4 and token.isdigit() and 1000 <= int(token) <= 2999
+
+
 def _numeric_citation_marker_count(answer: str) -> int:
     count = 0
 
     def observe_reference(match: re.Match[str]) -> str:
         nonlocal count
+        tokens = [token.strip() for token in re.split(r"[,;、]", match.group(1)) if token.strip()]
+        if tokens and all(_is_prose_year_citation_token(tok) for tok in tokens):
+            return match.group(0)
         count += sum(
-            token.strip().isdigit()
-            for token in re.split(r"[,;、]", match.group(1))
+            tok.isdigit() and int(tok) > 0 and not _is_prose_year_citation_token(tok)
+            for tok in tokens
         )
         return match.group(0)
 
@@ -870,6 +1053,8 @@ def _finalize_answer_citations(
             if number == 0:
                 return match.group(0)
             if number not in traceable:
+                if _is_prose_year_citation_token(token):
+                    return match.group(0)
                 return ""
             if number not in used:
                 used.append(number)
@@ -882,6 +1067,9 @@ def _finalize_answer_citations(
             numbers = [int(item) for item in raw_items]
             if any(num == 0 for num in numbers):
                 # Citations are 1-indexed; brackets containing 0 (e.g. [0, 1], [0, 100]) are math/index notation.
+                return match.group(0)
+            if all(_is_prose_year_citation_token(item) and int(item) not in traceable for item in raw_items):
+                # Exempt 4-digit prose years like [2025, 2026] matching openai.py:_is_zero_math_bracket.
                 return match.group(0)
             kept_nums: list[str] = []
             for num in numbers:
@@ -1633,8 +1821,8 @@ def _enabled_tool_names(agent, *, has_sources: bool = False, knowledge_only: boo
     persona = agent.persona or {}
     names = persona.get("tools")
     configured = [name for name in names if isinstance(name, str)] if isinstance(names, list) else []
-    # Tìm kiếm là năng lực cơ bản được cung cấp khi gắn nguồn dữ liệu; không phụ thuộc vào việc persona có tình cờ lưu trường tools hay không.
-    knowledge_tools = _KNOWLEDGE_TOOLS if has_sources or getattr(agent, "is_default", False) else []
+    # Chỉ gắn bộ công cụ kho tri thức khi dự án/lượt hỏi thực sự có nguồn tài liệu khả dụng.
+    knowledge_tools = list(_KNOWLEDGE_TOOLS) if has_sources else []
     if knowledge_only:
         # Keep local, read-only system utilities available while excluding
         # configured/MCP tools and model-knowledge fallbacks.
@@ -2408,6 +2596,7 @@ async def _stream_tier2_ooda_run(
             evidence_by_n=ev_by_n,
             evidence_meta_by_n=ev_meta_by_n,
             session_evidence_by_ref=sess_ev,
+            structured_meta_by_n=verifier_meta_by_n,
             expand_unit_callback=_expand_cb if host_context.unit_alias_map else None,
             search_more_callback=_search_cb if sources else None,
         )
@@ -2824,6 +3013,7 @@ async def generate_stream(
                 pending=pending_prop,
                 cap=run_capability,
                 ipc_client=op_ipc,
+                llm=llm,
             )
             trace.append(
                 {
@@ -2952,19 +3142,34 @@ async def generate_stream(
     is_time_only_pre = flags.needs_time and not flags.needs_retrieval
     # Smart Grounding: when the project has uploaded sources and the query needs retrieval
     # or project/session memory (not chitchat/math/time-only/offline-web-only), never strip
-    # search_context merely because the router labeled question_scope="general".
+    # search_context merely because the router labeled question_scope="general". Keep
+    # question_scope="application" intact whenever the operational plane is available!
     if (
         bool(sources)
-        and question_scope in {"general", "application"}
         and not is_instant_chat
         and not flags.is_pure_math_or_transform
         and not is_time_only_pre
         and (
-            route_mem_scope in {"project_documents", "hybrid_both", "session_history", "full_session_audit"}
-            or (question_scope == "general" and flags.needs_retrieval)
+            (
+                question_scope == "general"
+                and (
+                    route_mem_scope in {"project_documents", "hybrid_both", "session_history", "full_session_audit"}
+                    or flags.needs_retrieval
+                )
+            )
+            or (
+                question_scope == "application"
+                and not operational_available
+                and route_mem_scope in {"project_documents", "hybrid_both", "session_history", "full_session_audit"}
+            )
         )
     ):
         question_scope = "project"
+
+    plan_route_decision = {
+        **dict(plan_route_decision),
+        "question_scope": question_scope,
+    }
 
     local_evidence_required = (
         local_evidence_required
@@ -3035,12 +3240,14 @@ async def generate_stream(
                 names = []
                 host_tools = []
 
+            channel_prof = getattr(plan, "channel_profile", None)
             if attach_operational_tools and op_catalog is not None and op_ipc is not None and op_sandbox is not None:
                 host_tools.append(
                     ExecuteCodeTool(
                         catalog=op_catalog,
                         ipc_client=op_ipc,
                         sandbox_runner=op_sandbox,
+                        allow_personal=(channel_prof != "meeting_voice"),
                     )
                 )
                 host_tools.append(SearchToolsTool(catalog=op_catalog))
@@ -3170,13 +3377,12 @@ async def generate_stream(
                     )
             if committed_proposal_note is not None:
                 scene_notes.append(committed_proposal_note)
-            channel_prof = getattr(plan, "channel_profile", None)
             if attach_operational_tools and op_catalog is not None:
                 matched_specs = op_catalog.select_planning_signatures(
                     plan.query,
                     project_scoped=bool(operational_project_id),
                     allow_personal=(channel_prof != "meeting_voice"),
-                    limit=10,
+                    limit=None,
                 )
                 sig_lines = "\n".join(op_catalog.render_tool_signature(s) for s in matched_specs)
                 proj_hint = (
@@ -3203,8 +3409,9 @@ async def generate_stream(
                     "- Chỉ chạy thêm Vòng 2..3 khi phát hiện khoảng trống thông tin hoặc bất thường thực sự cần đọc sâu hơn để trả lời chính xác câu hỏi; tránh kéo thừa dữ liệu ngoài yêu cầu.\n"
                     "3) TRẢ LỜI ĐÚNG TRỌNG TÂM & TRÍCH DẪN CHÍNH XÁC:\n"
                     "- Trả lời thẳng vào đúng điều người dùng hỏi — không tự biến câu hỏi tìm hiểu dự án thành báo cáo quản trị task/sprint khi không được yêu cầu.\n"
+                    "- Mọi thay đổi dữ liệu (tạo/sửa/chuyển trạng thái/bình luận/ghi chú/báo cáo) chỉ có hiệu lực sau khi đã gọi `execute_code` và nhận kết quả thực thi; nếu chưa gọi công cụ thì tuyệt đối không được tuyên bố đã tạo hoặc cập nhật xong.\n"
                     "- Gắn đúng số hiệu `[R#]` tương ứng với từng lệnh `call_tool` đã cung cấp dữ kiện đó (không gán nhầm `[R1]` cho dữ liệu từ `[R2]`/`[R5]`), và gắn `[1]`, `[2]` cho trích dẫn từ kho tài liệu.\n"
-                    + (f"[Core & matched operational tool signatures]\n{sig_lines}" if sig_lines else "")
+                    + (f"[Operational tool signatures]\n{sig_lines}" if sig_lines else "")
                 )
             if plan_session_citations:
                 scene_notes.append(
@@ -3263,7 +3470,19 @@ async def generate_stream(
                 and not session_grounded_scope
                 and initial_tool_choice != "none"
                 and not is_time_only
-            ) or (question_scope == "application" and attach_operational_tools)
+            ) or (
+                attach_operational_tools
+                and (
+                    question_scope == "application"
+                    or coarse_intent == "COMMAND"
+                    or (
+                        not sources
+                        and not session_grounded_scope
+                        and initial_tool_choice != "none"
+                        and not is_time_only
+                    )
+                )
+            )
             empty_response = str((agent.persona or {}).get("empty_response") or "").strip()
 
             from sag_api.services.cognitive_router import (
@@ -3282,20 +3501,21 @@ async def generate_stream(
             active_cognitive_tier: str = cognitive_plan.tier
             thinking_budget = resolve_cognitive_thinking_budget(channel_prof)
             initial_enable_thinking = bool(
-                cognitive_plan.tier == "tier2_deep_ooda"
+                cognitive_plan.tier != "tier0_instant"
                 and cognitive_plan.enable_bounded_thinking
                 and thinking_budget > 0
             )
-            gear2_max_turns = min(
-                max(1, int(getattr(settings, "agent_max_steps", AGENT_MAX_STEPS))),
-                max(1, int(getattr(settings, "cognitive_gear2_max_turns", 4))),
+            base_max_turns = max(1, int(getattr(settings, "agent_max_steps", AGENT_MAX_STEPS)))
+            gear2_max_turns = max(
+                base_max_turns,
+                max(1, int(getattr(settings, "cognitive_gear2_max_turns", 8))),
             )
             if cognitive_plan.tier == "tier2_deep_ooda":
                 if isinstance(initial_tool_choice, Mapping):
                     initial_tool_choice = "required"
                 max_turns = gear2_max_turns
             else:
-                max_turns = max(1, int(getattr(settings, "agent_max_steps", AGENT_MAX_STEPS)))
+                max_turns = base_max_turns
             effective_window = settings.effective_llm_context_window
             effective_reserved_output_tokens = (
                 min(max(1, int(max_tokens)), int(effective_window))
@@ -3314,7 +3534,17 @@ async def generate_stream(
                 ):
                     active_cognitive_tier = "tier2_deep_ooda"
                     if _runtime_context is not None:
-                        _runtime_context.metadata["max_turns"] = gear2_max_turns
+                        current_cap = _runtime_context.metadata.get("max_turns")
+                        effective_current = (
+                            int(current_cap)
+                            if isinstance(current_cap, int)
+                            and not isinstance(current_cap, bool)
+                            and current_cap >= 1
+                            else max_turns
+                        )
+                        _runtime_context.metadata["max_turns"] = max(
+                            effective_current, gear2_max_turns
+                        )
                         _runtime_context.metadata["cap_includes_final_turn"] = True
                         if thinking_budget > 0:
                             _runtime_context.metadata["enable_thinking"] = True
@@ -3610,17 +3840,14 @@ async def generate_stream(
                     ):
                         progressive_allowed = bool(
                             getattr(settings, "streaming_progressive_enabled", False)
-                            or (
-                                getattr(settings, "cognitive_stream_verified_mode", "")
-                                == "progressive_then_verify"
-                                and (
-                                    host_context.search_context_called
-                                    or host_context.knowledge_tool_called
-                                    or host_context.operational_tool_called
-                                )
-                                and not session_grounded_scope
-                                and not plan_session_citations
+                            and getattr(
+                                settings,
+                                "cognitive_stream_verified_mode",
+                                "progressive_then_verify",
                             )
+                            != "buffered_with_progress"
+                            and not session_grounded_scope
+                            and not plan_session_citations
                         )
                         if not progressive_allowed:
                             # Legacy/pre-retrieval/session-ACL buffered mode: hold deltas until RUN_COMPLETED.
@@ -3797,6 +4024,7 @@ async def generate_stream(
                         local_grounding_required
                         or session_grounded_scope
                         or host_context.search_context_called
+                        or host_context.knowledge_tool_called
                         or host_context.operational_tool_called
                     )
                     mapped_citation_count = sum(
@@ -3813,11 +4041,15 @@ async def generate_stream(
                         host_context.pending_proposal is not None and canonical_answer
                     )
                     # If the model wrote a substantive answer over retrieved citations
-                    # but omitted [n] brackets entirely (not hallucinated out-of-range markers),
-                    # run 1 strict attribution pass before deciding no_answer.
+                    # but omitted [n]/[R#] brackets (or wrote stray doc brackets like [1]
+                    # instead of [R1] when operational evidence exists), run 1 strict
+                    # attribution pass before deciding no_answer.
                     if (
                         requires_grounded_answer
-                        and initial_citation_marker_count == 0
+                        and (
+                            initial_citation_marker_count == 0
+                            or bool(host_context.operational_evidence)
+                        )
                         and not has_internal_claim
                         and not has_session_grounding
                         and not has_operational_claim
@@ -4097,12 +4329,39 @@ async def generate_stream(
                         pure_operational = bool(
                             op_ev_by_ref and not ev_by_n and not sess_ev_by_ref
                         )
+
+                        def _build_combined_op_corpus(
+                            doc_ev: Mapping[int, str],
+                            doc_meta: Mapping[int, str],
+                            sess_ev: Mapping[str, str],
+                            op_ev: Mapping[str, str],
+                        ) -> dict[str, str]:
+                            corpus_map = dict(op_ev)
+                            non_op_blob = "\n".join(
+                                part
+                                for part in (
+                                    *doc_ev.values(),
+                                    *doc_meta.values(),
+                                    *sess_ev.values(),
+                                )
+                                if part
+                            )
+                            if non_op_blob:
+                                corpus_map["_HYBRID_CITED_DOCS"] = non_op_blob
+                            return corpus_map
+
                         op_nums_ok = True
                         op_bad_nums: tuple[str, ...] = ()
                         if op_ev_by_ref:
                             op_nums_ok, op_bad_nums = verify_operational_numeric_claims(
                                 answer=canonical_answer,
-                                operational_evidence_by_ref=op_ev_by_ref,
+                                operational_evidence_by_ref=(
+                                    op_ev_by_ref
+                                    if pure_operational
+                                    else _build_combined_op_corpus(
+                                        ev_by_n, ev_meta_by_n, sess_ev_by_ref, op_ev_by_ref
+                                    )
+                                ),
                                 query=plan.query,
                                 check_all_sentences=pure_operational,
                             )
@@ -4229,24 +4488,26 @@ async def generate_stream(
                                         "reason": no_answer_reason,
                                         "replaced": bool(streamed_grounded_deltas),
                                     }
-                        elif not op_nums_ok and op_ev_by_ref:
-                            canonical_answer = empty_response or _meeting_or_default_no_answer_text(
-                                query=plan.query,
-                                channel_profile=plan.channel_profile,
-                            )
-                            internal_citations = []
-                            external_citations = []
-                            used_session_citations = []
-                            used_operational_citations = []
-                            answer_status = "no_answer"
-                            no_answer_reason = f"fabricated_operational_number:{'-'.join(op_bad_nums)}"
-                            verification_meta = {
-                                "status": "rejected",
-                                "verified": False,
-                                "degraded": False,
-                                "reason": no_answer_reason,
-                                "replaced": bool(streamed_grounded_deltas),
-                            }
+                        elif not ev_by_n and not sess_ev_by_ref and not op_ev_by_ref:
+                            if web_fallback_permitted:
+                                verification_meta = {
+                                    "status": "unverified_web",
+                                    "verified": False,
+                                    "degraded": False,
+                                    "reason": "web_fallback_not_locally_audited",
+                                    "replaced": bool(
+                                        streamed_grounded_deltas
+                                        and "".join(emitted_delta_parts) != canonical_answer
+                                    ),
+                                }
+                            else:
+                                verification_meta = {
+                                    "status": "rejected",
+                                    "verified": False,
+                                    "degraded": False,
+                                    "reason": "no_local_evidence_audited",
+                                    "replaced": bool(streamed_grounded_deltas),
+                                }
                         else:
                             hybrid_fast_passed = False
                             if (
@@ -4263,9 +4524,10 @@ async def generate_stream(
                                     query=plan.query,
                                 )
                                 has_conflict_meta = any(
-                                    any(
-                                        marker in str(ev_meta_by_n.get(n) or "").lower()
-                                        for marker in ("active_conflict", "superseded", "xung đột", "bản cũ")
+                                    has_risky_evidence_metadata(
+                                        verifier_meta_by_n[n]
+                                        if n in verifier_meta_by_n and verifier_meta_by_n[n] is not None
+                                        else ev_meta_by_n.get(n)
                                     )
                                     for n in hyb_pre.valid_citation_numbers
                                 )
@@ -4287,6 +4549,7 @@ async def generate_stream(
                                         answer=canonical_answer,
                                         evidence_by_n=ev_by_n,
                                         evidence_meta_by_n=ev_meta_by_n,
+                                        structured_meta_by_n=verifier_meta_by_n,
                                         session_evidence_by_ref=sess_ev_by_ref,
                                         search_context_called=(
                                             host_context.search_context_called
@@ -4320,6 +4583,7 @@ async def generate_stream(
                                     evidence_meta_by_n=ev_meta_by_n,
                                     session_evidence_by_ref=sess_ev_by_ref,
                                     operational_evidence_by_ref=op_ev_by_ref,
+                                    structured_meta_by_n=verifier_meta_by_n,
                                     expand_unit_callback=_expand_for_repair if host_context.unit_alias_map else None,
                                     search_more_callback=_search_more_for_repair if host_context.sources else None,
                                 )
@@ -4362,30 +4626,6 @@ async def generate_stream(
                                             sanitized_op_output,
                                             citations,
                                         )
-                                        if op_ev_by_ref and used_operational_citations:
-                                            rep_ok, rep_bad = verify_operational_numeric_claims(
-                                                answer=canonical_answer,
-                                                operational_evidence_by_ref=op_ev_by_ref,
-                                                query=plan.query,
-                                            )
-                                            if not rep_ok:
-                                                canonical_answer = empty_response or _meeting_or_default_no_answer_text(
-                                                    query=plan.query,
-                                                    channel_profile=plan.channel_profile,
-                                                )
-                                                internal_citations = []
-                                                external_citations = []
-                                                used_session_citations = []
-                                                used_operational_citations = []
-                                                answer_status = "no_answer"
-                                                no_answer_reason = f"fabricated_operational_number:{'-'.join(rep_bad)}"
-                                                verification_meta = {
-                                                    "status": "rejected",
-                                                    "verified": False,
-                                                    "degraded": False,
-                                                    "reason": no_answer_reason,
-                                                    "replaced": bool(streamed_grounded_deltas),
-                                                }
                                         mapped_citation_count = sum(
                                             citation.get("claim_level") == "claim"
                                             for citation in internal_citations
@@ -4404,28 +4644,75 @@ async def generate_stream(
                                                 },
                                             }
                                         )
-                                    if repair_out.degraded:
-                                        verification_meta = {
-                                            "status": "degraded_fallback",
-                                            "verified": False,
-                                            "degraded": True,
-                                            "reason": repair_out.degraded_reason or "entailment_verifier_failed",
-                                            "replaced": bool(
-                                                streamed_grounded_deltas
-                                                and "".join(emitted_delta_parts) != canonical_answer
+                                    if (
+                                        op_ev_by_ref
+                                        and used_operational_citations
+                                        and (repair_out.repaired or not op_nums_ok)
+                                    ):
+                                        post_doc_ev = dict(ev_by_n)
+                                        for cit in internal_citations:
+                                            if cit.get("claim_level") != "claim":
+                                                continue
+                                            n_c = cit.get("n")
+                                            if isinstance(n_c, int) and not isinstance(n_c, bool) and n_c not in post_doc_ev:
+                                                txt_c = str(
+                                                    verifier_content_by_n.get(n_c)
+                                                    or cit.get("snippet")
+                                                    or ""
+                                                ).strip()
+                                                if txt_c:
+                                                    post_doc_ev[n_c] = txt_c
+                                        rep_ok, rep_bad = verify_operational_numeric_claims(
+                                            answer=canonical_answer,
+                                            operational_evidence_by_ref=_build_combined_op_corpus(
+                                                post_doc_ev,
+                                                ev_meta_by_n,
+                                                sess_ev_by_ref,
+                                                op_ev_by_ref,
                                             ),
-                                        }
-                                    else:
-                                        verification_meta = {
-                                            "status": "verified",
-                                            "verified": True,
-                                            "degraded": False,
-                                            "reason": None,
-                                            "replaced": bool(
-                                                streamed_grounded_deltas
-                                                and "".join(emitted_delta_parts) != canonical_answer
-                                            ),
-                                        }
+                                            query=plan.query,
+                                        )
+                                        if not rep_ok:
+                                            canonical_answer = empty_response or _meeting_or_default_no_answer_text(
+                                                query=plan.query,
+                                                channel_profile=plan.channel_profile,
+                                            )
+                                            internal_citations = []
+                                            external_citations = []
+                                            used_session_citations = []
+                                            used_operational_citations = []
+                                            answer_status = "no_answer"
+                                            no_answer_reason = f"fabricated_operational_number:{'-'.join(rep_bad)}"
+                                            verification_meta = {
+                                                "status": "rejected",
+                                                "verified": False,
+                                                "degraded": False,
+                                                "reason": no_answer_reason,
+                                                "replaced": bool(streamed_grounded_deltas),
+                                            }
+                                    if answer_status == "answered":
+                                        if repair_out.degraded:
+                                            verification_meta = {
+                                                "status": "degraded_fallback",
+                                                "verified": False,
+                                                "degraded": True,
+                                                "reason": repair_out.degraded_reason or "entailment_verifier_failed",
+                                                "replaced": bool(
+                                                    streamed_grounded_deltas
+                                                    and "".join(emitted_delta_parts) != canonical_answer
+                                                ),
+                                            }
+                                        else:
+                                            verification_meta = {
+                                                "status": "verified",
+                                                "verified": True,
+                                                "degraded": False,
+                                                "reason": None,
+                                                "replaced": bool(
+                                                    streamed_grounded_deltas
+                                                    and "".join(emitted_delta_parts) != canonical_answer
+                                                ),
+                                            }
                     if evidence_capture is not None:
                         evidence_capture.record_generation_verdict(
                             answer_status=answer_status,

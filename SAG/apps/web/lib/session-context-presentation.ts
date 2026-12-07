@@ -59,7 +59,8 @@ export interface ParsedSessionContextStep {
 
 export type ParsedCitationToken =
   | { kind: "doc"; number: string }
-  | { kind: "session"; ref: string };
+  | { kind: "session"; ref: string }
+  | { kind: "operational"; ref: string };
 
 export interface ParsedCitationBracket {
   start: number;
@@ -189,12 +190,14 @@ function normalizeRejectedCandidate(raw: unknown): RejectedCandidateTrace | null
   if (!item) return null;
   const turnId = safeString(item.turn_id).trim();
   if (!turnId) return null;
+  const supersededByTurnId = safeString(item.superseded_by_turn_id).trim() || null;
   return {
     turn_id: turnId,
     turn_ordinal: safeNonNegativeInt(item.turn_ordinal, 0),
     raw_score: Math.max(0, safeFiniteNumber(item.raw_score, 0)),
     epistemic_status: normalizeEpistemicStatus(item.epistemic_status),
     reason_code: safeString(item.reason_code, "LOW_MARGINAL_UTILITY").trim() || "LOW_MARGINAL_UTILITY",
+    ...(supersededByTurnId ? { superseded_by_turn_id: supersededByTurnId } : {}),
     detail: safeString(item.detail).trim(),
   };
 }
@@ -252,6 +255,9 @@ export function normalizeBackendSessionCitation(
   return {
     ...(typeof item.kind === "string" && item.kind.trim()
       ? { kind: item.kind.trim() }
+      : {}),
+    ...(typeof item.closure_reason === "string" && item.closure_reason.trim()
+      ? { closure_reason: item.closure_reason.trim() }
       : {}),
     ref: canonicalRef,
     primary_message_id: primaryMessageId,
@@ -331,10 +337,10 @@ export function normalizeSessionContextAudit(
 
   return {
     mode,
-    ablation: safeString(data.ablation, "V5_ecce_full").trim() || "V5_ecce_full",
+    ablation: safeString(data.ablation).trim(),
     memory_scope: safeString(data.memory_scope, "session_history").trim() || "session_history",
     temporal_mode: safeString(data.temporal_mode, "current_effective").trim() || "current_effective",
-    router_model: safeString(data.router_model, "deterministic").trim() || "deterministic",
+    router_model: safeString(data.router_model).trim(),
     router_fallback_used: Boolean(data.router_fallback_used),
     total_indexed_turns: safeNonNegativeInt(data.total_indexed_turns, 0),
     episode_count: safeNonNegativeInt(data.episode_count, 0),
@@ -412,19 +418,29 @@ export function cleanTurnExcerpt(text: string, maxChars = 220): string {
     : normalized;
 }
 
+const MAX_DOC_CITATION_NUMBER = 999;
+
 const CITATION_BRACKET_RE =
-  /\[(\s*(?:[1-9]\d*|S[1-9]\d*)(?:\s*[,;、]\s*(?:[1-9]\d*|S[1-9]\d*))*)\s*\](?!\()/g;
+  /\[(\s*(?:[1-9]\d*|[SR][1-9]\d*)(?:\s*[,;、]\s*(?:[1-9]\d*|[SR][1-9]\d*))*)\s*\](?!\(|:\s*(?:https?:|mailto:))/gi;
 
 /**
- * Shared parser for single (`[1]`, `[S1]`) and compound (`[1, 2]`, `[S1, S2]`, `[1, S1]`)
- * bracketed citation groups in prose text. Ignores Markdown inline links `[1](https://...)`.
+ * Shared parser for single (`[1]`, `[S1]`, `[R1]`, case-insensitive `[s1]`, `[r1]`)
+ * and compound (`[1, 2]`, `[S1, S2]`, `[1, S1]`, `[1, r2]`) bracketed citation groups
+ * in prose text. Ignores Markdown inline links `[1](https://...)`, reference
+ * definitions `[1]: https://...`, array/index accesses like `items[1]`, and 4-digit
+ * prose years like `[2026]`.
  */
 export function parseCitationBrackets(text: string): ParsedCitationBracket[] {
   if (!text) return [];
   const results: ParsedCitationBracket[] = [];
-  const re = new RegExp(CITATION_BRACKET_RE.source, "g");
+  const re = new RegExp(CITATION_BRACKET_RE.source, CITATION_BRACKET_RE.flags);
   let match: RegExpExecArray | null;
   while ((match = re.exec(text))) {
+    // Do not treat identifier indexing (e.g. `items[1]`, `arr[R1]`) as prose citations.
+    if (match.index > 0 && /[A-Za-z0-9_$]/.test(text[match.index - 1])) {
+      continue;
+    }
+
     const inner = match[1] ?? "";
     const parts = inner
       .split(/[,;、]/)
@@ -435,10 +451,17 @@ export function parseCitationBrackets(text: string): ParsedCitationBracket[] {
     const tokens: ParsedCitationToken[] = [];
     let allMalformedFree = true;
     for (const part of parts) {
-      if (/^S[1-9]\d*$/.test(part)) {
+      if (/^[Ss][1-9]\d*$/.test(part)) {
         tokens.push({ kind: "session", ref: `S${Number.parseInt(part.slice(1), 10)}` });
+      } else if (/^[Rr][1-9]\d*$/.test(part)) {
+        tokens.push({ kind: "operational", ref: `R${Number.parseInt(part.slice(1), 10)}` });
       } else if (/^[1-9]\d*$/.test(part)) {
-        tokens.push({ kind: "doc", number: String(Number.parseInt(part, 10)) });
+        const parsedNum = Number.parseInt(part, 10);
+        if (parsedNum > MAX_DOC_CITATION_NUMBER) {
+          allMalformedFree = false;
+          break;
+        }
+        tokens.push({ kind: "doc", number: String(parsedNum) });
       } else {
         allMalformedFree = false;
         break;
@@ -456,26 +479,170 @@ export function parseCitationBrackets(text: string): ParsedCitationBracket[] {
   return results;
 }
 
+export interface MatchedCodeFence {
+  marker: string;
+  afterMarker: number;
+  validOpening: boolean;
+  validClosingTail: boolean;
+}
+
+export interface InlineBacktickScanner {
+  /**
+   * Given an opening backtick run `[openStart, openStart + runLength)` outside a
+   * fenced code block, return the exclusive end offset (`closingStart + runLength`)
+   * of its matching CommonMark §6.1 closing backtick run within the same paragraph,
+   * or `-1` if unclosed in this paragraph (literal prose backticks).
+   */
+  findClosingEnd(openStart: number, runLength: number): number;
+}
+
+export function stripLineCr(text: string, start: number, end: number): number {
+  return end > start && text[end - 1] === "\r" ? end - 1 : end;
+}
+
+function isOnlySpacesOrTabs(text: string, start: number, end: number): boolean {
+  for (let i = start; i < end; i++) {
+    const ch = text[i];
+    if (ch !== " " && ch !== "\t") return false;
+  }
+  return true;
+}
+
+function hasCharInRange(text: string, ch: string, start: number, end: number): boolean {
+  const idx = text.indexOf(ch, start);
+  return idx !== -1 && idx < end;
+}
+
+/**
+ * CommonMark §4.5 fenced code block header/closer matcher (strictly O(line length)).
+ * Backtick opening fences cannot contain backticks in their info string; tilde fences may.
+ * Closing fences may only be followed by optional spaces or tabs before line end.
+ */
+export function matchCodeFenceLine(
+  text: string,
+  lineStart: number,
+  lineContentEnd: number,
+): MatchedCodeFence | null {
+  let pos = lineStart;
+  const maxIndent = Math.min(lineContentEnd, lineStart + 4);
+  while (pos < maxIndent && text[pos] === " ") pos++;
+  if (pos - lineStart > 3 || pos >= lineContentEnd) return null;
+
+  const ch = text[pos];
+  if (ch !== "`" && ch !== "~") return null;
+
+  const markerStart = pos;
+  while (pos < lineContentEnd && text[pos] === ch) pos++;
+  if (pos - markerStart < 3) return null;
+
+  const marker = text.slice(markerStart, pos);
+  const backtickInInfo = ch === "`" && hasCharInRange(text, "`", pos, lineContentEnd);
+
+  return {
+    marker,
+    afterMarker: pos,
+    validOpening: !backtickInInfo,
+    validClosingTail: isOnlySpacesOrTabs(text, pos, lineContentEnd),
+  };
+}
+
+function findInlineParagraphLimit(text: string, start: number): number {
+  const length = text.length;
+  const nlIdx = text.indexOf("\n", start);
+  if (nlIdx === -1) return length;
+  let linePos = nlIdx + 1;
+  while (linePos < length) {
+    const nextNl = text.indexOf("\n", linePos);
+    const rawEnd = nextNl === -1 ? length : nextNl;
+    const contentEnd = stripLineCr(text, linePos, rawEnd);
+    if (nextNl !== -1 && isOnlySpacesOrTabs(text, linePos, contentEnd)) {
+      return linePos;
+    }
+    const fence = matchCodeFenceLine(text, linePos, contentEnd);
+    if (fence && fence.validOpening) {
+      return linePos;
+    }
+    if (nextNl === -1) return length;
+    linePos = nextNl + 1;
+  }
+  return length;
+}
+
+function indexParagraphBacktickRuns(
+  text: string,
+  start: number,
+  limit: number,
+): Map<number, number[]> {
+  const runs = new Map<number, number[]>();
+  let pos = start;
+  while (pos < limit) {
+    const idx = text.indexOf("`", pos);
+    if (idx === -1 || idx >= limit) break;
+    let end = idx + 1;
+    while (end < limit && text[end] === "`") end++;
+    const runLen = end - idx;
+    const bucket = runs.get(runLen);
+    if (bucket) bucket.push(idx);
+    else runs.set(runLen, [idx]);
+    pos = end;
+  }
+  return runs;
+}
+
+/**
+ * Create a single-pass amortized-O(N) CommonMark §6.1 paragraph-bounded inline
+ * backtick matcher so unclosed backticks never swallow subsequent paragraphs.
+ */
+export function createInlineBacktickScanner(content: string): InlineBacktickScanner {
+  let paraLimit = -1;
+  let paraRuns = new Map<number, number[]>();
+  let paraCursors = new Map<number, number>();
+
+  return {
+    findClosingEnd(openStart: number, runLength: number): number {
+      const afterStart = openStart + runLength;
+      if (openStart >= paraLimit) {
+        paraLimit = findInlineParagraphLimit(content, afterStart);
+        paraRuns = indexParagraphBacktickRuns(content, afterStart, paraLimit);
+        paraCursors = new Map<number, number>();
+      }
+      const positions = paraRuns.get(runLength);
+      if (!positions || positions.length === 0) return -1;
+      let cursor = paraCursors.get(runLength) ?? 0;
+      while (cursor < positions.length && positions[cursor] < afterStart) {
+        cursor++;
+      }
+      if (cursor < positions.length) {
+        paraCursors.set(runLength, cursor + 1);
+        return positions[cursor] + runLength;
+      }
+      paraCursors.set(runLength, cursor);
+      return -1;
+    },
+  };
+}
+
 function stripMarkdownCodeForCitationScan(content: string): string {
   if (!content) return "";
   let codeFence: string | null = null;
-  let inlineCodeTicks = 0;
   let proseBuffer = "";
+  const inlineBackticks = createInlineBacktickScanner(content);
 
   for (let index = 0; index < content.length;) {
     const lineStart = index === 0 || content[index - 1] === "\n";
-    if (lineStart && inlineCodeTicks === 0) {
-      const fenceMatch = /^( {0,3})(`{3,}|~{3,})/.exec(content.slice(index));
-      if (fenceMatch) {
-        const marker = fenceMatch[2];
-        const newlineIndex = content.indexOf("\n", index);
-        const lineEnd = newlineIndex === -1 ? content.length : newlineIndex + 1;
-        const suffix = content.slice(index + fenceMatch[0].length, lineEnd).trim();
-        if (!codeFence) codeFence = marker;
-        else if (
-          codeFence[0] === marker[0]
-          && marker.length >= codeFence.length
-          && suffix === ""
+    if (lineStart) {
+      const newlineIndex = content.indexOf("\n", index);
+      const lineEnd = newlineIndex === -1 ? content.length : newlineIndex + 1;
+      const rawLineEnd = newlineIndex === -1 ? content.length : newlineIndex;
+      const lineContentEnd = stripLineCr(content, index, rawLineEnd);
+      const fence = matchCodeFenceLine(content, index, lineContentEnd);
+
+      if (codeFence) {
+        if (
+          fence
+          && codeFence[0] === fence.marker[0]
+          && fence.marker.length >= codeFence.length
+          && fence.validClosingTail
         ) {
           codeFence = null;
         }
@@ -483,23 +650,31 @@ function stripMarkdownCodeForCitationScan(content: string): string {
         index = lineEnd;
         continue;
       }
+
+      if (fence && fence.validOpening) {
+        codeFence = fence.marker;
+        proseBuffer += "\n";
+        index = lineEnd;
+        continue;
+      }
     }
 
-    if (!codeFence && content[index] === "`") {
+    if (content[index] === "`") {
       let runLength = 1;
       while (content[index + runLength] === "`") runLength++;
-      if (inlineCodeTicks === 0) inlineCodeTicks = runLength;
-      else if (inlineCodeTicks === runLength) inlineCodeTicks = 0;
-      proseBuffer += " ";
+      const closingEnd = inlineBackticks.findClosingEnd(index, runLength);
+      if (closingEnd !== -1) {
+        proseBuffer += hasCharInRange(content, "\n", index, closingEnd) ? "\n" : " ";
+        index = closingEnd;
+        continue;
+      }
+      // Unclosed backtick run in this paragraph is literal prose (CommonMark §6.1).
+      proseBuffer += content.slice(index, index + runLength);
       index += runLength;
       continue;
     }
 
-    if (!codeFence && inlineCodeTicks === 0) {
-      proseBuffer += content[index];
-    } else if (content[index] === "\n") {
-      proseBuffer += "\n";
-    }
+    proseBuffer += content[index];
     index++;
   }
 
@@ -507,24 +682,28 @@ function stripMarkdownCodeForCitationScan(content: string): string {
 }
 
 /**
- * Extract both document (`1`, `2`) and session (`S1`, `S2`) citation markers referenced
- * in Markdown prose (single or compound `[1, 2]`, `[S1, S2]`, `[1, S1]`), ignoring
- * fenced code blocks, inline code, and Markdown links.
+ * Extract document (`1`, `2`), session (`S1`, `S2`), and operational (`R1`, `R2`)
+ * citation markers referenced in Markdown prose (single or compound `[1, 2]`,
+ * `[S1, S2]`, `[1, S1]`, `[1, R1]`), ignoring fenced code blocks, inline code,
+ * array indexing (`items[1]`), prose years (`[2026]`), and Markdown links.
  */
 export function extractAnswerCitationRefs(content: string): {
   docNumbers: Set<string>;
   sessionRefs: Set<string>;
+  operationalRefs: Set<string>;
 } {
   const docNumbers = new Set<string>();
   const sessionRefs = new Set<string>();
+  const operationalRefs = new Set<string>();
   const prose = stripMarkdownCodeForCitationScan(content);
   for (const bracket of parseCitationBrackets(prose)) {
     for (const token of bracket.tokens) {
       if (token.kind === "doc") docNumbers.add(token.number);
-      else sessionRefs.add(token.ref);
+      else if (token.kind === "session") sessionRefs.add(token.ref);
+      else operationalRefs.add(token.ref);
     }
   }
-  return { docNumbers, sessionRefs };
+  return { docNumbers, sessionRefs, operationalRefs };
 }
 
 /**
@@ -667,17 +846,28 @@ export function resolveSessionCitations({
         Number.isInteger(parsedNum) && parsedNum > 0
           ? parsedNum
           : citations.length + 1;
+      const explicitKind =
+        backendCit.kind === "short_verbatim"
+        || backendCit.kind === "recent_continuity"
+        || backendCit.kind === "evidence_group"
+          ? backendCit.kind
+          : null;
       const isShortVerbatim =
-        audit.selected_groups.length === 0
-        && (audit.view_weights.short_verbatim === 1 || audit.used_evidence_tokens === 0)
-        && backendCit.ref === "S1";
-      const kind: SessionCitation["kind"] = isShortVerbatim
-        ? "short_verbatim"
-        : "recent_continuity";
-      const closureReason = isShortVerbatim
-        ? "short_session_verbatim"
-        : "recent_continuity";
-      const tokenCost = isShortVerbatim
+        explicitKind !== null
+          ? explicitKind === "short_verbatim"
+          : audit.selected_groups.length === 0
+            && (audit.view_weights.short_verbatim === 1 || audit.used_evidence_tokens === 0)
+            && backendCit.ref === "S1";
+      const kind: SessionCitation["kind"] =
+        explicitKind ?? (isShortVerbatim ? "short_verbatim" : "recent_continuity");
+      const closureReason =
+        backendCit.closure_reason
+        || (kind === "short_verbatim"
+          ? "short_session_verbatim"
+          : kind === "evidence_group"
+            ? "direct_match"
+            : "recent_continuity");
+      const tokenCost = kind === "short_verbatim"
         ? audit.total_output_history_tokens
         : audit.used_recent_tokens;
       const turns = backendCit.message_ids.map((turnId, turnIdx) =>
@@ -776,6 +966,15 @@ const SUPERSEDED_BY_DETAIL_RE = /Superseded by confirmed turn ([A-Za-z0-9_-]+)/i
 export function extractSupersededByTurnId(detail: string): string | null {
   const match = SUPERSEDED_BY_DETAIL_RE.exec(detail);
   return match?.[1] ? match[1] : null;
+}
+
+/** Prefer backend-supplied structured `superseded_by_turn_id`, falling back to legacy detail parsing. */
+export function resolveSupersededByTurnId(
+  candidate: Pick<RejectedCandidateTrace, "superseded_by_turn_id" | "detail">,
+): string | null {
+  const structured = candidate.superseded_by_turn_id?.trim();
+  if (structured) return structured;
+  return extractSupersededByTurnId(candidate.detail);
 }
 
 const EPISTEMIC_LINEAGE_RANK: Record<EpistemicStatus, number> = {
@@ -917,7 +1116,7 @@ export function buildDecisionLineage({
       }
       if (rejected.reason_code === "SUPERSEDED_BY_NEWER_DECISION") {
         setTurnStatus(rejected.turn_id, "SUPERSEDED");
-        const newerTurnId = extractSupersededByTurnId(rejected.detail);
+        const newerTurnId = resolveSupersededByTurnId(rejected);
         if (newerTurnId && newerTurnId !== rejected.turn_id) {
           supersededNextByTurn.set(rejected.turn_id, newerTurnId);
           setTurnStatus(newerTurnId, "CONFIRMED");

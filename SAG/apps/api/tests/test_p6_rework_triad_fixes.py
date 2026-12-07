@@ -2687,15 +2687,16 @@ async def test_p6_rework_24_cluster_inner_ws_preservation_and_normalized_multitu
         return "".join(out_chunks)
 
     # CHAL-R12-1A: Cluster with inter-citation space between non-ws tokens keeps separating space
+    # (Preceding non-word punctuation/delimiters avoid identifier-attached brackets like items[1] per Wave 4A 12B-002.)
     for raw_c, expected_c in [
         ("First sentence.[99] [88]Second sentence.", "First sentence. Second sentence."),
-        ("Use[99] [88]`config.yaml`", "Use `config.yaml`"),
-        ("Range[99] [88][0, 1]", "Range [0, 1]"),
-        ("See[99] [88][1](https://example.com).", "See [1](https://example.com)."),
-        ("A[99] [88]B", "A B"),
-        ("A[99]\t[88]B", "A\tB"),
-        ("A[99] [S99]B", "A B"),
-        ("A[99] [88][77]B", "A B"),
+        ("Use:[99] [88]`config.yaml`", "Use: `config.yaml`"),
+        ("Range:[99] [88][0, 1]", "Range: [0, 1]"),
+        ("See:[99] [88][1](https://example.com).", "See: [1](https://example.com)."),
+        ("(A)[99] [88]B", "(A) B"),
+        ("(A)[99]\t[88]B", "(A)\tB"),
+        ("(A)[99] [S99]B", "(A) B"),
+        ("(A)[99] [88][77]B", "(A) B"),
     ]:
         for chunks in ([raw_c], list(raw_c)):
             out_c = await _run_events(
@@ -2739,16 +2740,16 @@ async def test_p6_rework_24_cluster_inner_ws_preservation_and_normalized_multitu
             SimpleNamespace(type=EventType.TOOL_STARTED.value, data={"payload": {"name": "web_search"}}),
             SimpleNamespace(
                 type=EventType.MESSAGE_DELTA.value,
-                data={"payload": {"delta": "Use[99] [88]`config.yaml`"}},
+                data={"payload": {"delta": "Use:[99] [88]`config.yaml`"}},
             ),
             SimpleNamespace(type=EventType.TOOL_FAILED.value, data={"payload": {"name": "get_time"}}),
             SimpleNamespace(
                 type=EventType.RUN_COMPLETED.value,
-                data={"payload": {"output": "Use `config.yaml`", "citations": [], "degraded": False}},
+                data={"payload": {"output": "Use: `config.yaml`", "citations": [], "degraded": False}},
             ),
         ]
     )
-    assert out_tf2 == "Step 1.\n\nUse `config.yaml`"
+    assert out_tf2 == "Step 1.\n\nUse: `config.yaml`"
 
     # CHAL-R12-2: Normalized 2-turn / 3-turn Case C prefix extensions must NOT duplicate Turn 2
     for t2_delta, canonical_out, expected_full in [

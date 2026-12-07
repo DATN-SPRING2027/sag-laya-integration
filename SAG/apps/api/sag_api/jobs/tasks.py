@@ -591,11 +591,15 @@ async def _process_document_unlocked(
                         run_id=run_id,
                     )
                 else:
-                    qdrant_url = getattr(settings, "sag_qdrant_url", "http://localhost:6333").rstrip("/")
-                    qdrant_headers = {}
-                    if getattr(settings, "sag_qdrant_api_key", None):
-                        qdrant_headers["api-key"] = settings.sag_qdrant_api_key
-                    async with httpx.AsyncClient(base_url=qdrant_url, headers=qdrant_headers, timeout=30.0) as qdrant_client:
+                    from sag_api.sag.qdrant_store import build_qdrant_http_client
+
+                    fallback_client = build_qdrant_http_client(
+                        settings,
+                        timeout=_reconcile_qdrant_timeout(),
+                    )
+                    if fallback_client is None:
+                        raise RuntimeError("Qdrant vector provider is not configured")
+                    async with fallback_client as qdrant_client:
                         search_units = await run_search_indexing_stage(
                             session,
                             project_id=ing_run.project_id,
@@ -1126,11 +1130,15 @@ async def _delete_qdrant_points_for_versions(
             )
         return
 
-    qdrant_url = getattr(settings, "sag_qdrant_url", "http://localhost:6333").rstrip("/")
-    qdrant_headers = {}
-    if getattr(settings, "sag_qdrant_api_key", None):
-        qdrant_headers["api-key"] = settings.sag_qdrant_api_key
-    async with httpx.AsyncClient(base_url=qdrant_url, headers=qdrant_headers, timeout=30.0) as qdrant_client:
+    from sag_api.sag.qdrant_store import build_qdrant_http_client
+
+    fallback_client = build_qdrant_http_client(
+        settings,
+        timeout=_reconcile_qdrant_timeout(),
+    )
+    if fallback_client is None:
+        return
+    async with fallback_client as qdrant_client:
         for pid in project_ids:
             await delete_document_points_from_qdrant(
                 qdrant_client,
@@ -1443,8 +1451,14 @@ async def _reprocess_document_task_unlocked(
     if document.storage_path and "storage_path" not in process_job_payload:
         process_job_payload["storage_path"] = document.storage_path
     if latest_ver and document.project_id:
+        from sag_api.services.search_index_service import resolve_required_tenant_id
+
         new_run_id = str(uuid.uuid4())
-        tenant_id = document.tenant_id or "tenant_default"
+        tenant_id = resolve_required_tenant_id(
+            document.tenant_id,
+            context="document reprocess",
+            project_id=document.project_id,
+        )
         idempotency_key = f"reprocess:{document.id}:{latest_ver.version_no}:{new_run_id[:8]}"
         payload_hash = latest_ver.file_hash or "reprocess"
         document.is_active = True
@@ -1463,7 +1477,7 @@ async def _reprocess_document_task_unlocked(
             current_stage="RECEIVE",
             status="QUEUED",
             attempt_count=1,
-            max_attempts=3,
+            max_attempts=max(1, int(getattr(settings, "job_max_attempts", 3) or 3)),
         )
         session.add(ing_run)
         await session.flush()
@@ -1781,7 +1795,10 @@ class _TimeoutBoundQdrantClient:
 
 
 def _reconcile_qdrant_timeout() -> httpx.Timeout:
-    timeout_sec = max(30.0, float(getattr(settings, "search_source_timeout", 30.0) or 30.0))
+    timeout_sec = max(
+        float(getattr(settings, "qdrant_timeout", 30.0) or 30.0),
+        float(getattr(settings, "search_source_timeout", 30.0) or 30.0),
+    )
     return httpx.Timeout(timeout_sec, connect=min(10.0, timeout_sec))
 
 
@@ -1808,14 +1825,13 @@ async def reconcile_search_index(
         base_client = await engine_manager.get_search_unit_qdrant_client()
         if base_client is not None:
             qdrant_client = _TimeoutBoundQdrantClient(base_client, reconcile_timeout)
-    elif settings.sag_vector_provider == "qdrant":
-        q_headers = {"api-key": settings.sag_qdrant_api_key} if settings.sag_qdrant_api_key else {}
-        qdrant_client = httpx.AsyncClient(
-            base_url=settings.sag_qdrant_url.rstrip("/"),
-            headers=q_headers,
-            timeout=reconcile_timeout,
-        )
-        should_close = True
+    else:
+        from sag_api.sag.qdrant_store import build_qdrant_http_client
+
+        fallback_client = build_qdrant_http_client(settings, timeout=reconcile_timeout)
+        if fallback_client is not None:
+            qdrant_client = fallback_client
+            should_close = True
 
     if qdrant_client is None:
         job.progress = 1.0
@@ -1992,14 +2008,13 @@ async def resolve_document_conflicts(
             base_client = await engine_manager.get_search_unit_qdrant_client()
             if base_client is not None:
                 resolved_qdrant = _TimeoutBoundQdrantClient(base_client, timeout)
-        elif settings.sag_vector_provider == "qdrant":
-            q_headers = {"api-key": settings.sag_qdrant_api_key} if settings.sag_qdrant_api_key else {}
-            resolved_qdrant = httpx.AsyncClient(
-                base_url=settings.sag_qdrant_url.rstrip("/"),
-                headers=q_headers,
-                timeout=timeout,
-            )
-            should_close_qdrant = True
+        else:
+            from sag_api.sag.qdrant_store import build_qdrant_http_client
+
+            fallback_client = build_qdrant_http_client(settings, timeout=timeout)
+            if fallback_client is not None:
+                resolved_qdrant = fallback_client
+                should_close_qdrant = True
 
     resolved_llm = llm_client if llm_client is not None else LLMClient(settings)
 

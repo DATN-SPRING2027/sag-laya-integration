@@ -7,6 +7,7 @@ import json
 import re
 import secrets
 import time
+import unicodedata
 from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import dataclass
@@ -185,41 +186,17 @@ async def require_meeting_javis_context(
 
 
 _MEETING_GREETING_RE = re.compile(
-    r"^(?:xin\s+chào|chào(?:\s+(?:bạn|javis|jarvis|em|anh|chị))?|hello|hi|hey|"
-    r"bạn\s+là\s+ai|who\s+are\s+you|cảm\s+ơn(?:\s+nhé|\s+bạn)?|thanks|thank\s+you)[.?!,\s]*$",
-    re.IGNORECASE,
-)
-_MEETING_SESSION_RECALL_RE = re.compile(
-    r"(?:\bnãy\s+giờ\b|\bvừa\s+(?:nói|bàn|trao\s+đổi|nhắc|thảo\s+luận)\b|"
-    r"\bai\s+vừa\b|\bwhat\s+did\s+\w+\s+just\s+say\b|\bwhat\s+were\s+we\s+discussing\b)",
-    re.IGNORECASE,
-)
-_MEETING_WRITE_CUE_RE = re.compile(
-    r"\b(?:tạo|thêm(?:\s+mới)?|cập\s+nhật|chỉnh\s+sửa|sửa\s+(?:lại|task|nhiệm\s+vụ)|"
-    r"chuyển\s+trạng\s+thái|đổi\s+(?:trạng\s+thái|ưu\s+tiên|priority|status)|giao\s+(?:cho|việc)|"
-    r"phân\s+công|duyệt|phê\s+duyệt|từ\s+chối|lưu\s+nháp|create|add|update|transition|"
-    r"assign|approve|reject|draft\s+a\s+new)\b",
-    re.IGNORECASE,
-)
-_MEETING_OPERATIONAL_ENTITY_RE = re.compile(
-    r"\b(?:task|tasks|bug|bugs|story|stories|epic|sprint|sprints|backlog|board|"
-    r"(?:công\s+|đầu\s+)?việc(?:\s+(?:nào|gì|gấp|mới|đang|cần|tồn|trễ|quá\s+hạn|chậm))?|có\s+việc|"
-    r"tiến\s+độ|tồn\s+đọng|quá\s+hạn|trễ(?:\s+hạn)?|chậm(?:\s+hạn)?|vướng|kẹt|bị\s+kẹt|"
-    r"chưa\s+xong|chưa\s+phân\s+công|ai\s+đang\s+làm|overdue|blocked|stuck|"
-    r"in[\s_-]?progress|todo|thành\s+viên|nhân\s+sự|member|members|leader|leaders|"
-    r"work[\s_-]?note|work[\s_-]?notes|ghi\s+chú|nhật\s+ký|work[\s_-]?report|work[\s_-]?reports|"
-    r"báo\s+cáo|thông\s+báo|notification|notifications|unread|handover|bàn\s+giao|"
-    r"tình\s+hình\s+dự\s+án|trong\s+dự\s+án|"
-    r"[A-Z]{2,8}-\d{1,5})\b",
-    re.IGNORECASE,
-)
-_MEETING_DOC_CUE_RE = re.compile(
-    r"\b(?:tài\s+liệu|văn\s+bản|quy\s+định|chính\s+sách|kiến\s+trúc|đặc\s+tả|"
-    r"hướng\s+dẫn|file|pdf|docx|markdown|adr|rfc|spec|specification|architecture|"
-    r"document|documents|runbook|policy)\b",
+    r"^(?:xin\s+chao|chao(?:\s+(?:ban|javis|jarvis|em|anh|chi))?|hello|hi|hey|"
+    r"ban\s+la\s+ai|who\s+are\s+you|cam\s+on(?:\s+nhe|\s+nha|\s+ban)?|thanks|thank\s+you)[.?!,\s]*$",
     re.IGNORECASE,
 )
 _CJK_OUTPUT_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _strip_vietnamese_accents(value: str) -> str:
+    lowered = value.lower().replace("đ", "d")
+    nfd = unicodedata.normalize("NFD", lowered)
+    return "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
 
 
 def _fast_meeting_route_decision(
@@ -227,7 +204,7 @@ def _fast_meeting_route_decision(
     *,
     has_session_context: bool,
 ) -> dict[str, Any]:
-    """Sub-millisecond deterministic meeting router avoiding external Kev-4b latency/failures."""
+    """Sub-millisecond deterministic meeting router keeping the unified hybrid cognitive plane open."""
     q = " ".join((query or "").strip().split())
     base_flags = {
         "needs_retrieval": True,
@@ -236,7 +213,7 @@ def _fast_meeting_route_decision(
         "is_pure_math_or_transform": False,
         "needs_clarification": False,
     }
-    if len(q) <= 48 and _MEETING_GREETING_RE.match(q):
+    if len(q) <= 48 and _MEETING_GREETING_RE.match(_strip_vietnamese_accents(q)):
         return {
             "coarse_intent": "CHAT",
             "question_scope": "general",
@@ -250,62 +227,86 @@ def _fast_meeting_route_decision(
             "reason_codes": ["MEETING_FAST_CHITCHAT"],
         }
 
-    has_write = bool(_MEETING_WRITE_CUE_RE.search(q))
-    has_op_entity = bool(_MEETING_OPERATIONAL_ENTITY_RE.search(q))
-    has_doc = bool(_MEETING_DOC_CUE_RE.search(q))
-    has_session_recall = has_session_context and bool(_MEETING_SESSION_RECALL_RE.search(q))
-
-    if has_session_recall and not has_op_entity and not has_write and not has_doc:
-        return {
-            "coarse_intent": "KNOWLEDGE",
-            "question_scope": "project",
-            "memory_scope": "session_history",
-            "temporal_mode": "current_effective",
-            "answer_shape": "fact_answer",
-            "retrieval_mode_hint": "auto",
-            "confidence": 0.90,
-            "is_chitchat": False,
-            "intent_flags": base_flags,
-            "reason_codes": ["MEETING_FAST_SESSION_RECALL"],
-        }
-
-    # Substantive meeting turns run on the unified workspace cognitive plane (`project` scope when
-    # documents or open-ended project context apply, `application` when pure command/entity action)
-    # so both `execute_code` and `search_context` remain available without brittle keyword blindfolds.
-    from sag_api.services.cognitive_router import _COMPLEX_QUERY_RE
-
-    is_deep_analytical = bool(_COMPLEX_QUERY_RE.search(q))
-    retrieval_hint = "multi_hop" if is_deep_analytical else "auto"
-    mem_scope = "hybrid_both" if has_session_context else "project_documents"
-
-    if has_doc or is_deep_analytical or not has_op_entity:
-        return {
-            "coarse_intent": "COMMAND" if has_write else "KNOWLEDGE",
-            "question_scope": "project",
-            "memory_scope": mem_scope,
-            "temporal_mode": "current_effective",
-            "answer_shape": "fact_answer",
-            "retrieval_mode_hint": retrieval_hint,
-            "confidence": 0.92,
-            "is_chitchat": False,
-            "intent_flags": base_flags,
-            "reason_codes": [
-                "MEETING_FAST_COGNITIVE_DEEP" if is_deep_analytical else "MEETING_FAST_HYBRID"
-            ],
-        }
-
+    # Route ALL substantive meeting turns cleanly to the unified hybrid workspace plane
+    # so BOTH `execute_code` (full read+write catalog) AND `search_context` remain available
+    # without brittle diacritic/keyword regex blindfolding.
     return {
-        "coarse_intent": "COMMAND" if has_write else "KNOWLEDGE",
-        "question_scope": "application",
-        "memory_scope": "hybrid_both" if has_session_context else "none",
+        "coarse_intent": "KNOWLEDGE",
+        "question_scope": "project",
+        "memory_scope": "hybrid_both" if has_session_context else "project_documents",
         "temporal_mode": "current_effective",
         "answer_shape": "fact_answer",
-        "retrieval_mode_hint": retrieval_hint,
-        "confidence": 0.94,
+        "retrieval_mode_hint": "auto",
+        "confidence": 0.92,
         "is_chitchat": False,
         "intent_flags": base_flags,
-        "reason_codes": ["MEETING_FAST_OPERATIONAL"],
+        "reason_codes": ["MEETING_FAST_HYBRID"],
     }
+
+
+async def _repair_unrequested_cjk_output(
+    text: str,
+    *,
+    target_lang: str,
+    llm: Any,
+) -> str:
+    """Rewrite unexpected CJK spans into the target language via real LLMClient methods."""
+    if target_lang == "zh" or not _CJK_OUTPUT_RE.search(text):
+        return text
+    lang_label = "natural Vietnamese (tiếng Việt)" if target_lang == "vi" else "natural English"
+    repair_messages = [
+        {
+            "role": "system",
+            "content": (
+                f"Rewrite the assistant reply strictly into {lang_label}. "
+                "Preserve ALL numbers, task keys, and bracketed citations like [R1], [1], [S1] verbatim. "
+                "Output zero Chinese/CJK characters and no extra commentary."
+            ),
+        },
+        {"role": "user", "content": text},
+    ]
+    complete_opts_fn = getattr(llm, "complete_with_options", None)
+    complete_fn = getattr(llm, "complete", None)
+    if callable(complete_opts_fn):
+        try:
+            repaired = await complete_opts_fn(
+                repair_messages,
+                temperature=0.1,
+                max_tokens=400,
+                enable_thinking=False,
+            )
+            if isinstance(repaired, str):
+                cleaned = repaired.strip()
+                if cleaned and not _CJK_OUTPUT_RE.search(cleaned):
+                    return cleaned
+            else:
+                log.warning(
+                    "meeting-javis CJK repair returned non-string (%s); falling back",
+                    type(repaired).__name__,
+                )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("meeting-javis CJK repair fallback: %s", exc)
+    elif callable(complete_fn):
+        try:
+            repaired = await complete_fn(
+                repair_messages,
+                temperature=0.1,
+                max_tokens=400,
+            )
+            if isinstance(repaired, str):
+                cleaned = repaired.strip()
+                if cleaned and not _CJK_OUTPUT_RE.search(cleaned):
+                    return cleaned
+            else:
+                log.warning(
+                    "meeting-javis CJK repair returned non-string (%s); falling back",
+                    type(repaired).__name__,
+                )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("meeting-javis CJK repair fallback: %s", exc)
+    else:
+        log.warning("meeting-javis CJK repair skipped: LLM client exposes neither complete_with_options nor complete")
+    return _CJK_OUTPUT_RE.sub("", text).strip() or text
 
 
 def _build_rolling_session_evidence(
@@ -444,34 +445,11 @@ async def ask_meeting_javis(
         }
 
     async def _repair_unrequested_cjk(text: str) -> str:
-        if target_lang == "zh" or not _CJK_OUTPUT_RE.search(text):
-            return text
-        chat_fn = getattr(llm, "chat", None)
-        if not callable(chat_fn):
-            return _CJK_OUTPUT_RE.sub("", text).strip() or text
-        lang_label = "natural Vietnamese (tiếng Việt)" if target_lang == "vi" else "natural English"
-        try:
-            repaired = await chat_fn(
-                [
-                    {
-                        "role": "system",
-                        "content": (
-                            f"Rewrite the assistant reply strictly into {lang_label}. "
-                            "Preserve ALL numbers, task keys, and bracketed citations like [R1], [1], [S1] verbatim. "
-                            "Output zero Chinese/CJK characters and no extra commentary."
-                        ),
-                    },
-                    {"role": "user", "content": text},
-                ],
-                temperature=0.1,
-                max_tokens=400,
-            )
-            cleaned = str(repaired or "").strip()
-            if cleaned and not _CJK_OUTPUT_RE.search(cleaned):
-                return cleaned
-        except Exception as exc:  # noqa: BLE001
-            log.warning("meeting-javis CJK repair fallback: %s", exc)
-        return _CJK_OUTPUT_RE.sub("", text).strip() or text
+        return await _repair_unrequested_cjk_output(
+            text,
+            target_lang=target_lang,
+            llm=llm,
+        )
 
     async def event_gen():
         last = None

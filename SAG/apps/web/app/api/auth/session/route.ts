@@ -7,6 +7,13 @@ const MAX_JWT_LENGTH = 8192;
 const DEFAULT_MAX_AGE_SECONDS = 60 * 60 * 24 * 7;
 const CONTINUUM_MAX_AGE_SECONDS = 15 * 60;
 
+function readPositiveIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
 function isValidJwt(token: unknown): token is string {
   return (
     typeof token === "string" &&
@@ -30,21 +37,48 @@ function resolveContinuumExchangeUrl(): string | null {
   if (!ssoUrl || !ssoUrl.trim()) {
     return null;
   }
-  return ssoUrl.trim().replace(/\/sag-login\/?$/, "/sag-exchange");
+  const trimmed = ssoUrl.trim();
+  const replaced = trimmed.replace(/\/sag-login\/?$/, "/sag-exchange");
+  if (replaced === trimmed) {
+    return null;
+  }
+  return replaced;
 }
 
-function isContinuumToken(token: string): boolean {
+function decodeJwtClaims(token: string): { authMode?: string; exp?: number } {
   try {
     const segment = token.split(".")[1];
-    if (!segment) return false;
+    if (!segment) return {};
     const encoded = segment.replace(/-/g, "+").replace(/_/g, "/");
     const claims = JSON.parse(
       Buffer.from(encoded.padEnd(Math.ceil(encoded.length / 4) * 4, "="), "base64").toString("utf8"),
-    ) as { auth_mode?: unknown };
-    return claims.auth_mode === "continuum";
+    ) as { auth_mode?: unknown; exp?: unknown };
+    return {
+      authMode: typeof claims.auth_mode === "string" ? claims.auth_mode : undefined,
+      exp: typeof claims.exp === "number" && Number.isFinite(claims.exp) ? claims.exp : undefined,
+    };
   } catch {
-    return false;
+    return {};
   }
+}
+
+function boundMaxAgeByToken(requestedMaxAge: number, token: string, forceContinuumCap = false): number {
+  const claims = decodeJwtClaims(token);
+  const continuumCap = readPositiveIntEnv(
+    "SAG_CONTINUUM_SESSION_MAX_AGE_SECONDS",
+    CONTINUUM_MAX_AGE_SECONDS,
+  );
+  let effective =
+    forceContinuumCap || claims.authMode === "continuum"
+      ? Math.min(requestedMaxAge, continuumCap)
+      : requestedMaxAge;
+  if (typeof claims.exp === "number") {
+    const remainingSeconds = Math.floor(claims.exp - Date.now() / 1000);
+    if (remainingSeconds > 0) {
+      effective = Math.min(effective, remainingSeconds);
+    }
+  }
+  return Math.max(1, effective);
 }
 
 export async function GET(req: NextRequest) {
@@ -78,11 +112,15 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Invalid request body" }, { status: 400 });
   }
 
+  const defaultMaxAge = readPositiveIntEnv(
+    "SAG_SESSION_MAX_AGE_SECONDS",
+    DEFAULT_MAX_AGE_SECONDS,
+  );
   let resolvedToken: string | null = null;
   let maxAge =
     typeof body.maxAgeSeconds === "number" && Number.isFinite(body.maxAgeSeconds) && body.maxAgeSeconds > 0
       ? Math.floor(body.maxAgeSeconds)
-      : DEFAULT_MAX_AGE_SECONDS;
+      : defaultMaxAge;
 
   if (typeof body.code === "string" && body.code.trim()) {
     const exchangeUrl = resolveContinuumExchangeUrl();
@@ -108,15 +146,13 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: "Invalid token returned by SSO exchange" }, { status: 502 });
       }
       resolvedToken = candidate;
-      maxAge = Math.min(maxAge, CONTINUUM_MAX_AGE_SECONDS);
+      maxAge = boundMaxAgeByToken(maxAge, resolvedToken, true);
     } catch {
       return NextResponse.json({ error: "SSO exchange service unavailable" }, { status: 502 });
     }
   } else if (isValidJwt(body.token)) {
     resolvedToken = body.token;
-    if (isContinuumToken(resolvedToken)) {
-      maxAge = Math.min(maxAge, CONTINUUM_MAX_AGE_SECONDS);
-    }
+    maxAge = boundMaxAgeByToken(maxAge, resolvedToken);
   } else {
     return NextResponse.json({ error: "Valid token or SSO code is required" }, { status: 400 });
   }

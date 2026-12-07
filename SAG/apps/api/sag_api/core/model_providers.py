@@ -47,14 +47,21 @@ class ModelProviderSpec:
         return value
 
 
+# Named quick-setup preset for 302.AI OpenAI-compatible gateway (opt-in preset,
+# never hidden inside the vendor-neutral OpenAI-compatible provider spec).
+PRESET_302_BASE_URL = "https://api.302ai.cn/v1"
+PRESET_302_LLM_MODEL = "qwen3.6-flash"
+PRESET_302_EMBEDDING_MODEL = "Qwen/Qwen3-Embedding-4B"
+PRESET_302_EMBEDDING_DIMENSIONS = 1024
+
 _PROVIDER_SPECS = (
     ModelProviderSpec(
         id="openai",
         display_name="OpenAI-compatible",
         protocol="openai_chat_completions",
         litellm_prefix="openai",
-        default_model="qwen3.6-flash",
-        default_base_url="https://api.302ai.cn/v1",
+        default_model="gpt-4o-mini",
+        default_base_url=None,
         default_context_window=128_000,
         default_temperature=0.3,
         temperature_configurable=True,
@@ -79,7 +86,7 @@ _PROVIDER_SPECS = (
         display_name="Google Gemini",
         protocol="gemini_generate_content",
         litellm_prefix="gemini",
-        default_model="gemini-3.5-flash",
+        default_model="gemini-2.5-flash",
         default_base_url=None,
         default_context_window=1_048_576,
         default_temperature=0.3,

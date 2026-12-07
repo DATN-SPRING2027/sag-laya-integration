@@ -13,11 +13,17 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from sag_api.core.config import Settings
+from sag_api.core.config import Settings, migrate_legacy_decision_config
 from sag_api.core.config import settings as _settings
 from sag_api.core.errors import ConfigurationError, ConflictError
 from sag_api.core.logging import get_logger
-from sag_api.core.model_providers import get_model_provider
+from sag_api.core.model_providers import (
+    PRESET_302_BASE_URL,
+    PRESET_302_EMBEDDING_DIMENSIONS,
+    PRESET_302_EMBEDDING_MODEL,
+    PRESET_302_LLM_MODEL,
+    get_model_provider,
+)
 from sag_api.db.models import Document, DocumentVersion, SearchUnit, Setting
 from sag_api.enums import SEARCH_STRATEGIES, normalize_search_strategy
 
@@ -36,6 +42,7 @@ _FIELDS = frozenset(
         "llm_temperature",
         "llm_max_tokens",
         "llm_context_window",
+        "llm_effective_context_window",
         "llm_timeout_ms",
         "llm_max_retries",
         "decision_provider",
@@ -68,7 +75,13 @@ _SECRET_FIELDS = frozenset(
     }
 )
 _NULLABLE_FIELDS = frozenset(
-    {"llm_base_url", "embedding_base_url", "embedding_dimensions", "mineru_base_url"}
+    {
+        "llm_base_url",
+        "llm_effective_context_window",
+        "embedding_base_url",
+        "embedding_dimensions",
+        "mineru_base_url",
+    }
 )
 _LOCKABLE_LLM_FIELDS = frozenset(
     {
@@ -79,6 +92,7 @@ _LOCKABLE_LLM_FIELDS = frozenset(
         "llm_temperature",
         "llm_max_tokens",
         "llm_context_window",
+        "llm_effective_context_window",
         "llm_timeout_ms",
         "llm_max_retries",
         "decision_provider",
@@ -91,18 +105,19 @@ _MODEL_CONFIG_SOURCES = {field: "default" for field in _FIELDS - _SECRET_FIELDS}
 _OPENAI_COMPATIBLE = get_model_provider("openai")
 _OFFICIAL_MINERU_BASE_URL = "https://mineru.net"
 
+# Explicit named preset for the 302.AI quick-setup endpoint (never implicit default).
 QUICK_SETUP_302 = {
     "llm_provider": _OPENAI_COMPATIBLE.id,
-    "llm_base_url": _OPENAI_COMPATIBLE.default_base_url,
-    "llm_model": _OPENAI_COMPATIBLE.default_model,
+    "llm_base_url": PRESET_302_BASE_URL,
+    "llm_model": PRESET_302_LLM_MODEL,
     "llm_temperature": _OPENAI_COMPATIBLE.default_temperature,
     "llm_max_tokens": 20_000,
     "llm_context_window": _OPENAI_COMPATIBLE.default_context_window,
     "llm_timeout_ms": 60_000,
     "llm_max_retries": 2,
-    "embedding_model": "Qwen/Qwen3-Embedding-4B",
-    "embedding_base_url": "https://api.302ai.cn/v1",
-    "embedding_dimensions": 1024,
+    "embedding_model": PRESET_302_EMBEDDING_MODEL,
+    "embedding_base_url": PRESET_302_BASE_URL,
+    "embedding_dimensions": PRESET_302_EMBEDDING_DIMENSIONS,
     "document_parser": "auto",
     "mineru_provider": "official",
     "mineru_base_url": _OFFICIAL_MINERU_BASE_URL,
@@ -118,8 +133,6 @@ QUICK_SETUP_302 = {
 _LEGACY_302_BASE_URLS = {
     "https://api.302.ai": "https://api.302ai.cn",
     "https://api.302.ai/v1": "https://api.302ai.cn/v1",
-    "https://api.siliconflow.cn": "https://api.siliconflow.com",
-    "https://api.siliconflow.cn/v1": "https://api.siliconflow.com/v1",
 }
 
 
@@ -192,17 +205,7 @@ async def _reject_incompatible_embedding_change(
 
 def _normalize_overrides(overrides: dict) -> dict:
     """清理持久化配置，确保已下线的 302 MinerU 或旧路由策略不会进入运行时。"""
-    normalized = dict(overrides)
-    decision_provider = normalized.get("decision_provider")
-    legacy_provider = (
-        decision_provider.strip().lower()
-        if isinstance(decision_provider, str) and decision_provider.strip().lower() in {"laya", "openrouter"}
-        else None
-    )
-    if legacy_provider:
-        normalized["decision_provider"] = "siliconflow"
-    if legacy_provider or normalized.get("decision_model") == "typesafe/jev-1.14":
-        normalized["decision_model"] = "Kev-4b"
+    normalized = migrate_legacy_decision_config(overrides)
     for obsolete_field in (
         "openrouter_api_key",
         "laya_model_path",
@@ -356,6 +359,8 @@ def effective_model_config() -> dict:
         "llm_temperature": _settings.llm_temperature,
         "llm_max_tokens": _settings.llm_max_tokens,
         "llm_context_window": _settings.llm_context_window,
+        "llm_effective_context_window": _settings.llm_effective_context_window,
+        "effective_llm_context_window": _settings.effective_llm_context_window,
         "llm_timeout_ms": _settings.llm_timeout_ms,
         "llm_max_retries": _settings.llm_max_retries,
         "llm_api_key_set": bool(_settings.llm_api_key),

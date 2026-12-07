@@ -57,6 +57,28 @@ def omit_stream_options_scope(enabled: bool = True) -> Iterator[None]:
 
 _COMPLETION_CALL_TYPES = {"completion", "acompletion"}
 _DEEPSEEK_V4_MODELS = {"deepseek-v4-flash", "deepseek-v4-pro"}
+_ENABLE_THINKING_BODY_FAMILIES = (
+    "qwen",
+    "qwq",
+    "deepseek",
+    "glm-4.5",
+    "glm-z1",
+    "glm-5",
+    "kimi-k2",
+    "kimi-thinking",
+    "minimax-m1",
+    "minimax-m2",
+)
+_NATIVE_THINKING_FAMILIES = (
+    "claude-3-7",
+    "claude-3.7",
+    "claude-sonnet-4",
+    "claude-opus-4",
+    "claude-haiku-4",
+    "claude-4",
+    "gemini-2.5",
+    "gemini-3",
+)
 
 
 @dataclass(frozen=True)
@@ -186,10 +208,18 @@ def _is_deepseek_v4(model: str) -> bool:
     return model_id in _DEEPSEEK_V4_MODELS
 
 
-def supports_interleaved_thinking(model: str) -> bool:
-    """Return True only for Qwen / DeepSeek model families that accept per-turn thinking overrides."""
+def _uses_enable_thinking_body(model: str) -> bool:
     lowered = (model or "").casefold()
-    return "qwen" in lowered or "deepseek" in lowered
+    return any(token in lowered for token in _ENABLE_THINKING_BODY_FAMILIES)
+
+
+def supports_interleaved_thinking(model: str) -> bool:
+    """Return True for thinking-capable model families that support interleaved reasoning overrides."""
+    lowered = (model or "").casefold()
+    return any(
+        token in lowered
+        for token in (*_ENABLE_THINKING_BODY_FAMILIES, *_NATIVE_THINKING_FAMILIES)
+    )
 
 
 def _with_allowed_openai_param(request: dict[str, Any], name: str) -> None:
@@ -211,10 +241,10 @@ def apply_litellm_completion_policy(
 ) -> dict[str, Any]:
     """Return one normalized LiteLLM completion request.
 
-    Qwen reasoning is disabled through LiteLLM's standard
-    ``reasoning_effort`` argument.  ``allowed_openai_params`` is required for
-    custom OpenAI-compatible model names whose capabilities LiteLLM cannot
-    infer.  An explicit ``enable_thinking: true`` remains an opt-in override.
+    Honors explicit per-turn ``_sag_thinking_override=(enabled, budget)`` for all
+    thinking-capable model families, falls back to ``settings.llm_default_thinking``
+    (default False for background non-chat calls) when unspecified, and never injects
+    ``reasoning_effort="none"`` onto non-reasoning OpenAI models such as ``gpt-4o``.
     """
 
     explicit_omit_stream_options = bool(
@@ -228,10 +258,13 @@ def apply_litellm_completion_policy(
         normalized["extra_body"] = dict(settings.llm_extra_body)
 
     model = str(normalized.get("model") or settings.routed_llm_model)
+    thinking_capable = supports_interleaved_thinking(model)
+    uses_enable_body = _uses_enable_thinking_body(model)
+
     if (
         isinstance(sag_thinking_override, tuple)
         and len(sag_thinking_override) == 2
-        and supports_interleaved_thinking(model)
+        and thinking_capable
     ):
         req_enabled, req_budget = sag_thinking_override
         extra_body = dict(normalized.get("extra_body") or {})
@@ -244,36 +277,49 @@ def apply_litellm_completion_policy(
             else:
                 extra_body.pop("chat_template_kwargs", None)
         if _is_deepseek_v4(model):
+            extra_body.pop("enable_thinking", None)
+            extra_body.pop("thinking_budget", None)
             extra_body["thinking"] = {"type": "enabled" if req_enabled else "disabled"}
-        else:
+        elif uses_enable_body:
+            extra_body.pop("thinking", None)
             extra_body["enable_thinking"] = bool(req_enabled)
             if req_enabled and req_budget is not None and int(req_budget) > 0:
                 extra_body["thinking_budget"] = int(req_budget)
             else:
                 extra_body.pop("thinking_budget", None)
+        else:
+            extra_body.pop("enable_thinking", None)
+            extra_body.pop("thinking_budget", None)
+            if req_enabled:
+                thinking_payload: dict[str, Any] = {"type": "enabled"}
+                if req_budget is not None and int(req_budget) > 0:
+                    thinking_payload["budget_tokens"] = int(req_budget)
+                extra_body["thinking"] = thinking_payload
+            else:
+                extra_body["thinking"] = {"type": "disabled"}
         normalized["extra_body"] = extra_body
+        if req_enabled:
+            normalized.pop("reasoning_effort", None)
+        else:
+            normalized["reasoning_effort"] = "none"
 
     thinking = _thinking_override(normalized.get("extra_body"))
-    if _is_deepseek_v4(model) and thinking is not True:
-        extra_body = dict(normalized.get("extra_body") or {})
-        if "thinking" not in extra_body:
-            extra_body["thinking"] = {"type": "disabled"}
-            normalized["extra_body"] = extra_body
-            thinking = False
+    default_thinking = bool(getattr(settings, "llm_default_thinking", False))
 
-    if thinking is False or (thinking is None and "qwen" in model.casefold()):
-        if "reasoning_effort" not in normalized:
-            normalized["reasoning_effort"] = "none"
-        base_url = str(
-            normalized.get("api_base")
-            or normalized.get("base_url")
-            or settings.llm_base_url
-            or ""
-        ).casefold()
-        if "qwen" in model.casefold() and "siliconflow" in base_url:
+    if thinking is None and thinking_capable:
+        if _is_deepseek_v4(model):
             extra_body = dict(normalized.get("extra_body") or {})
-            extra_body.setdefault("enable_thinking", False)
+            extra_body["thinking"] = {"type": "enabled" if default_thinking else "disabled"}
             normalized["extra_body"] = extra_body
+            thinking = default_thinking
+        elif uses_enable_body:
+            extra_body = dict(normalized.get("extra_body") or {})
+            extra_body["enable_thinking"] = default_thinking
+            normalized["extra_body"] = extra_body
+            thinking = default_thinking
+
+    if thinking is False and thinking_capable and "reasoning_effort" not in normalized:
+        normalized["reasoning_effort"] = "none"
 
     if "reasoning_effort" in normalized and _is_openai_route(model, settings):
         _with_allowed_openai_param(normalized, "reasoning_effort")

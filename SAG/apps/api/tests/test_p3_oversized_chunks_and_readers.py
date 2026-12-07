@@ -349,6 +349,7 @@ async def test_index_search_units_to_qdrant_rehydrated_fallback_uses_slices(p3_r
         count = await search_index_service.index_search_units_to_qdrant(
             qdrant_client,
             project_id="proj-p3",
+            tenant_id="tenant-p3",
             units=rehydrated_units,
             version=ver,
             embedder=FakeEmbedder(),

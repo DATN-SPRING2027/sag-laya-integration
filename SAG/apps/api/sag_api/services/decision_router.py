@@ -295,16 +295,51 @@ def _degraded_decision(query: str, reason: str, *, latency_ms: float = 0.0) -> U
     )
 
 
+_SESSION_EVIDENCE_HEADER_PREFIX = "[Session Memory Evidence"
+
+
+def _strip_session_evidence_envelope(raw: str) -> str:
+    stripped = raw.strip()
+    if not stripped.startswith(_SESSION_EVIDENCE_HEADER_PREFIX):
+        return " ".join(stripped.split())
+
+    body = stripped
+    newline_idx = stripped.find("\n")
+    if newline_idx != -1:
+        body = stripped[newline_idx + 1 :].strip()
+    else:
+        brace_idx = stripped.find("{")
+        if brace_idx != -1:
+            body = stripped[brace_idx:].strip()
+
+    if body.startswith("{"):
+        try:
+            payload = json.loads(body)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            payload = None
+        if isinstance(payload, Mapping):
+            raw_items = payload.get("evidence_items")
+            if isinstance(raw_items, list):
+                utterances = [
+                    " ".join(str(item.get("text") or "").split())
+                    for item in raw_items
+                    if isinstance(item, Mapping) and str(item.get("text") or "").strip()
+                ]
+                if utterances:
+                    return " | ".join(utterances)
+    return " ".join(body.split())
+
+
 def _extract_turn_text(content: Any) -> str:
     if isinstance(content, str):
-        return " ".join(content.split())
+        return _strip_session_evidence_envelope(content)
     if isinstance(content, Sequence) and not isinstance(content, (bytes, bytearray)):
         parts = [
             str(item.get("text") or "")
             for item in content
             if isinstance(item, Mapping) and item.get("type") == "text"
         ]
-        return " ".join(" ".join(parts).split())
+        return _strip_session_evidence_envelope("\n".join(parts))
     return ""
 
 
@@ -516,7 +551,7 @@ def _cache_key(
     prior_sig = [
         (
             str(turn.get("role") or ""),
-            _extract_turn_text(turn.get("content"))[:200],
+            hashlib.sha256(_extract_turn_text(turn.get("content")).encode("utf-8")).hexdigest(),
         )
         for turn in (prior_turns or ())[-4:]
         if isinstance(turn, Mapping)
@@ -616,8 +651,12 @@ _SYSTEMONE_QUESTIONS: dict[str, dict[str, Any]] = {
                 "lineage/why-changed analysis, or deep synthesis"
             ),
             "command": (
-                "Standalone text transform (translate, rewrite, format) or pure math on user-provided text "
-                "with no knowledge lookup"
+                "Explicit workspace or operational action/command (creating/updating/transitioning tasks, "
+                "adding comments, saving work notes/reports, or confirming a follow-up action to execute)"
+            ),
+            "pure_transform": (
+                "Standalone text transform (translate, rewrite, format) or pure arithmetic on user-provided text "
+                "requiring NO workspace tools, session memory, or knowledge lookup"
             ),
         },
     },
@@ -732,6 +771,14 @@ _SYSTEMONE_QUESTIONS: dict[str, dict[str, Any]] = {
             "Is `query` too vague or missing essential context on turn 1 to answer without asking for clarification?"
         ),
     },
+    "is_pure_math_or_transform": {
+        "type": "noul",
+        "instructions": (
+            "Is `query` strictly a standalone arithmetic calculation or pure text transformation "
+            "(translate/rewrite/format) on text already in the prompt, needing NO workspace actions, "
+            "tools, session memory, or documents?"
+        ),
+    },
 }
 
 _SYSTEMONE_NOUL_THRESHOLD = 0.55
@@ -843,7 +890,7 @@ def _parse_systemone_answers(answers: Mapping[str, Any]) -> dict[str, Any] | Non
         coarse_intent = "CHAT" if intent_confidence >= CHAT_HIGH_CONFIDENCE else "AMBIGUOUS"
     elif intent_choice in {"factual_lookup", "complex_reasoning", "knowledge"}:
         coarse_intent = "KNOWLEDGE"
-    elif intent_choice == "command":
+    elif intent_choice in {"command", "pure_transform"}:
         coarse_intent = "COMMAND"
     elif intent_choice == "ambiguous":
         coarse_intent = "AMBIGUOUS"
@@ -869,14 +916,23 @@ def _parse_systemone_answers(answers: Mapping[str, Any]) -> dict[str, Any] | Non
         return None
     if coarse_intent == "CHAT":
         memory_scope = "none"
-    elif (
-        question_scope in {"general", "application"}
-        and memory_scope in {"project_documents", "hybrid_both", "session_history", "full_session_audit"}
-    ):
+    elif question_scope == "general" and memory_scope in {
+        "project_documents",
+        "hybrid_both",
+        "session_history",
+        "full_session_audit",
+    }:
         # SystemOne evaluates each question independently; reconcile contradictory
-        # (question_scope="general"|"application", memory_scope="project_documents"/session)
-        # so business/system-spec queries mentioning "hệ thống"/"service" do not drop into
-        # ungrounded Tier 0 or strip search_context.
+        # (question_scope="general", memory_scope=docs/session) so project/session queries
+        # do not drop into ungrounded Tier 0 or strip search_context.
+        question_scope = "project"
+    elif (
+        question_scope == "application"
+        and memory_scope == "project_documents"
+        and coarse_intent != "COMMAND"
+    ):
+        # Reconcile non-command (application, project_documents) system-spec queries mentioning
+        # "hệ thống"/"service", while keeping operational commands & session follow-ups intact.
         question_scope = "project"
 
     temporal_mode, _ = _systemone_choice_entry(
@@ -919,13 +975,18 @@ def _parse_systemone_answers(answers: Mapping[str, Any]) -> dict[str, Any] | Non
     if intent_choice == "complex_reasoning" and retrieval_mode_hint == "auto":
         retrieval_mode_hint = "multi_hop"
 
-    is_pure_math_or_transform = intent_choice == "command"
+    noul_pure_transform = (
+        _systemone_noul_score(answers, "is_pure_math_or_transform") >= _SYSTEMONE_NOUL_THRESHOLD
+    )
+    is_pure_math_or_transform = intent_choice == "pure_transform" or noul_pure_transform
     needs_time = _systemone_noul_score(answers, "needs_time") >= _SYSTEMONE_NOUL_THRESHOLD
     needs_web = _systemone_noul_score(answers, "needs_web") >= _SYSTEMONE_NOUL_THRESHOLD
     needs_clarification = (
         _systemone_noul_score(answers, "needs_clarification") >= _SYSTEMONE_CLARIFICATION_THRESHOLD
     )
-    if coarse_intent == "CHAT" or is_pure_math_or_transform:
+    if coarse_intent == "CHAT":
+        needs_retrieval = False
+    elif is_pure_math_or_transform and question_scope == "general" and memory_scope == "none":
         needs_retrieval = False
     elif needs_time and question_scope == "general" and memory_scope == "none":
         needs_retrieval = False

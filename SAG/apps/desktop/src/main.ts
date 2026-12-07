@@ -12,6 +12,7 @@ import {
 import log from "electron-log/main";
 
 import { DESKTOP_CHANNELS, type DesktopDiagnosticsInfo } from "./channels";
+import { desktopConfig } from "./config";
 import {
   startPackagedRuntime,
   waitForDevelopmentRuntime,
@@ -75,16 +76,24 @@ function escapeHtml(value: string): string {
   );
 }
 
+function startupErrorHeading(locale: string): string {
+  const normalized = locale.toLowerCase();
+  if (normalized.startsWith("vi")) return "Khởi động SAG thất bại";
+  if (normalized.startsWith("zh")) return "SAG 启动失败";
+  return "SAG failed to start";
+}
+
 function showStartupError(error: unknown): void {
   const message = error instanceof Error ? error.message : String(error);
   log.error("Desktop startup failed", error);
   const safeMessage = escapeHtml(message);
+  const heading = escapeHtml(startupErrorHeading(app.getLocale?.() ?? ""));
   const html =
     `<meta charset="utf-8"><style>`
       + `body{margin:0;background:#09090b;color:#fafafa;font:14px system-ui;`
       + `display:grid;place-items:center;min-height:100vh}`
       + `main{max-width:340px;text-align:center}p{color:#a1a1aa;line-height:1.5}`
-      + `</style><main><h2>SAG 启动失败</h2><p>${safeMessage}</p></main>`;
+      + `</style><main><h2>${heading}</h2><p>${safeMessage}</p></main>`;
   void splashWindow?.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
 }
 
@@ -253,8 +262,7 @@ function createMainWindow(webUrl: string): BrowserWindow {
 
 async function bootstrap(): Promise<void> {
   splashWindow = createSplashWindow();
-  const devWebUrl =
-    process.env.SAG_DESKTOP_DEV_WEB_URL || "http://127.0.0.1:3002";
+  const devWebUrl = desktopConfig.devWebUrl;
   try {
     runtime = app.isPackaged
       ? await startPackagedRuntime()

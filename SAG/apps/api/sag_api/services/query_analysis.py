@@ -83,6 +83,64 @@ _IDENTIFIER_RE = re.compile(
     r")\b"
 )
 _NON_IDENTIFIER_TEMPORAL_RE = re.compile(r"^(?:FY|Q[1-4])(?:[-_]?\d{2,4})?$", re.IGNORECASE)
+_NON_IDENTIFIER_CONCEPTS = frozenset(
+    {
+        "ci-cd",
+        "covid-19",
+        "ai-chat",
+        "utf-8",
+        "utf-16",
+        "utf-32",
+        "b2b-b2c",
+        "b2c-b2b",
+        "b2b",
+        "b2c",
+        "ui-ux",
+        "ux-ui",
+        "fe-be",
+        "be-fe",
+        "qa-qc",
+        "ai-ml",
+        "ar-vr",
+        "en-vi",
+        "vi-en",
+        "p2p",
+        "e2e",
+        "k8s",
+        "i18n",
+        "l10n",
+        "a11y",
+        "w3c",
+        "ipv4",
+        "ipv6",
+        "http-2",
+        "http-3",
+        "gpt-4",
+        "gpt-4o",
+        "gpt-3.5",
+        "llama-3",
+        "qwen-3",
+        "claude-3",
+        "gemini-2",
+    }
+)
+
+
+def _is_valid_identifier_term(token: str) -> bool:
+    if not token or _NON_IDENTIFIER_TEMPORAL_RE.fullmatch(token):
+        return False
+    lowered = token.lower()
+    if lowered in _NON_IDENTIFIER_CONCEPTS:
+        return False
+    upper = token.upper()
+    if "-" in token and "_" not in token and not upper.startswith(("ERR-", "HTTP")):
+        # Pure-alpha hyphenated acronyms/concepts (e.g. CI-CD, UI-UX, AI-CHAT, END-TO-END)
+        # are conceptual phrases rather than exact ticket/code identifiers.
+        if not any(ch.isdigit() for ch in token):
+            return False
+    return True
+
+
 _PATH_RE = re.compile(
     r"(?:"
     r"(?<![\w$:/])/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]++"
@@ -92,6 +150,51 @@ _PATH_RE = re.compile(
     r")"
 )
 _NUMERIC_OR_VERSION_RE = re.compile(r"\d++(?:\.\d++)*+(?:\.[xX*]++|[^\W\d_]++|%)?")
+_COMMON_HOSTNAME_TLDS = frozenset(
+    {
+        "com",
+        "org",
+        "net",
+        "io",
+        "dev",
+        "app",
+        "ai",
+        "co",
+        "gov",
+        "edu",
+        "mil",
+        "vn",
+        "cn",
+        "uk",
+        "de",
+        "jp",
+        "fr",
+        "kr",
+        "au",
+        "ca",
+        "eu",
+        "info",
+        "biz",
+        "me",
+        "tv",
+        "gg",
+        "xyz",
+        "cloud",
+        "tech",
+        "site",
+        "online",
+        "store",
+        "shop",
+        "pro",
+        "page",
+        "link",
+        "live",
+        "news",
+        "wiki",
+        "land",
+        "tools",
+    }
+)
 _NON_PATH_BRAND_NAMES = frozenset(
     {
         "node.js",
@@ -113,7 +216,62 @@ _NON_PATH_BRAND_NAMES = frozenset(
         "electron.js",
         "bun.js",
         "deno.js",
+        "hono.js",
+        "mermaid.js",
+        "leaflet.js",
+        "day.js",
+        "moment.js",
+        "p5.js",
+        "pixi.js",
+        "fabric.js",
+        "konva.js",
+        "babylon.js",
+        "reveal.js",
+        "swiper.js",
+        "xterm.js",
+        "pdf.js",
+        "video.js",
+        "prism.js",
+        "popper.js",
+        "hammer.js",
+        "paper.js",
+        "tone.js",
+        "lodash.js",
+        "preact.js",
+        "remix.js",
+        "quasar.js",
+        "gatsby.js",
+        "koa.js",
+        "fastify.js",
+        "adonis.js",
+        "strapi.js",
+        "qwik.js",
+        "lit.js",
+        "echarts.js",
+        "plotly.js",
+        "recharts.js",
+        "highcharts.js",
+        "cytoscape.js",
+        "vis.js",
+        "katex.js",
+        "mathjax.js",
+        "marked.js",
+        "jquery.js",
+        "jest.js",
+        "vitest.js",
+        "cypress.js",
+        "playwright.js",
+        "puppeteer.js",
+        "webpack.js",
+        "vite.js",
+        "babel.js",
+        "eslint.js",
+        "prettier.js",
+        "tailwind.js",
+        "bootstrap.js",
         "socket.io",
+        "draw.io",
+        "fly.io",
         "asp.net",
         "vb.net",
         "ml.net",
@@ -219,21 +377,25 @@ def _is_valid_path_term(cleaned_path: str) -> bool:
         return False
     if cleaned_path.lower() in _NON_PATH_BRAND_NAMES:
         return False
-    if cleaned_path.startswith("/") or re.match(r"^[A-Za-z]:\\", cleaned_path):
+    if (
+        cleaned_path.startswith(("/", "./", "../"))
+        or re.match(r"^[A-Za-z]:\\", cleaned_path)
+    ):
         return any(ch.isalnum() for ch in cleaned_path)
     if "/" in cleaned_path:
         segments = [seg for seg in cleaned_path.split("/") if seg]
         if len(segments) < 2:
             return False
         last_ext = segments[-1].rsplit(".", 1)[-1].lower() if "." in segments[-1] else ""
-        if last_ext in _KNOWN_FILE_EXTENSIONS:
-            return True
-        return len(segments) >= 3 and any(any(ch.isalpha() for ch in seg) for seg in segments)
+        return last_ext in _KNOWN_FILE_EXTENSIONS
     parts = cleaned_path.split(".")
     if len(parts) < 2:
         return False
-    if parts[-1].lower() in _KNOWN_FILE_EXTENSIONS:
+    last_part = parts[-1].lower()
+    if last_part in _KNOWN_FILE_EXTENSIONS:
         return True
+    if last_part in _COMMON_HOSTNAME_TLDS:
+        return False
     return len(parts) >= 3 and all(re.fullmatch(r"[a-z][a-z0-9_-]*", p) for p in parts)
 _STRUCTURAL_TEMPORAL_RE = re.compile(
     r"(?:\b(?:19|20)\d{2}\b|\b\d{4}-\d{2}(?:-\d{2})?\b|\b(?:fy|q)[1-4]?\d{2,4}\b|\bq[1-4]\b|\bv\d+(?:\.\d+)+\b|\d{4}年|\d{1,2}月\d{1,2}日)",
@@ -385,7 +547,7 @@ def extract_query_features(
     raw_identifier_terms = _unique_values(
         match.group(0)
         for match in _IDENTIFIER_RE.finditer(text)
-        if not _NON_IDENTIFIER_TEMPORAL_RE.fullmatch(match.group(0))
+        if _is_valid_identifier_term(match.group(0))
     )
     date_groups = _extract_bridged_date_groups(text)
     bridged_dates = [tok for group in date_groups for tok in group[:2]]

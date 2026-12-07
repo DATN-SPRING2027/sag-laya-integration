@@ -15,7 +15,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sag_api.core.logging import get_logger
 from sag_api.db.models.document import Document
 from sag_api.db.models.routing_rag import DocumentVersion, IngestionRun, SearchUnit
-from sag_api.services.search_index_service import run_search_indexing_stage
+from sag_api.services.search_index_service import (
+    resolve_required_tenant_id,
+    run_search_indexing_stage,
+)
 
 log = get_logger("sag.rebuild_service")
 
@@ -42,7 +45,11 @@ async def rebuild_search_index_for_version(
         raise ValueError(
             f"DocumentVersion {document_version_id} must have confirmed project_id matching {project_id}; fail closed"
         )
-    tenant_id = doc.tenant_id if doc.tenant_id else "tenant_default"
+    tenant_id = resolve_required_tenant_id(
+        doc.tenant_id,
+        context="search index rebuild",
+        project_id=project_id,
+    )
 
     units = await run_search_indexing_stage(
         session,
@@ -151,7 +158,17 @@ async def rebuild_search_index_for_project(
             )
 
         doc = await session.get(Document, ver.document_id)
-        tenant_id = doc.tenant_id if doc and doc.tenant_id else "tenant_default"
+        try:
+            tenant_id = resolve_required_tenant_id(
+                doc.tenant_id if doc else None,
+                context="search index rebuild",
+                project_id=project_id,
+            )
+        except ValueError:
+            ver.search_status = "INDEX_FAILED"
+            session.add(ver)
+            await session.commit()
+            raise
 
         units = await run_search_indexing_stage(
             session,

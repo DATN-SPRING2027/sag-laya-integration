@@ -37,4 +37,27 @@ describe("knowledge presentation", () => {
     expect(knowledgeRegionTitle(units, "AUTHORIZED")).toBe("Orders & fulfillment");
     expect(knowledgeRegionTitle(units.map((unit) => ({ ...unit, preview: "--- document_id: metadata" })), "AUTHORIZED")).toBeNull();
   });
+
+  it("strips extended document extensions, preserves snake_case identifiers, and avoids demoting legitimate Historical docs", () => {
+    expect(knowledgeDocumentTitle("Release_Notes_v2.html")).toBe("Release Notes");
+    expect(knowledgeDocumentTitle("Budget_Summary.xlsx")).toBe("Budget Summary");
+    expect(knowledgeDocumentTitle("Architecture_Guide.epub")).toBe("Architecture Guide");
+    expect(knowledgeUnitTitle({
+      label: "Check `api_key_status` and `user_id` fields",
+      preview: "",
+      heading: "",
+      document_name: "guide.md",
+    })).toBe("Check api_key_status and user_id fields");
+
+    const historicalUnit = {
+      preview: "A comprehensive historical overview of our quarterly architecture milestones.",
+      heading: "Company > Historical Overview",
+      document_name: "Historical_Overview.md",
+      cross_doc_synapse_count: 2,
+    } as UniverseKnowledgeUnit;
+    expect(knowledgePreviewScore(historicalUnit)).toBeGreaterThan(0);
+    expect(
+      knowledgePreviewScore({ ...historicalUnit, is_superseded: true }),
+    ).toBeLessThan(0);
+  });
 });

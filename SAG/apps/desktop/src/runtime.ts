@@ -17,6 +17,7 @@ import {
 } from "./runtime-state";
 import {
   desktopApiEnvironment,
+  desktopWebEnvironment,
   localHttpOrigin,
 } from "./runtime-policy";
 
@@ -67,7 +68,11 @@ function pipeUtilityLogs(child: UtilityProcess, name: string): void {
   child.on("exit", (code) => log.info(`${name} exited with code ${code}`));
 }
 
-function startNextRuntime(webRoot: string, port: number): StartedProcess {
+function startNextRuntime(
+  webRoot: string,
+  port: number,
+  apiUrl: string,
+): StartedProcess {
   const serverEntry = path.join(webRoot, "server.js");
   if (!existsSync(serverEntry)) {
     throw new Error(`Packaged Next.js server not found: ${serverEntry}`);
@@ -77,11 +82,13 @@ function startNextRuntime(webRoot: string, port: number): StartedProcess {
     cwd: webRoot,
     env: {
       ...process.env,
-      NODE_ENV: "production",
-      HOSTNAME: desktopConfig.apiHost,
-      NODE_PATH: path.join(webRoot, "runtime_modules"),
-      PORT: String(port),
-      SAG_WEB_ROOT: webRoot,
+      ...desktopWebEnvironment(
+        webRoot,
+        path.join(webRoot, "runtime_modules"),
+        desktopConfig.apiHost,
+        port,
+        apiUrl,
+      ),
     },
     stdio: "pipe",
     serviceName: "SAG Web Runtime",
@@ -167,7 +174,7 @@ export async function startPackagedRuntime(): Promise<ManagedRuntime> {
 
   const processes: StartedProcess[] = [];
   try {
-    processes.push(startNextRuntime(webRoot, webPort));
+    processes.push(startNextRuntime(webRoot, webPort, apiUrl));
     processes.push(startPythonRuntime(process.resourcesPath, userDataDir, webUrl));
     await Promise.all([
       waitForHttp(webHealthUrl, desktopConfig.startupTimeoutMs),

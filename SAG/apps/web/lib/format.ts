@@ -1,4 +1,31 @@
-export const DEFAULT_TIME_ZONE = "Asia/Shanghai";
+import { readClientLocale } from "../i18n/client";
+
+function isValidTimeZone(candidate: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: candidate });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveDefaultTimeZone(): string {
+  const configured = process.env.NEXT_PUBLIC_DEFAULT_TIME_ZONE?.trim();
+  if (configured && isValidTimeZone(configured)) {
+    return configured;
+  }
+  try {
+    const runtimeTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (runtimeTz && isValidTimeZone(runtimeTz)) {
+      return runtimeTz;
+    }
+  } catch {
+    /* Fall through to UTC when Intl runtime options are unavailable. */
+  }
+  return "UTC";
+}
+
+export const DEFAULT_TIME_ZONE = resolveDefaultTimeZone();
 
 export function parseUtcDate(value: string): Date {
   const trimmed = value.trim();
@@ -19,7 +46,7 @@ function withTimeZone(
   } catch {
     return new Intl.DateTimeFormat(locale, {
       ...options,
-      timeZone: DEFAULT_TIME_ZONE,
+      timeZone: resolveDefaultTimeZone(),
     });
   }
 }
@@ -28,7 +55,7 @@ export function formatDate(
   value: string,
   timeZone = DEFAULT_TIME_ZONE,
   options: Intl.DateTimeFormatOptions = { dateStyle: "medium" },
-  locale = "vi-VN",
+  locale: string = readClientLocale(),
 ): string {
   if (/^\d{4}-\d{2}-\d{2}$/.test(value.trim())) {
     return withTimeZone(locale, "UTC", options).format(new Date(`${value.trim()}T00:00:00Z`));
@@ -40,7 +67,7 @@ export function formatDate(
 export function formatDateTime(
   value: string,
   timeZone = DEFAULT_TIME_ZONE,
-  locale = "vi-VN",
+  locale: string = readClientLocale(),
 ): string {
   return formatDate(
     value,
@@ -50,7 +77,7 @@ export function formatDateTime(
   );
 }
 
-export function formatBytes(n: number, locale = "vi-VN"): string {
+export function formatBytes(n: number, locale: string = readClientLocale()): string {
   if (!n) return "0 B";
   const units = ["B", "KB", "MB", "GB", "TB"];
   const i = Math.min(units.length - 1, Math.floor(Math.log(n) / Math.log(1024)));
@@ -60,7 +87,7 @@ export function formatBytes(n: number, locale = "vi-VN"): string {
   }).format(value)} ${units[i]}`;
 }
 
-export function formatTokenCount(n: number, locale = "vi-VN"): string {
+export function formatTokenCount(n: number, locale: string = readClientLocale()): string {
   const value = Number.isFinite(n) ? Math.max(0, n) : 0;
   return new Intl.NumberFormat(locale, {
     notation: value >= 1_000 ? "compact" : "standard",
@@ -71,7 +98,7 @@ export function formatTokenCount(n: number, locale = "vi-VN"): string {
 export function relativeTime(
   iso: string,
   timeZone = DEFAULT_TIME_ZONE,
-  locale = "vi-VN",
+  locale: string = readClientLocale(),
 ): string {
   const then = parseUtcDate(iso).getTime();
   if (Number.isNaN(then)) return "";

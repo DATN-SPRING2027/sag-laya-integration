@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from sag_api.core.config import settings
 from sag_api.sag import RetrievedSection
 from sag_api.services.query_strategy_planner import PLANNER_VERSION, plan_query
 from sag_api.services.retrieval_plan import (
@@ -21,8 +22,8 @@ from sag_api.services.retrieval_plan import (
 from sag_api.services.retrieval_service import select_diverse_sections
 
 
-def test_default_passage_answer_preserves_top5() -> None:
-    """Standard factual Q&A without explicit count defaults to PASSAGE + ANSWER + k=5."""
+def test_default_passage_answer_honors_configured_search_top_k() -> None:
+    """Standard factual Q&A without explicit count defaults to PASSAGE + ANSWER + settings.search_top_k (DUP-33)."""
     strat = plan_query("When must an evidence claim be rejected?")
     plan = strat.retrieval_plan
     assert strat.planner_version == PLANNER_VERSION == "qsp-v2"
@@ -30,7 +31,7 @@ def test_default_passage_answer_preserves_top5() -> None:
     assert plan.selection == SelectionMode.RELEVANCE
     assert plan.output == OutputMode.ANSWER
     assert plan.cardinality.mode == CardinalityMode.N
-    assert plan.cardinality.effective_n == 5
+    assert plan.cardinality.effective_n == settings.search_top_k
     assert plan.cardinality.count_source == CountSource.DEFAULT
     assert plan.per_document_limit is None
 

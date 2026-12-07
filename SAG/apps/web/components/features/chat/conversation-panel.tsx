@@ -19,7 +19,6 @@ import {
 import { useLocale, useTranslations } from "next-intl";
 import { toast } from "sonner";
 
-import { toolArgumentsPreview } from "@/lib/agent-run-activity";
 import { api } from "@/lib/api";
 import { getDiagnosticsStore } from "@/lib/diagnostics";
 import type { ConversationMessage } from "@/lib/conversation-runtime";
@@ -393,15 +392,20 @@ export function ConversationPanel({
 
       let element = findElement();
       let attempts = 0;
-      while (!element && attempts < 6) {
+      const maxLoadPages = 25;
+      while (!element && attempts < maxLoadPages) {
         const snapshot = runtime.getSessionSnapshot(sessionId);
         if (!snapshot.history.hasMore) break;
+        const prevCount = snapshot.messages.length;
         attempts += 1;
         await runtime.loadOlder(sessionId);
         await new Promise<void>((resolve) =>
           window.requestAnimationFrame(() => resolve()),
         );
         element = findElement();
+        if (!element && runtime.getSessionSnapshot(sessionId).messages.length <= prevCount) {
+          break;
+        }
       }
 
       if (!element) {
@@ -782,10 +786,22 @@ export function ConversationPanel({
   }, []);
 
   const ctxTokens = React.useMemo(() => {
-    const est = (t: string) => {
-      let cjk = 0;
-      for (const ch of t) if (/[\u3000-\u9fff\uf900-\ufaff]/.test(ch)) cjk++;
-      return cjk + Math.ceil((t.length - cjk) / 4);
+    const est = (text: string) => {
+      let tokens = 0;
+      let asciiRun = 0;
+      for (const ch of text) {
+        if (/[\u3000-\u9fff\uf900-\ufaff]/.test(ch)) {
+          tokens += Math.ceil(asciiRun / 4) + 1;
+          asciiRun = 0;
+        } else if (ch.charCodeAt(0) > 0x7f) {
+          // Accented Latin / Vietnamese scripts average ~2 chars/token in BPE tokenizers.
+          tokens += Math.ceil(asciiRun / 4) + 0.5;
+          asciiRun = 0;
+        } else {
+          asciiRun += 1;
+        }
+      }
+      return Math.ceil(tokens + asciiRun / 4);
     };
     return messages.reduce((a, m) => a + est(m.content ?? ""), 0) + est(input);
   }, [messages, input]);
@@ -804,8 +820,18 @@ export function ConversationPanel({
     const f = files?.[0];
     if (!f) return;
     try {
-      const knownNames = new Set(["对话上传", "Chat uploads", t("chatUploads")]);
-      let src = sources.find((source) => knownNames.has(source.name));
+      const knownNames = new Set([
+        "对话上传",
+        "Chat uploads",
+        "Tải lên từ trò chuyện",
+        t("chatUploads"),
+      ]);
+      let src = sources.find(
+        (source) =>
+          source.connector_kind === "chat_uploads"
+          || (source as Source & { system_key?: string }).system_key === "chat_uploads"
+          || knownNames.has(source.name),
+      );
       if (!src) {
         src = await api.createSource({
           name: t("chatUploads"),
@@ -1142,7 +1168,13 @@ export function ConversationPanel({
           <input
             ref={docRef}
             type="file"
-            accept=".pdf,.md,.markdown,.txt,.docx,.html,.epub"
+            accept={
+              capabilities?.allowed_upload_exts?.length
+                ? capabilities.allowed_upload_exts
+                    .map((ext) => (ext.startsWith(".") ? ext : `.${ext}`))
+                    .join(",")
+                : ".pdf,.md,.markdown,.txt,.docx,.html,.epub"
+            }
             className="hidden"
             onChange={(e) => {
               addDocToKnowledge(e.target.files);
@@ -1215,7 +1247,6 @@ export function ConversationPanel({
                 }
               }}
               rows={1}
-              maxLength={4000}
               placeholder={scoped.length ? t("continueTyping") : resolvedPlaceholder}
               className="max-h-28 min-h-6 min-w-[12ch] flex-1 resize-none overflow-y-auto bg-transparent py-0 text-sm leading-6 text-foreground outline-none placeholder:text-muted-foreground"
             />
@@ -1359,7 +1390,7 @@ export function ConversationPanel({
       </div>
       </div>
       <AlertDialog open={active && pendingApproval !== null}>
-        <AlertDialogContent className="max-w-sm">
+        <AlertDialogContent className="max-w-md">
           <AlertDialogHeader>
             <AlertDialogTitle>{t("allowToolTitle")}</AlertDialogTitle>
             <AlertDialogDescription>
@@ -1369,9 +1400,22 @@ export function ConversationPanel({
                 : pendingApproval?.risk === "write"
                   ? t("writeRisk")
                   : ""}
-              {t("sentenceEnd")}{pendingApproval ? toolArgumentsPreview(pendingApproval.arguments, 120) : ""}
+              {t("sentenceEnd")}
             </AlertDialogDescription>
           </AlertDialogHeader>
+          {pendingApproval && Object.keys(pendingApproval.arguments ?? {}).length > 0 && (
+            <div className="space-y-1">
+              <div className="text-[11px] font-medium text-muted-foreground">
+                {t("toolArgumentsLabel")}
+              </div>
+              <pre
+                aria-label={t("toolArgumentsLabel")}
+                className="max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-md border bg-muted/40 p-2.5 font-mono text-xs text-foreground"
+              >
+                {JSON.stringify(pendingApproval.arguments, null, 2)}
+              </pre>
+            </div>
+          )}
           <AlertDialogFooter>
             <Button variant="outline" disabled={approvalBusy} onClick={() => resolveApproval(false)}>
               {t("reject")}

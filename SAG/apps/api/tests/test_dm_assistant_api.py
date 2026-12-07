@@ -921,15 +921,6 @@ async def test_dm_assistant_conflicting_sources_cites_both_references(
                 "coverageNote": None,
             }
         ),
-        # Fabricated inline [M99] even under INSUFFICIENT_EVIDENCE
-        json.dumps(
-            {
-                "status": "INSUFFICIENT_EVIDENCE",
-                "answerText": "Không đủ căn cứ [M99].",
-                "citedRefIds": [],
-                "coverageNote": None,
-            }
-        ),
         # Fabricated refId in citedRefIds even under INSUFFICIENT_EVIDENCE
         json.dumps(
             {

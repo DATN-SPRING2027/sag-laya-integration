@@ -49,9 +49,42 @@ import type {
   ConflictResolveAction,
 } from "./types";
 
+function readPositiveTimeoutEnv(raw: string | undefined, fallback: number): number {
+  const trimmed = raw?.trim();
+  if (!trimmed) return fallback;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_LONG_REQUEST_TIMEOUT_MS = 300_000;
+const DEFAULT_SEARCH_FIRST_RESULT_TIMEOUT_MS = 30_000;
+const DEFAULT_SEARCH_STREAM_IDLE_TIMEOUT_MS = 45_000;
+
+export function resolveRequestTimeoutMs(kind: "default" | "long" = "default"): number {
+  if (kind === "long") {
+    return readPositiveTimeoutEnv(
+      process.env.NEXT_PUBLIC_SAG_LONG_REQUEST_TIMEOUT_MS,
+      DEFAULT_LONG_REQUEST_TIMEOUT_MS,
+    );
+  }
+  return readPositiveTimeoutEnv(
+    process.env.NEXT_PUBLIC_SAG_REQUEST_TIMEOUT_MS,
+    DEFAULT_REQUEST_TIMEOUT_MS,
+  );
+}
+
+function resolveLoginRedirectPath(): string {
+  return process.env.NEXT_PUBLIC_LOGIN_PATH?.trim() || "/login";
+}
+
 /** 浏览器默认通过同源 Next.js BFF 代理 (/api/sag) 注入 HttpOnly 会话凭证 (SAG-SEC-005)。 */
-function resolveApiBase(): string {
-  const configured = process.env.NEXT_PUBLIC_API_BASE;
+export function resolveApiBase(): string {
+  const configured = (
+    process.env.NEXT_PUBLIC_SAG_API_URL ||
+    process.env.NEXT_PUBLIC_API_BASE ||
+    ""
+  ).trim();
   if (typeof window !== "undefined") {
     if (process.env.NEXT_PUBLIC_DIRECT_API_BASE !== "true") {
       return "/api/sag";
@@ -71,7 +104,7 @@ function resolveApiBase(): string {
       }
     }
   }
-  return configured || "http://localhost:8000";
+  return (configured || "http://localhost:8000").replace(/\/+$/, "");
 }
 
 export const API_BASE = resolveApiBase();
@@ -164,8 +197,19 @@ interface SearchStreamFrame {
 
 type SearchStreamTimeout = "first-result" | "idle";
 
-const SEARCH_FIRST_RESULT_TIMEOUT_MS = 30_000;
-const SEARCH_STREAM_IDLE_TIMEOUT_MS = 45_000;
+function searchFirstResultTimeoutMs(): number {
+  return readPositiveTimeoutEnv(
+    process.env.NEXT_PUBLIC_SAG_SEARCH_FIRST_RESULT_TIMEOUT_MS,
+    DEFAULT_SEARCH_FIRST_RESULT_TIMEOUT_MS,
+  );
+}
+
+function searchStreamIdleTimeoutMs(): number {
+  return readPositiveTimeoutEnv(
+    process.env.NEXT_PUBLIC_SAG_SEARCH_STREAM_IDLE_TIMEOUT_MS,
+    DEFAULT_SEARCH_STREAM_IDLE_TIMEOUT_MS,
+  );
+}
 
 function isSearchResponse(value: unknown): value is SearchResponse {
   if (!value || typeof value !== "object") return false;
@@ -235,7 +279,9 @@ async function streamGlobalSearch(
         : clientErrorMessage("searchIdleTimeout"),
     );
 
-  armStreamTimeout("first-result", SEARCH_FIRST_RESULT_TIMEOUT_MS);
+  const firstResultTimeoutMs = searchFirstResultTimeoutMs();
+  const idleTimeoutMs = searchStreamIdleTimeoutMs();
+  armStreamTimeout("first-result", firstResultTimeoutMs);
   const searchStartMs = Date.now();
   let response: Response;
   try {
@@ -263,8 +309,8 @@ async function streamGlobalSearch(
         duration_ms: Date.now() - searchStartMs,
         error_code: "timeout",
         error_message: timeoutReason === "first-result"
-          ? "Search timed out waiting for first result (30s)"
-          : "Search timed out due to idle stream (45s)",
+          ? `Search timed out waiting for first result (${Math.round(firstResultTimeoutMs / 1000)}s)`
+          : `Search timed out due to idle stream (${Math.round(idleTimeoutMs / 1000)}s)`,
       });
       throw timeoutError();
     }
@@ -286,7 +332,7 @@ async function streamGlobalSearch(
 
   if (response.status === 401 && typeof window !== "undefined") {
     clearToken();
-    window.location.href = "/login";
+    window.location.href = resolveLoginRedirectPath();
   }
   if (!response.ok || !response.body) {
     clearStreamTimeout();
@@ -340,7 +386,7 @@ async function streamGlobalSearch(
         );
       }
       protocolState.stage = "streaming";
-      armStreamTimeout("idle", SEARCH_STREAM_IDLE_TIMEOUT_MS);
+      armStreamTimeout("idle", idleTimeoutMs);
       handlers.onResult(frame.data);
       return;
     }
@@ -413,7 +459,7 @@ async function streamGlobalSearch(
       if (protocolState.stage === "streaming") {
         // Includes EventSourceResponse ping comments, so a healthy long model
         // generation is kept alive without weakening the first-result limit.
-        armStreamTimeout("idle", SEARCH_STREAM_IDLE_TIMEOUT_MS);
+        armStreamTimeout("idle", idleTimeoutMs);
       }
       buffer += decoder.decode(value, { stream: true });
       let separator = buffer.match(/\r?\n\r?\n/);
@@ -456,10 +502,12 @@ async function streamGlobalSearch(
 
 interface RequestOptions extends RequestInit {
   redirectOnUnauthorized?: boolean;
+  /** Per-request timeout in ms; `null` or `0` disables the automatic timeout guardrail. */
+  timeoutMs?: number | null;
 }
 
 async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
-  const { redirectOnUnauthorized = true, ...requestInit } = opts;
+  const { redirectOnUnauthorized = true, timeoutMs, ...requestInit } = opts;
   const token = getToken();
   const headers: Record<string, string> = {
     ...(requestInit.headers as Record<string, string>),
@@ -471,11 +519,16 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
   if (!headers["Accept-Language"])
     headers["Accept-Language"] = readClientLocale();
 
-  // 30s 超时护栏（SSE 流式接口不走此函数，不受影响）
-  const timeoutSignal = AbortSignal.timeout(30_000);
-  const signal = requestInit.signal
-    ? AbortSignal.any([requestInit.signal, timeoutSignal])
-    : timeoutSignal;
+  const effectiveTimeoutMs =
+    timeoutMs === null || timeoutMs === 0
+      ? null
+      : (timeoutMs ?? resolveRequestTimeoutMs("default"));
+  const timeoutSignal =
+    effectiveTimeoutMs !== null ? AbortSignal.timeout(effectiveTimeoutMs) : null;
+  const signal =
+    requestInit.signal && timeoutSignal
+      ? AbortSignal.any([requestInit.signal, timeoutSignal])
+      : (requestInit.signal ?? timeoutSignal ?? undefined);
 
   const method = requestInit.method ?? "GET";
   const startMs = Date.now();
@@ -498,7 +551,7 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
       duration_ms: durationMs,
       error_code: isTimeout ? "timeout" : isAbort ? "aborted" : "network",
       error_message: isTimeout
-        ? "Request timed out after 30s"
+        ? `Request timed out after ${Math.round((effectiveTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS) / 1000)}s`
         : isAbort
           ? "Request was cancelled"
           : "Network error — server unreachable or DNS failure",
@@ -521,7 +574,7 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
     redirectOnUnauthorized
   ) {
     clearToken();
-    window.location.href = "/login";
+    window.location.href = resolveLoginRedirectPath();
   }
 
   if (!res.ok) {
@@ -710,17 +763,13 @@ export const api = {
         body: JSON.stringify(b),
       },
     ),
-  setup302MinerU: () =>
-    request<{ config: ModelConfig; capabilities: Capabilities }>(
-      "/api/v1/system/model-config/mineru/302",
-      { method: "POST" },
-    ),
   testModelConfig: (b?: ModelConfigPatch) =>
     request<{ ok: boolean; message: string }>(
       "/api/v1/system/model-config/test",
       {
         method: "POST",
         body: b ? JSON.stringify(b) : undefined,
+        timeoutMs: resolveRequestTimeoutMs("long"),
       },
     ),
 
@@ -808,6 +857,7 @@ export const api = {
     return request<Doc>(`/api/v1/sources/${sid}/documents`, {
       method: "POST",
       body: fd,
+      timeoutMs: resolveRequestTimeoutMs("long"),
     });
   },
   reprocessDocument: (sid: string, did: string) =>
@@ -959,6 +1009,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify(b),
       signal,
+      timeoutMs: resolveRequestTimeoutMs("long"),
     }),
 
   // 知识宇宙：统计轮廓 + 原子时间线与显式探索
@@ -1045,6 +1096,7 @@ export const api = {
     request<BackgroundJob>("/api/v1/universe/rebuild", {
       method: "POST",
       signal,
+      timeoutMs: resolveRequestTimeoutMs("long"),
     }),
   getJob: (id: string, signal?: AbortSignal) =>
     request<BackgroundJob>(`/api/v1/jobs/${id}`, { signal }),
@@ -1123,6 +1175,7 @@ export const api = {
       {
         method: "POST",
         body: fd,
+        timeoutMs: resolveRequestTimeoutMs("long"),
       },
     );
   },
@@ -1219,6 +1272,7 @@ export const api = {
       method: "POST",
       body: fd,
       headers: { "X-OCTX-Transfer-ID": transferId },
+      timeoutMs: resolveRequestTimeoutMs("long"),
     });
   },
   decideOctxImport: (

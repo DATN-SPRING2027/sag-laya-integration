@@ -74,8 +74,8 @@ _KNOWN_EMBEDDING_DIMENSIONS: dict[str, int] = {
     "baai/bge-large-en-v1.5": 1024,
     "baai/bge-m3": 1024,
     "bge-m3": 1024,
-    "qwen/qwen3-embedding-4b": 1024,
-    "qwen3-embedding-4b": 1024,
+    "qwen/qwen3-embedding-4b": 2560,
+    "qwen3-embedding-4b": 2560,
     "qwen/qwen3-embedding-0.6b": 1024,
     "qwen3-embedding-0.6b": 1024,
     "qwen/qwen3-embedding-8b": 4096,
@@ -89,6 +89,35 @@ _KNOWN_EMBEDDING_DIMENSIONS: dict[str, int] = {
     "nomic-embed-text": 768,
     "mxbai-embed-large": 1024,
 }
+
+_KNOWN_EMBEDDING_MAX_TOKENS: dict[str, int] = {
+    "bge-large-en-v1.5": 512,
+    "baai/bge-large-en-v1.5": 512,
+    "bge-base-en-v1.5": 512,
+    "baai/bge-base-en-v1.5": 512,
+    "bge-small-en-v1.5": 512,
+    "baai/bge-small-en-v1.5": 512,
+    "mxbai-embed-large": 512,
+    "baai/bge-m3": 8192,
+    "bge-m3": 8192,
+    "qwen/qwen3-embedding-0.6b": 8192,
+    "qwen3-embedding-0.6b": 8192,
+    "qwen/qwen3-embedding-4b": 8192,
+    "qwen3-embedding-4b": 8192,
+    "qwen/qwen3-embedding-8b": 8192,
+    "qwen3-embedding-8b": 8192,
+    "text-embedding-3-small": 8191,
+    "openai/text-embedding-3-small": 8191,
+    "text-embedding-3-large": 8191,
+    "openai/text-embedding-3-large": 8191,
+    "text-embedding-ada-002": 8191,
+    "openai/text-embedding-ada-002": 8191,
+    "nomic-embed-text": 8192,
+}
+
+QWEN3_QUERY_INSTRUCT = (
+    "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: "
+)
 
 
 def resolve_embedding_dimensions(
@@ -107,6 +136,42 @@ def resolve_embedding_dimensions(
     if normalized in _KNOWN_EMBEDDING_DIMENSIONS:
         return _KNOWN_EMBEDDING_DIMENSIONS[normalized]
     return 1024
+
+
+def resolve_embedding_max_tokens(
+    model_name: str | None = None,
+    configured_max_tokens: int | None = None,
+) -> int:
+    """Resolve embedding max token budget from explicit config or known model limits (default 512)."""
+    if configured_max_tokens is not None and configured_max_tokens != "":
+        if isinstance(configured_max_tokens, bool):
+            raise ValueError(f"Invalid embedding max_tokens: {configured_max_tokens!r}")
+        limit = int(configured_max_tokens)
+        if limit <= 0:
+            raise ValueError(f"Embedding max_tokens must be positive, got {limit}")
+        return limit
+    normalized = str(model_name or "").strip().lower()
+    if normalized in _KNOWN_EMBEDDING_MAX_TOKENS:
+        return _KNOWN_EMBEDDING_MAX_TOKENS[normalized]
+    return 512
+
+
+def format_query_for_embedding(
+    query: str,
+    embedder: Any | None = None,
+    *,
+    model_name: str | None = None,
+) -> str:
+    """Apply the Qwen3-Embedding query instruction prefix consistently across all query-embedding call sites."""
+    if not query:
+        return query
+    resolved_model = (
+        str(model_name or "").strip()
+        or str(_attr_from_embedder_or_delegates(embedder, "_model", "model", "model_name") or "").strip()
+    ).lower()
+    if "qwen3-embedding" in resolved_model and not query.startswith("Instruct:"):
+        return f"{QWEN3_QUERY_INSTRUCT}{query}"
+    return query
 
 
 def _attr_from_embedder_or_delegates(embedder: Any | None, *names: str) -> Any:
@@ -608,7 +673,10 @@ def _segment_section_body_blocks_dp(
     mean_adj = sum(adj_cos) / len(adj_cos)
     var_adj = sum((c - mean_adj) ** 2 for c in adj_cos) / len(adj_cos)
     std_adj = math.sqrt(max(0.0, var_adj))
-    tau = max(0.62, min(0.78, mean_adj - 0.35 * std_adj))
+    tau_floor = float(settings.search_dp_tau)
+    tau_ceil = max(tau_floor, 0.78)
+    min_adj_floor = float(settings.search_dp_min_adj)
+    tau = max(tau_floor, min(tau_ceil, mean_adj - 0.35 * std_adj))
 
     prefix_toks = [0] * (m + 1)
     for i, t_cnt in enumerate(body_tokens):
@@ -635,7 +703,7 @@ def _segment_section_body_blocks_dp(
             else:
                 min_adj = min(adj_cos[a : b - 1])
                 has_micro = any(body_tokens[k] < 40 for k in range(a, b))
-                if min_adj < 0.52 or (not has_micro and min_adj < tau):
+                if min_adj < min_adj_floor or (not has_micro and min_adj < tau):
                     continue
 
                 centroid = [0.0] * dim
@@ -653,7 +721,7 @@ def _segment_section_body_blocks_dp(
                     for k in range(a, b)
                 ]
                 min_mem = min(mem_sims)
-                if not ((min_adj >= tau and min_mem >= tau) or (has_micro and min_adj >= 0.52 and seg_toks <= 384)):
+                if not ((min_adj >= tau and min_mem >= tau) or (has_micro and min_adj >= min_adj_floor and seg_toks <= 384)):
                     continue
 
                 cohesion_gain = sum(
@@ -742,11 +810,18 @@ def build_search_units_from_blocks(
     *,
     document_version_id: str,
     security_partition_id: str,
-    max_tokens_per_unit: int = 512,
+    max_tokens_per_unit: int | None = None,
     block_vectors: dict[str, list[float]] | None = None,
 ) -> list[SearchUnit]:
     """Group canonical blocks into search units using section boundaries and semantic vector cohesion."""
     from sag_api.parsing.canonical import _split_atomic_spans, estimate_unicode_tokens
+
+    effective_max_tokens = (
+        int(max_tokens_per_unit)
+        if max_tokens_per_unit is not None
+        else max(64, int(settings.document_chunk_max_tokens))
+    )
+    max_tokens_per_unit = effective_max_tokens
 
     units: list[SearchUnit] = []
     filtered_blocks = [b for b in blocks if not bool(getattr(b, "is_boilerplate", False))]
@@ -954,12 +1029,66 @@ def build_search_units_from_blocks(
     return units
 
 
+_LOCAL_SINGLE_USER_TENANT_ID = "tenant_default"
+_UNMAPPED_DEFAULT_TENANT_SENTINELS = frozenset(
+    {"tenant_default", "tenant_continuum_default"}
+)
+
+
+def resolve_required_tenant_id(
+    tenant_id: str | None,
+    *,
+    context: str,
+    project_id: str | None = None,
+    fallback_candidates: Sequence[str | None] = (),
+) -> str:
+    """Resolve an authoritative tenant_id; fail closed in multi-tenant/Continuum deployments.
+
+    Permits an explicit single-user local fallback (with warning log) ONLY when
+    ``settings.auth_mode != "continuum"``. Under ``auth_mode == "continuum"``, missing,
+    blank, or unmapped default placeholder ``tenant_id`` values raise ``ValueError`` so
+    vectors never leak into a shared default tenant partition.
+    """
+    from sag_api.core.config import settings as runtime_settings
+
+    auth_mode = str(getattr(runtime_settings, "auth_mode", "local") or "local").strip().lower()
+    is_continuum = auth_mode == "continuum"
+
+    for candidate in (tenant_id, *fallback_candidates):
+        if isinstance(candidate, str):
+            cleaned = candidate.strip()
+            if not cleaned:
+                continue
+            if is_continuum and cleaned.lower() in _UNMAPPED_DEFAULT_TENANT_SENTINELS:
+                continue
+            return cleaned
+
+    if is_continuum:
+        raise ValueError(
+            f"tenant_id is required for {context}"
+            + (f" (project_id={project_id})" if project_id else "")
+            + "; fail closed"
+        )
+    log.warning(
+        "Missing tenant_id during %s (project_id=%s, auth_mode=%s); "
+        "using single-user local fallback %s",
+        context,
+        project_id or "",
+        auth_mode,
+        _LOCAL_SINGLE_USER_TENANT_ID,
+    )
+    return _LOCAL_SINGLE_USER_TENANT_ID
+
+
+_resolve_required_tenant_id = resolve_required_tenant_id
+
+
 def build_qdrant_payload(
     unit: SearchUnit,
     *,
     version: DocumentVersion,
     project_id: str = "",
-    tenant_id: str = "tenant_default",
+    tenant_id: str | None = None,
     content: str | None = None,
     source_id: str | None = None,
     document_id: str | None = None,
@@ -970,6 +1099,11 @@ def build_qdrant_payload(
     embedding_model_signature: str | None = None,
 ) -> dict[str, Any]:
     """Build Qdrant point payload including pre-provisioned tree routing fields and retrieval locators."""
+    resolved_tenant_id = resolve_required_tenant_id(
+        tenant_id,
+        context="search indexing payload",
+        project_id=project_id,
+    )
     valid_from_utc = _as_utc(version.valid_from)
     valid_to_utc = _as_utc(version.valid_to)
     effective_from_utc = _as_utc(getattr(version, "effective_from", None))
@@ -985,7 +1119,7 @@ def build_qdrant_payload(
     return {
         "_sag_id": unit.id,
         "search_unit_id": unit.id,
-        "tenant_id": tenant_id,
+        "tenant_id": resolved_tenant_id,
         "project_id": project_id,
         "source_id": source_id,
         "document_id": document_id or getattr(version, "document_id", None),
@@ -1140,7 +1274,7 @@ async def index_search_units_to_qdrant(
     project_id: str,
     units: Sequence[SearchUnit],
     version: DocumentVersion,
-    tenant_id: str = "tenant_default",
+    tenant_id: str | None = None,
     embedder: Any | None = None,
     blocks_by_id: dict[str, CanonicalBlock] | None = None,
     source_id: str | None = None,
@@ -1157,6 +1291,11 @@ async def index_search_units_to_qdrant(
     )
     from sag_api.parsing.canonical import estimate_unicode_tokens
 
+    tenant_id = resolve_required_tenant_id(
+        tenant_id,
+        context="search indexing",
+        project_id=project_id,
+    )
     collection_name = f"search_units_{project_id}"
     if not units:
         return 0
@@ -1956,13 +2095,15 @@ async def run_search_indexing_stage(
 
     doc = await session.get(Document, document_version.document_id)
     ing_run = await session.get(IngestionRun, run_id) if run_id else None
-    if not tenant_id:
-        if doc and doc.tenant_id:
-            tenant_id = doc.tenant_id
-        elif ing_run and ing_run.tenant_id:
-            tenant_id = ing_run.tenant_id
-    if not tenant_id:
-        tenant_id = "tenant_default"
+    tenant_id = resolve_required_tenant_id(
+        tenant_id,
+        context="search indexing",
+        project_id=project_id,
+        fallback_candidates=(
+            doc.tenant_id if doc else None,
+            ing_run.tenant_id if ing_run else None,
+        ),
+    )
 
     # 1. Fetch canonical blocks
     blocks = (

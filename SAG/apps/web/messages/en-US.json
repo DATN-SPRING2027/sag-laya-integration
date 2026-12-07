@@ -274,7 +274,8 @@
     "openSource": "Open source {number}",
     "source": "Source {number}",
     "openSessionSource": "Jump to session turn {ref}",
-    "sessionSource": "Session evidence {ref}"
+    "sessionSource": "Session evidence {ref}",
+    "operationalSource": "Live operational evidence {ref}"
   },
   "SourceForm": {
     "created": "Source created. You can upload documents now.",
@@ -669,7 +670,6 @@
     "saved": "Settings saved and applied",
     "saveFailed": "Failed to save settings",
     "testFailed": "Test failed",
-    "mineruEnabled": "MinerU 2.5 enabled with the existing 302.AI key",
     "mineruFailed": "Failed to configure MinerU",
     "loadErrorTitle": "Failed to load",
     "retry": "Retry",
@@ -733,14 +733,49 @@
     "mineruProviderOfficial": "MinerU Official",
     "mineruVersion": "MinerU version",
     "mineruModel": "MinerU model",
-    "mineru302Pricing": "302 MinerU is billed by PDF page. Refer to the provider’s current pricing.",
     "mineruOfficialPricing": "Uses your MinerU API token and follows the official precise API pricing.",
-    "reuse302Key": "Reuse existing 302 key",
     "secretDescription": "The key is never displayed. Leave blank to keep the current value.",
     "testing": "Testing…",
     "testGeneration": "Test generation model",
     "saving": "Saving…",
-    "save": "Save and apply"
+    "save": "Save and apply",
+    "effectiveContextWindow": "Effective context window (optional)",
+    "effectiveContextWindowPlaceholder": "Use full context window",
+    "effectiveContextWindowDescription": "Optional tighter token budget cap for prompt assembly; leave blank to use the full context window.",
+    "embeddingBaseUrlPlaceholder": "https://api.openai.com/v1",
+    "decisionRouterTitle": "Decision Router",
+    "decisionRouterDescription": "Optional intent classifier that decides whether a query needs retrieval. Falls back to retrieval when disabled or on error.",
+    "decisionRouterRowTitle": "Decision model",
+    "decisionRouterRowDescription": "Configured independently from the main generation and extraction LLM.",
+    "decisionRouterProviderLabel": "Decision Router",
+    "decisionRouterDisabled": "Disabled — always retrieve",
+    "decisionRouterSiliconFlow": "SiliconFlow",
+    "decisionRouterOpenAiCompatible": "OpenAI-compatible",
+    "decisionRouterMainLlm": "Reuse main LLM",
+    "decisionRouterDisabledDescription": "Skips intent routing; every question proceeds directly to retrieval.",
+    "decisionRouterKeyConfigured": "Router API key is configured.",
+    "decisionRouterKeyMissing": "Add an API key to enable external routing; without it, SAG falls back to retrieval.",
+    "decisionRouterMainLlmDescription": "Uses the configured main generation model for intent classification.",
+    "decisionRouterModelLabel": "Decision model ID",
+    "decisionRouterModelPlaceholder": "Enter decision model ID",
+    "decisionRouterApiKeyLabel": "Router API Key",
+    "decisionRouterSecretDescription": "Saved on SAG and never sent back to the browser. Save settings before running a test.",
+    "decisionRouterTestTitle": "Test Decision Router",
+    "decisionRouterTestPlaceholder": "Enter a sample question",
+    "decisionRouterTestDefaultQuery": "Hello, how are you today?",
+    "decisionRouterTestButton": "Test router",
+    "decisionRouterFallbackToast": "Decision Router fell back to retrieval: {reason}",
+    "decisionRouterSuccessToast": "Classified by {model} in {latency}ms",
+    "decisionRouterErrorToast": "Unable to reach Decision Router",
+    "decisionRouterUnknownReason": "unknown",
+    "decisionRouterResultLabel": "Result:",
+    "decisionRouterModelBadge": "Model: {model}",
+    "decisionRouterFallbackBadge": "Fallback: {reason}",
+    "decisionRouterIntentLabel": "Intent:",
+    "decisionRouterIntentChitchat": "Chitchat",
+    "decisionRouterIntentRetrieval": "Retrieval",
+    "decisionRouterLatencyLabel": "Latency:",
+    "decisionRouterConfidenceLabel": "Confidence:"
   },
   "AgentSettings": {
     "saved": "Assistant settings saved",
@@ -982,7 +1017,8 @@
     "turnUnavailable": "The referenced conversation turn is no longer available in this thread",
     "inspectContext": "Context audit",
     "inspectContextAria": "Open session Context Inspector",
-    "inspectContextTooltip": "Inspect session evidence, token budget, and decision superseding lineage"
+    "inspectContextTooltip": "Inspect session evidence, token budget, and decision superseding lineage",
+    "toolArgumentsLabel": "Arguments"
   },
   "Citations": {
     "visitExternal": "Visit external source: {title}",
@@ -1023,7 +1059,8 @@
       "SUPERSEDED": "Superseded",
       "NEGATED": "Negated",
       "OPEN_ISSUE": "Open issue"
-    }
+    },
+    "operational": "Live operational data"
   },
   "PromptPreview": {
     "open": "View this run’s model input",
@@ -1064,7 +1101,12 @@
       "getEntity": "Look up entity",
       "getTime": "Check time",
       "webSearch": "Search the web",
-      "openWebPage": "Open webpage"
+      "openWebPage": "Open webpage",
+      "readDocumentSection": "Read document section",
+      "expandEvidence": "Expand evidence",
+      "listDocuments": "List documents",
+      "executeCode": "Run workspace query",
+      "searchTools": "Discover workspace tools"
     },
     "sessionContext": {
       "label": "Session context (ECCE)",
@@ -1073,7 +1115,8 @@
       "selected": "Selected",
       "rejected": "Rejected",
       "budget": "Budget"
-    }
+    },
+    "operational": "Workspace operations"
   },
   "Search": {
     "searching": "Searching",

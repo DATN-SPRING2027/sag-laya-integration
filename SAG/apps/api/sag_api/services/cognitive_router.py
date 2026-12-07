@@ -6,7 +6,6 @@ knowledge tools on factual queries when project sources exist.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -16,23 +15,6 @@ from sag_api.services.decision_router import CHAT_HIGH_CONFIDENCE
 
 CognitiveTier = Literal["tier0_instant", "tier1_fast_grounded", "tier2_deep_ooda"]
 
-_COMPLEX_QUERY_RE = re.compile(
-    r"(?:\bso\s+sánh\b|\bkhác\s+nhau\b|\bđối\s+chiếu\b|\bmâu\s+thuẫn\b|\bngoại\s+lệ\b|"
-    r"\btrừ\s+trường\s+hợp\b|\bthay\s+đổi\b.*\bnhư\s+thế\s+nào\b|\bthay\s+thế\s+bản\s+cũ\b|"
-    r"\bvì\s+sao\b|\btại\s+sao\b|\bnguyên\s+nhân\b|\bdo\s+đâu\b|"
-    r"\bảnh\s+hưởng\b|\btác\s+động\b|\bliên\s+đới\b|\bkéo\s+theo\b|"
-    r"\bdự\s+án\b.*?\b(?:đang\s+)?(?:làm|triển\s+khai|xây\s+dựng|về)\s+(?:cái\s+)?gì\b|\btổng\s+quan\b|"
-    r"\btình\s+hình\s+(?:chung|hiện\s+tại|dự\s+án|nhóm)\b|\bbức\s+tranh\s+chung\b|\bmục\s+tiêu\b|\bphạm\s+vi\b|"
-    r"\bđiểm\s+nghẽn\b|\bnghẽn\s+ở\s+đâu\b|\bvướng\s+ở\s+đâu\b|\brủi\s+ro\b|"
-    r"\bquá\s+tải\b|\bdồn\s+việc\b|\bphân\s+tích\b|\bđánh\s+giá\b|"
-    r"\bnên\s+ưu\s+tiên\b|\bcần\s+(?:ưu\s+tiên|tập\s+trung)\b|"
-    r"\bcompare\b|\bcontrast\b|\bcontradict|\bexception\b|\bdiffers?\s+from\b|"
-    r"\broot\s+cause\b|\bdownstream\b|\bimpact\s+(?:on|of|to)\b|"
-    r"\bwhat\s+is\s+(?:the\s+|this\s+)?project\s+doing\b|\bproject\s+overview\b|"
-    r"\bbottlenecks?\b|\bat\s+risk\b|\bprioriti[sz]e\b|\banaly[sz]e\b)",
-    re.IGNORECASE,
-)
-
 _VOICE_THINKING_BUDGET_CAP = 256
 
 
@@ -41,7 +23,7 @@ def resolve_cognitive_thinking_budget(
     *,
     configured_budget: int | None = None,
 ) -> int:
-    """Return channel-calibrated thinking token budget (256 cap for live voice; configured budget otherwise)."""
+    """Return channel-calibrated thinking token budget (configurable voice cap for live voice; configured budget otherwise)."""
     raw = (
         int(configured_budget)
         if configured_budget is not None
@@ -50,7 +32,11 @@ def resolve_cognitive_thinking_budget(
     if raw <= 0:
         return 0
     if channel_profile == "meeting_voice":
-        return min(raw, _VOICE_THINKING_BUDGET_CAP)
+        voice_cap = max(
+            0,
+            int(getattr(settings, "cognitive_voice_thinking_budget_cap", _VOICE_THINKING_BUDGET_CAP)),
+        )
+        return min(raw, voice_cap)
     return raw
 
 _BRIDGE_EVIDENCE_ROLES = frozenset(
@@ -108,8 +94,11 @@ def select_cognitive_plan(
     )
     is_time_only = needs_time and not needs_retrieval
 
-    # Compute structural & router deep-reasoning cues upfront so open-ended / diagnostic
-    # operational & meeting queries can enter Tier 2 Deep OODA with bounded thinking!
+    # Compute structured router deep-reasoning signals upfront (zero regex gating);
+    # mid-run escalation via evaluate_gear2_escalation handles unexpected gaps/conflicts in 0ms.
+    del query
+    thinking_budget = int(getattr(settings, "cognitive_thinking_budget", 4096))
+    thinking_enabled = thinking_budget > 0
     deep_reasons: list[str] = []
     if hint in {"multi_hop", "entity_relational", "temporal"}:
         deep_reasons.append(f"HINT_{hint.upper()}")
@@ -119,27 +108,26 @@ def select_cognitive_plan(
         deep_reasons.append("TEMPORAL_LINEAGE")
     if "SYSTEMONE_COMPLEX_REASONING" in raw_reasons:
         deep_reasons.append("COMPLEX_REASONING")
-    if _COMPLEX_QUERY_RE.search(query or ""):
-        deep_reasons.append("STRUCTURAL_COMPLEX_CUE")
+    if bool(rd.get("requires_deep_reasoning")):
+        deep_reasons.append("ROUTER_DEEP_REASONING")
 
     pure_session_recall = (
         session_grounded
-        and memory_scope in {"session_history", "full_session_audit"}
+        and memory_scope == "session_history"
         and not operational_available
     )
     can_run_deep = (has_sources or operational_available) and not pure_session_recall
 
     # Operational lane: simple point lookups & direct actions route to Tier 1 Fast Grounded
-    # (with auto-escalation enabled), while open-ended / diagnostic queries enter Tier 2 Deep OODA!
+    # (with bounded thinking & auto-escalation enabled), while deep structured signals enter Tier 2 Deep OODA.
     if question_scope == "application" and operational_available and not is_chat and not is_math_or_transform and not is_time_only:
         if deep_reasons:
             max_iters = max(2, int(getattr(settings, "cognitive_max_ooda_iterations", 3)))
-            thinking_budget = int(getattr(settings, "cognitive_thinking_budget", 4096))
             return CognitiveExecutionPlan(
                 tier="tier2_deep_ooda",
                 reason_codes=(*raw_reasons, *deep_reasons, "TIER2_OPERATIONAL_DEEP"),
                 max_ooda_iterations=max_iters,
-                enable_bounded_thinking=(thinking_budget > 0),
+                enable_bounded_thinking=thinking_enabled,
                 prefer_catalog_tool=False,
                 allow_auto_escalate=False,
                 operational_plane=True,
@@ -148,7 +136,7 @@ def select_cognitive_plan(
             tier="tier1_fast_grounded",
             reason_codes=(*raw_reasons, "TIER1_OPERATIONAL_PLANE"),
             max_ooda_iterations=1,
-            enable_bounded_thinking=False,
+            enable_bounded_thinking=thinking_enabled,
             prefer_catalog_tool=False,
             allow_auto_escalate=True,
             operational_plane=True,
@@ -189,21 +177,20 @@ def select_cognitive_plan(
             tier="tier1_fast_grounded",
             reason_codes=(*raw_reasons, "TIER1_CATALOG"),
             max_ooda_iterations=1,
-            enable_bounded_thinking=False,
+            enable_bounded_thinking=thinking_enabled,
             prefer_catalog_tool=True,
             allow_auto_escalate=bool(has_sources or operational_available),
             operational_plane=operational_available,
         )
 
-    # Tier 2: Deep Interleaved Reasoning for multi-hop, open synthesis, entity-relational, comparison, or causal/impact cues
+    # Tier 2: Deep Interleaved Reasoning for multi-hop, entity-relational, comparison, or temporal lineage cues
     if can_run_deep and deep_reasons:
         max_iters = max(2, int(getattr(settings, "cognitive_max_ooda_iterations", 3)))
-        thinking_budget = int(getattr(settings, "cognitive_thinking_budget", 4096))
         return CognitiveExecutionPlan(
             tier="tier2_deep_ooda",
             reason_codes=(*raw_reasons, *deep_reasons),
             max_ooda_iterations=max_iters,
-            enable_bounded_thinking=(thinking_budget > 0),
+            enable_bounded_thinking=thinking_enabled,
             prefer_catalog_tool=False,
             allow_auto_escalate=False,
             operational_plane=operational_available,
@@ -213,7 +200,7 @@ def select_cognitive_plan(
         tier="tier1_fast_grounded",
         reason_codes=(*raw_reasons, "TIER1_FAST_GROUNDED"),
         max_ooda_iterations=1,
-        enable_bounded_thinking=False,
+        enable_bounded_thinking=thinking_enabled,
         prefer_catalog_tool=False,
         allow_auto_escalate=can_run_deep,
         operational_plane=operational_available,

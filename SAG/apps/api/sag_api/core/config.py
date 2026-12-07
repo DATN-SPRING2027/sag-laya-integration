@@ -13,9 +13,10 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -35,6 +36,24 @@ _INSECURE_SECRETS = frozenset(
         "dev-secret-change-me",
     }
 )
+_LEGACY_DECISION_PROVIDERS = frozenset({"laya", "openrouter"})
+_LEGACY_DECISION_MODELS = frozenset({"typesafe/jev-1.14"})
+_MIGRATED_DECISION_PROVIDER = "siliconflow"
+_MIGRATED_DECISION_MODEL = "Kev-4b"
+
+
+def migrate_legacy_decision_config(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize legacy laya/openrouter decision router fields in one canonical place."""
+    migrated = dict(data)
+    provider = migrated.get("decision_provider")
+    normalized_provider = provider.strip().lower() if isinstance(provider, str) else provider
+    if normalized_provider in _LEGACY_DECISION_PROVIDERS:
+        migrated["decision_provider"] = _MIGRATED_DECISION_PROVIDER
+    elif normalized_provider == "":
+        migrated["decision_provider"] = "disabled"
+    if normalized_provider in _LEGACY_DECISION_PROVIDERS or migrated.get("decision_model") in _LEGACY_DECISION_MODELS:
+        migrated["decision_model"] = _MIGRATED_DECISION_MODEL
+    return migrated
 
 
 def _resolve_default_env_file() -> Path:
@@ -140,6 +159,7 @@ class Settings(BaseSettings):
     document_chunk_max_tokens: int = Field(default=1_000, ge=100, le=100_000)
     document_chunk_mode: Literal["standard", "heading_strict"] = "standard"
     document_extraction_profile: Literal["standard", "concise"] = "concise"
+    document_concise_max_events_per_chunk: int = Field(default=3, ge=1, le=20)
     document_write_event_entity_vectors: bool = False
     document_event_entity_attempts: int = Field(default=2, ge=1, le=3)
     job_max_attempts: int = 3  # 可重试失败的最大尝试次数（含首次）
@@ -218,6 +238,7 @@ class Settings(BaseSettings):
         default=None,
         validation_alias=AliasChoices("sag_qdrant_api_key", "SAG_QDRANT_API_KEY", "SAG_SAG_QDRANT_API_KEY"),
     )
+    qdrant_timeout: float = Field(default=30.0, ge=1.0, le=300.0)
 
     # ── LLM（答案生成 + 抽取）─────────────────────────────────────────
     # 协议、路由规则和技术默认值统一由 model_providers 注册表维护。
@@ -237,13 +258,15 @@ class Settings(BaseSettings):
     # 部署方可显式锁定 LLM 接入配置；普通 SAG_LLM_* 仅作为首次启动默认值。
     lock_llm_config: bool = False
     # 透传给 chat/completions 的额外请求体（JSON），如 {"enable_thinking": false}；
-    # 未配置时对 qwen 系模型通过 LiteLLM reasoning_effort=none 统一关闭思考。
+    # 未显式指定时按 llm_default_thinking 配置决定是否开启思考（默认 False，供后台非对话调用低延迟）。
     llm_extra_body: dict | None = None
+    llm_default_thinking: bool = False
     # ── Cognitive Brain (OODA + Hierarchical Tools + Surgical Repair) ───────
     cognitive_max_ooda_iterations: int = Field(default=2, ge=1, le=4)
-    cognitive_gear2_max_turns: int = Field(default=4, ge=1, le=8)
-    # Bounded interleaved thinking budget for Gear 2 turns on Qwen3.5-35B-A3B (0 disables thinking)
+    cognitive_gear2_max_turns: int = Field(default=8, ge=1, le=16)
+    # Bounded interleaved thinking budget for non-Tier-0 grounded turns (0 disables thinking)
     cognitive_thinking_budget: int = Field(default=4096, ge=0, le=16384)
+    cognitive_voice_thinking_budget_cap: int = Field(default=256, ge=0, le=4096)
     cognitive_stream_verified_mode: Literal[
         "buffered_with_progress", "progressive_then_verify"
     ] = "progressive_then_verify"
@@ -275,9 +298,10 @@ class Settings(BaseSettings):
 
     # ── Embedding（OpenAI-compatible；仅 OpenAI provider 可复用生成配置）───────
     embedding_model: str = "bge-large-en-v1.5"
-    embedding_base_url: str | None = "https://api.302ai.cn/v1"
+    embedding_base_url: str | None = None
     embedding_api_key: str | None = None
     embedding_dimensions: int | None = None
+    embedding_max_tokens: int | None = Field(default=None, ge=64, le=131_072)
     # Per-engine embedding HTTP concurrency. llama.cpp --parallel 1 cannot
     # absorb the zleap default of 8; queued batches hit the client timeout
     # and the indexer rolls the whole document back.
@@ -314,6 +338,7 @@ class Settings(BaseSettings):
     # legacy zleap-sag 引擎在 vector store 不支持 lexical 时自动降级为 vector）。
     search_strategy: SearchStrategy = "multi"
     search_top_k: int = Field(default=8, ge=1)  # Initial adaptive search breadth, not a final result cap.
+    search_open_document_default_chunks: int = Field(default=6, ge=1, le=50)
     # Optional scope budget rejects oversized scopes instead of silently truncating sources.
     search_source_candidate_limit: int = Field(default=0, ge=0)  # 0 = all authorized sources.
     search_source_concurrency: int = Field(default=4, ge=1, le=32)
@@ -333,6 +358,15 @@ class Settings(BaseSettings):
     search_propagation_ppr_alpha: float = Field(default=0.45, gt=0.05, lt=0.95)
     search_propagation_ppr_epsilon: float = Field(default=5e-4, gt=1e-6, le=1e-1)
     search_propagation_ood_min_score: float = Field(default=0.22, ge=0.0, le=1.0)
+    # Optional explicit dense floor for propagation seeds; when None, falls back directly to search_propagation_ood_min_score.
+    search_propagation_seed_dense_floor: float | None = Field(default=None, ge=0.0, le=1.0)
+    search_propagation_artifact_hop1_max_df: int = Field(default=8, ge=1, le=200)
+    search_propagation_artifact_hop2_max_df: int = Field(default=6, ge=1, le=200)
+    search_propagation_max_new_bridges: int = Field(default=5, ge=1, le=20)
+    search_propagation_hub_min_df: int = Field(default=8, ge=2, le=200)
+    # Semantic DP chunking cosine cohesion floors (S06-014)
+    search_dp_tau: float = Field(default=0.62, ge=0.0, le=1.0)
+    search_dp_min_adj: float = Field(default=0.52, ge=0.0, le=1.0)
     # Exact, profile-content-addressed route decisions only.
     search_route_decision_cache_enabled: bool = True
     # Reject Qdrant points missing embedding_model_signature when enabled (mismatched signatures are always rejected).
@@ -341,10 +375,13 @@ class Settings(BaseSettings):
     search_mmr_diversity_weight: float = Field(default=0.5, ge=0.0, le=1.0)
     search_near_duplicate_similarity: float = Field(default=0.98, ge=0.9, le=1.0)
     search_doc_admission_ratio: float = Field(default=0.75, ge=0.0, le=1.0)
+    search_multihop_admission_ratio: float = Field(default=0.72, ge=0.0, le=1.0)
     search_same_doc_penalty_weight: float = Field(default=0.06, ge=0.0, le=0.5)
     search_chinese_segmentation_enabled: bool = False
     # 精确模式（multi）含查询侧 LLM 往返；超时/失败/空结果自动回退快速模式（vector）。
     search_source_timeout: float = 25.0
+    search_event_min_score: float = Field(default=0.30, ge=0.0, le=1.0)
+    search_event_relative_floor_ratio: float = Field(default=0.55, ge=0.0, le=1.0)
     search_fallback_vector: bool = True
     search_reconcile_interval_seconds: int = Field(default=3600, ge=0, le=86400)
 
@@ -356,10 +393,16 @@ class Settings(BaseSettings):
     conflict_vector_top_k: int = Field(default=5, ge=1, le=20)
     conflict_vector_min_cosine: float = Field(default=0.72, ge=0.0, le=0.99)
     conflict_vector_max_cosine: float = Field(default=0.995, ge=0.5, le=1.0)
+    # Optional explicit cosine floor for SCOPED_EXCEPTION audit persistence;
+    # when None, falls back directly to conflict_vector_min_cosine (default 0.72).
+    conflict_scoped_exception_min_cosine: float | None = Field(default=None, ge=0.0, le=1.0)
     conflict_auto_supersede_min_confidence: float = Field(default=0.85, ge=0.5, le=1.0)
     conflict_max_pairs_per_version: int = Field(default=50, ge=1, le=500)
     conflict_classifier_batch_size: int = Field(default=8, ge=1, le=20)
     conflict_classifier_timeout_seconds: float = Field(default=20.0, ge=2.0, le=120.0)
+    conflict_classifier_max_text_chars: int = Field(default=1500, ge=200, le=10_000)
+    dedup_semantic_min_cosine: float = Field(default=0.90, ge=0.0, le=1.0)
+    knowledge_gap_question_max_tokens: int = Field(default=320, ge=32, le=2048)
 
     # ── 检索评测 ────────────────────────────────────────────────────────
     # LLM-as-judge 在评测端点/CLI 里默认开启；线上或不想烧 token 时可临时关闭。
@@ -385,12 +428,37 @@ class Settings(BaseSettings):
     universe_planet_radius_min: float = Field(default=42.0, ge=12.0, le=160.0)
     universe_planet_radius_max: float = Field(default=132.0, ge=48.0, le=360.0)
     universe_planet_radius_scale: float = Field(default=22.0, ge=2.0, le=80.0)
+    universe_tree_incremental_max_delta_ratio: float = Field(default=0.15, ge=0.0, le=1.0)
+    universe_tree_incremental_min_delta: int = Field(default=24, ge=1, le=10_000)
 
     # ── Agent 循环 ──────────────────────────────────────────────────────
     agent_max_steps: int = 6  # 工具调用最大轮数（多轮检索的上界）
     history_keep_recent: int = 8  # 历史压缩时原文保留的最近消息数
     # 只装载最近有界窗口；更旧对话应进入滚动摘要，不做全表回放。
     history_load_limit: int = Field(default=200, ge=1, le=1000)
+    history_budget_ratio: float = Field(default=0.4, gt=0.05, le=0.8)
+    history_compress_max_chars: int = Field(default=12_000, ge=1_000, le=100_000)
+    proposal_confirmation_llm_timeout_seconds: float = Field(default=8.0, ge=0.5, le=60.0)
+    # ── Specialized AI Features (Mind Map, Handover Assist, Research Agent) ─
+    mind_map_max_documents: int = Field(default=24, ge=1, le=200)
+    mind_map_max_units_per_doc: int = Field(default=16, ge=1, le=200)
+    mind_map_max_evidence_units: int = Field(default=60, ge=1, le=500)
+    mind_map_max_tree_depth: int = Field(default=3, ge=1, le=6)
+    mind_map_max_tree_nodes: int = Field(default=60, ge=4, le=300)
+    mind_map_max_children_per_node: int = Field(default=8, ge=1, le=32)
+    mind_map_llm_timeout_seconds: float | None = Field(default=None, ge=0.01, le=300.0)
+    handover_max_evidence_units: int = Field(default=100, ge=1, le=1000)
+    handover_max_indexed_units_per_source: int = Field(default=25, ge=1, le=200)
+    handover_max_blocks_per_unit: int = Field(default=8, ge=1, le=64)
+    handover_max_unit_chars: int = Field(default=1600, ge=200, le=20_000)
+    handover_llm_timeout_seconds: float | None = Field(default=None, ge=0.01, le=300.0)
+    research_default_min_priority: float = Field(default=0.20, ge=0.0, le=1.0)
+    research_default_gap_limit: int = Field(default=10, ge=1, le=100)
+    research_max_gap_candidates: int = Field(default=5, ge=1, le=50)
+    research_max_fetches: int = Field(default=3, ge=1, le=100)
+    research_timeout_seconds: float = Field(default=15.0, gt=0.0, le=60.0)
+    research_max_retries: int = Field(default=2, ge=0, le=5)
+    research_max_redirect_hops: int = Field(default=5, ge=0, le=20)
     # Opt-in ECCE session memory; production default is "off" (legacy bounded history).
     # Offline ECCE benchmark suites override this to "on" on a synthetic corpus.
     session_context_mode: Literal["off", "shadow", "on"] = "off"
@@ -400,6 +468,13 @@ class Settings(BaseSettings):
     session_context_qdrant_sync_enabled: bool = True
     session_context_max_messages: int = Field(default=5000, ge=50, le=50000)
     session_context_full_audit_max_batches: int = Field(default=6, ge=1, le=20)
+    session_context_recent_budget_ratio: float = Field(default=0.35, gt=0.05, le=0.80)
+    session_context_submodular_lambda_red: float = Field(default=0.45, ge=0.0, le=2.0)
+    session_context_submodular_mu_cov: float = Field(default=0.35, ge=0.0, le=2.0)
+    session_context_submodular_red_sim_threshold: float = Field(default=0.86, ge=0.5, le=1.0)
+    session_context_submodular_min_marginal_first: float = Field(default=0.08, ge=0.0, le=1.0)
+    session_context_submodular_min_marginal_new_cov: float = Field(default=0.22, ge=0.0, le=1.0)
+    session_context_submodular_min_marginal_no_new_cov: float = Field(default=0.28, ge=0.0, le=1.0)
     # Default disabled: A/B benchmarks prove Kev-4b adds +53.1% retrieval p50 and +31.4% tokens with 0% recall gain.
     decision_provider: Literal["siliconflow", "openai_compatible", "llm", "disabled"] = "disabled"
     decision_base_url: str | None = None
@@ -412,6 +487,41 @@ class Settings(BaseSettings):
     entailment_verifier_timeout_seconds: float | None = Field(default=None, ge=1.0, le=300.0)
     # Stream assistant tokens progressively instead of buffering until post-gen verification finishes.
     streaming_progressive_enabled: bool = False
+    # ── Web Search (configurable gateway/provider; defaults preserve 302.AI compatibility) ─
+    web_search_base_url: str | None = None
+    web_search_allowed_hosts: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["api.302.ai", "api.302ai.cn"]
+    )
+    web_search_provider: str = Field(default="tavily", min_length=1, max_length=64)
+    web_search_api_key: str | None = None
+
+    @field_validator("web_search_base_url")
+    @classmethod
+    def _validate_web_search_base_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip().rstrip("/")
+        if not normalized:
+            return None
+        parsed = urlsplit(normalized)
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("web_search_base_url must be an HTTP(S) URL without credentials")
+        return normalized
+
+    @field_validator("web_search_provider")
+    @classmethod
+    def _normalize_web_search_provider(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("web_search_provider must be non-empty")
+        return normalized
 
     @field_validator("decision_base_url")
     @classmethod
@@ -463,18 +573,9 @@ class Settings(BaseSettings):
     def _migrate_legacy_decision_config(cls, value: object) -> object:
         if not isinstance(value, dict):
             return value
-        data = dict(value)
-        provider = data.get("decision_provider")
-        normalized_provider = provider.strip().lower() if isinstance(provider, str) else provider
-        if normalized_provider in ("laya", "openrouter"):
-            data["decision_provider"] = "siliconflow"
-        elif normalized_provider == "":
-            data["decision_provider"] = "disabled"
-        if normalized_provider in ("laya", "openrouter") or data.get("decision_model") == "typesafe/jev-1.14":
-            data["decision_model"] = "Kev-4b"
-        return data
+        return migrate_legacy_decision_config(value)
 
-    @field_validator("cors_origins", "mcp_stdio_allowed_commands", mode="before")
+    @field_validator("cors_origins", "mcp_stdio_allowed_commands", "web_search_allowed_hosts", mode="before")
     @classmethod
     def _split_origins(cls, v: object) -> object:
         """允许用逗号分隔的字符串配置列表项。"""
@@ -517,7 +618,12 @@ class Settings(BaseSettings):
             return stripped or None
         return value
 
-    @field_validator("embedding_dimensions", mode="before")
+    @field_validator(
+        "embedding_dimensions",
+        "embedding_max_tokens",
+        "llm_effective_context_window",
+        mode="before",
+    )
     @classmethod
     def _blank_embedding_dimensions_as_none(cls, value: object) -> object:
         """compose 以 ${SAG_EMBEDDING_DIMENSIONS} 透传、变量未设置时注入空串，等价于未配置。"""
@@ -588,7 +694,17 @@ class Settings(BaseSettings):
             raise ValueError("principal_assertion_jwks_url must be a fixed HTTPS URL without credentials")
         return normalized
 
-    @field_validator("service_api_key", "token_pricing_json", "mcp_source_id", "sag_qdrant_api_key", mode="before")
+    @field_validator(
+        "service_api_key",
+        "token_pricing_json",
+        "mcp_source_id",
+        "sag_qdrant_api_key",
+        "llm_base_url",
+        "embedding_base_url",
+        "web_search_base_url",
+        "web_search_api_key",
+        mode="before",
+    )
     @classmethod
     def _blank_optional_str_as_none(cls, value: object) -> object:
         if isinstance(value, str):
@@ -688,12 +804,9 @@ class Settings(BaseSettings):
 
     @property
     def effective_llm_context_window(self) -> int:
-        """Safe runtime context window avoiding phantom 128k budgets on 8B models."""
+        """Runtime context window: honors explicit llm_effective_context_window override, else llm_context_window."""
         if self.llm_effective_context_window is not None:
             return int(self.llm_effective_context_window)
-        lowered = (self.llm_model or "").strip().lower()
-        if ("qwen3-8b" in lowered or lowered.endswith("-8b")) and self.llm_context_window > 32_768:
-            return 32_768
         return int(self.llm_context_window)
 
     @property

@@ -14,12 +14,42 @@ if TYPE_CHECKING:
 
 _MAX_SUFFIX_LEN = 50
 _ISO_DATE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+_RISKY_CONFLICT_STATUSES = frozenset({"ACTIVE_CONFLICT", "SUPERSEDED_BY_UNIT"})
+_RISKY_METADATA_STRING_MARKERS = ("xung đột", "active_conflict", "bản cũ", "superseded")
 
 
 def _extract_field(item: RetrievedSection | Mapping[str, Any], name: str) -> Any:
     if isinstance(item, Mapping):
         return item.get(name)
     return getattr(item, name, None)
+
+
+def has_risky_evidence_metadata(
+    item: RetrievedSection | Mapping[str, Any] | str | None,
+) -> bool:
+    """Return True when evidence metadata indicates a superseded or actively conflicting source.
+
+    When given a structured ``RetrievedSection`` or ``Mapping``, checks ONLY
+    ``is_superseded`` and ``conflict_status`` (never misclassifying a winning
+    ``AUTHORITY_OVERRIDE`` source whose display label contains ``Thay thế bản cũ``).
+    When given a formatted metadata string fallback, excludes ``thay thế bản cũ``
+    before checking standalone risky markers.
+    """
+    if item is None:
+        return False
+    if isinstance(item, str):
+        cleaned = item.lower().replace("thay thế bản cũ", "")
+        return any(marker in cleaned for marker in _RISKY_METADATA_STRING_MARKERS)
+    source: Any = item
+    if isinstance(item, Mapping):
+        nested = item.get("_verifier_meta")
+        if isinstance(nested, Mapping):
+            source = nested
+    if bool(_extract_field(source, "is_superseded")):
+        return True
+    raw_conflict = _extract_field(source, "conflict_status")
+    conflict_status = raw_conflict.strip().upper() if isinstance(raw_conflict, str) else ""
+    return conflict_status in _RISKY_CONFLICT_STATUSES
 
 
 def _format_iso_date(value: Any, *, exclude_sentinel: bool = False) -> str | None:
