@@ -40,8 +40,10 @@ from sag_api.mcp.catalog import (
     handle_read,
     handle_search,
     render_compact_index,
-    require_scope as _require_scope,
     use_scope,
+)
+from sag_api.mcp.catalog import (
+    require_scope as _require_scope,
 )
 from sag_api.mcp.codemode import execute_knowledge_code, run_search_tools
 

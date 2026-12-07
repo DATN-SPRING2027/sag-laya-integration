@@ -67,9 +67,11 @@ class ScopedKnowledgeMCP:
                 await send({"type": "websocket.close", "code": 1008})
             return
 
-        params = parse_qs((scope.get("query_string") or b"").decode())
-        source_id = (params.get("source_id") or [""])[0].strip()
-        mode_param = (params.get("mode") or [""])[0].strip().lower()
+        params = parse_qs((scope.get("query_string") or b"").decode("utf-8", errors="replace"))
+        source_values = [item.strip() for item in (params.get("source_id") or []) if item.strip()]
+        mode_values = [item.strip().lower() for item in (params.get("mode") or []) if item.strip()]
+        source_id = source_values[0] if len(source_values) == 1 else ""
+        mode_param = mode_values[0] if len(mode_values) == 1 else ""
 
         token = _bearer(scope)
         if not token:
@@ -105,7 +107,10 @@ class ScopedKnowledgeMCP:
             await _send_json(send, 404, {"error": "信源不存在或不可访问"})
             return
 
-        if mode_param not in ("", "codemode", "legacy"):
+        if len(source_values) > 1:
+            await _send_json(send, 400, {"error": "CONFLICTING_SOURCE_ID"})
+            return
+        if len(mode_values) > 1 or mode_param not in ("", "codemode", "legacy"):
             await _send_json(send, 400, {"error": "INVALID_MCP_MODE"})
             return
 

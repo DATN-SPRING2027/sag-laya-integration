@@ -26,7 +26,7 @@ from sag_api.mcp.catalog import (
     search_knowledge_tools,
 )
 from sag_api.tools.monty_normalize import normalize_monty_code
-from sag_api.tools.sandbox import SandboxRunner, redact_secrets
+from sag_api.tools.sandbox import SandboxRunner, _redact_value, redact_secrets
 
 log = get_logger("mcp.codemode")
 
@@ -148,18 +148,6 @@ async def _acquire_concurrency_slot(
             state.cond.notify_all()
 
 
-def _redact_value(value: Any) -> Any:
-    if isinstance(value, str):
-        return redact_secrets(value)
-    if isinstance(value, list):
-        return [_redact_value(item) for item in value]
-    if isinstance(value, tuple):
-        return [_redact_value(item) for item in value]
-    if isinstance(value, dict):
-        return {str(k): _redact_value(v) for k, v in value.items()}
-    return value
-
-
 def run_search_tools(query: str = "") -> str:
     """Return full typed signatures and guidance for matching SAG knowledge tools."""
     specs, exact = search_knowledge_tools(query)
@@ -206,6 +194,7 @@ async def execute_knowledge_code(code: str) -> str:
     principal_key = f"{captured_scope.principal.organization_id}:{captured_scope.principal.subject}"
     timeout_seconds = float(settings.mcp_codemode_timeout_seconds)
     max_calls = int(settings.mcp_codemode_max_tool_calls)
+    tools_called: list[str] = []
 
     try:
         async with _acquire_concurrency_slot(principal_key, timeout_seconds=timeout_seconds):
@@ -214,6 +203,7 @@ async def execute_knowledge_code(code: str) -> str:
                 captured_scope=captured_scope,
                 max_calls=max_calls,
                 timeout_seconds=timeout_seconds,
+                tools_called=tools_called,
             )
     except TimeoutError:
         return json.dumps(
@@ -224,10 +214,11 @@ async def execute_knowledge_code(code: str) -> str:
                     f"Knowledge MCP CodeMode execution timed out after {timeout_seconds:.1f}s "
                     "waiting for sandbox capacity or completion."
                 ),
-                "tools_called": [],
-                "tool_call_count": 0,
+                "tools_called": tools_called,
+                "tool_call_count": len(tools_called),
             },
             ensure_ascii=False,
+            allow_nan=False,
         )
 
 
@@ -237,14 +228,16 @@ async def _run_in_sandbox(
     captured_scope: MCPScope,
     max_calls: int,
     timeout_seconds: float,
+    tools_called: list[str],
 ) -> str:
     calls_made = 0
     call_lock = asyncio.Lock()
-    tools_called: list[str] = []
 
     async def _invoke_underlying(tool_name: str, raw_args: dict[str, Any]) -> str:
         nonlocal calls_made
-        clean_name = (tool_name or "").strip()
+        if not isinstance(tool_name, str) or not tool_name.strip():
+            raise ValueError("Tool name must be a non-empty string.")
+        clean_name = tool_name.strip()
         if clean_name in MCP_META_TOOL_NAMES:
             raise ValueError(f"Meta-tool '{clean_name}' cannot be called from inside execute_code.")
         spec = KNOWLEDGE_TOOL_SPECS_BY_NAME.get(clean_name)
@@ -348,7 +341,7 @@ async def _run_in_sandbox(
         }
         if outcome.stdout:
             err_payload["stdout"] = redact_secrets(outcome.stdout)
-        return json.dumps(err_payload, ensure_ascii=False)
+        return json.dumps(err_payload, ensure_ascii=False, allow_nan=False)
 
     redacted_result = _redact_value(outcome.output)
     redacted_stdout = redact_secrets(outcome.stdout or "")
@@ -366,4 +359,4 @@ async def _run_in_sandbox(
             "Script returned None without invoking any tools. "
             "Await your main coroutine and end with a dict, list, or string expression (not top-level return)."
         )
-    return json.dumps(ok_payload, ensure_ascii=False, default=str)
+    return json.dumps(ok_payload, ensure_ascii=False, default=str, allow_nan=False)

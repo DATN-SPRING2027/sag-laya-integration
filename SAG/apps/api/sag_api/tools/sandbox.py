@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import sys
 import time
@@ -41,6 +42,11 @@ _MONTY_SYNTAX_ERROR = getattr(_monty, "MontySyntaxError", None)
 _MONTY_RUNTIME_ERROR = getattr(_monty, "MontyRuntimeError", None)
 
 
+_SENSITIVE_KEY_RE = re.compile(
+    r"(?i)^(?:authorization|cookie|set-cookie|x-csrf-token|x-sag-principal-assertion|api[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|password|client[_-]?secret)$"
+)
+
+
 def redact_secrets(text: str) -> str:
     """Redact common bearer tokens, API keys, and JWTs from sandbox text output."""
     if not text:
@@ -51,16 +57,51 @@ def redact_secrets(text: str) -> str:
     return cleaned
 
 
-def _redact_value(value: Any) -> Any:
+def _redact_all_leaves(value: Any, *, depth: int = 0) -> Any:
+    if depth > 32:
+        return "[REDACTED]"
+    if isinstance(value, (list, tuple)):
+        return [_redact_all_leaves(item, depth=depth + 1) for item in value]
+    if isinstance(value, dict):
+        return {
+            redact_secrets(str(k)): _redact_all_leaves(v, depth=depth + 1)
+            for k, v in value.items()
+        }
+    return "[REDACTED]"
+
+
+def _redact_value(value: Any, *, _seen: set[int] | None = None, _depth: int = 0) -> Any:
+    if _depth > 32:
+        return "[TRUNCATED_DEPTH]"
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
     if isinstance(value, str):
         return redact_secrets(value)
-    if isinstance(value, list):
-        return [_redact_value(item) for item in value]
-    if isinstance(value, tuple):
-        return [_redact_value(item) for item in value]
-    if isinstance(value, dict):
-        return {str(k): _redact_value(v) for k, v in value.items()}
-    return value
+    if value is None or isinstance(value, (bool, int)):
+        return value
+
+    seen = _seen if _seen is not None else set()
+    obj_id = id(value)
+    if obj_id in seen:
+        return "[CIRCULAR]"
+    seen.add(obj_id)
+    try:
+        if isinstance(value, list):
+            return [_redact_value(item, _seen=seen, _depth=_depth + 1) for item in value]
+        if isinstance(value, tuple):
+            return [_redact_value(item, _seen=seen, _depth=_depth + 1) for item in value]
+        if isinstance(value, dict):
+            cleaned: dict[str, Any] = {}
+            for k, v in value.items():
+                key_str = redact_secrets(str(k))
+                if _SENSITIVE_KEY_RE.match(key_str) and v not in (None, "", []):
+                    cleaned[key_str] = _redact_all_leaves(v, depth=_depth + 1)
+                else:
+                    cleaned[key_str] = _redact_value(v, _seen=seen, _depth=_depth + 1)
+            return cleaned
+        return value
+    finally:
+        seen.discard(obj_id)
 
 
 def _default_execution_clock() -> Literal["cpu", "wall"]:
@@ -246,7 +287,9 @@ class SandboxRunner:
 
         try:
             serialized_out = (
-                json.dumps(redacted_output, ensure_ascii=False, default=str).encode("utf-8")
+                json.dumps(redacted_output, ensure_ascii=False, default=str, allow_nan=False).encode(
+                    "utf-8"
+                )
                 if redacted_output is not None
                 else b""
             )

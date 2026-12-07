@@ -69,7 +69,7 @@ def normalize_monty_code(
                 isinstance(stmt, ast.ImportFrom)
                 and stmt.module in INJECTED_IMPORT_MODULES
                 and stmt.names
-                and all(alias.name in injected_names for alias in stmt.names)
+                and all(alias.name in injected_names and alias.asname is None for alias in stmt.names)
             ):
                 changed = True
                 continue

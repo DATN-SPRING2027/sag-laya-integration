@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import json
 import re
 from collections.abc import Iterable, Mapping
@@ -10,12 +9,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sag_api.tools.base import Tool, ToolContext, ToolMeta, ToolResult
-from sag_api.tools.monty_normalize import (
-    INJECTED_IMPORT_MODULES as _INJECTED_IMPORT_MODULES,
-    MontyNextCompatTransformer as _MontyNextCompatTransformer,
-    has_zero_required_args as _has_zero_required_args,
-    normalize_monty_code as _normalize_monty_code,
-)
+from sag_api.tools.monty_normalize import normalize_monty_code as _normalize_monty_code
 from sag_api.tools.operational_catalog import (
     OPERATIONAL_TOOL_DENYLIST,
     OperationalCatalog,

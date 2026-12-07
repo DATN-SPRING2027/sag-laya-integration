@@ -439,6 +439,7 @@ async def test_main_lifespan_starts_mcp_sandbox_runner_when_operational_plane_di
     monkeypatch, tmp_path
 ) -> None:
     import contextlib
+
     from sag_api import main as sag_main
     from sag_api.core.config import settings
     from sag_api.mcp.codemode import get_mcp_sandbox_runner
@@ -536,3 +537,129 @@ def _parse_mcp_call_payload(resp: httpx.Response) -> dict:
     body_obj = _parse_mcp_response_json(resp)
     text = "".join(item.get("text", "") for item in body_obj["result"]["content"])
     return json.loads(text)
+
+
+@pytest.mark.asyncio
+async def test_adversarial_edge_cases_nan_alias_dict_key_redaction_timeout_and_raw_query(
+    monkeypatch,
+) -> None:
+    import math
+
+    from sag_api.core.config import settings
+    from sag_api.mcp import mount as mcp_mount
+    from sag_api.tools.monty_normalize import normalize_monty_code
+
+    # 1. Aliased import is preserved by normalize_monty_code (never stripped silently)
+    aliased_src = "from tools import search as s\nawait s(query='hi')"
+    normalized_alias = normalize_monty_code(aliased_src, injected_names={"search", "call_tool"})
+    assert "from tools import search as s" in normalized_alias
+
+    # 2. NaN/Infinity become strict RFC-8259 null + dict keys & sensitive values are redacted
+    mcp = build_source_mcp()
+    src = _source("src-edge", "Edge Source")
+    principal = _principal("u-edge", ("proj-edge",))
+
+    async def _slow_chunk(*_args, **_kwargs):
+        await asyncio.sleep(0.25)
+        return None
+
+    mgr = SimpleNamespace(get_chunk=_slow_chunk)
+    with use_scope(mgr, [src], principal):
+        raw_nan = await mcp._tool_manager.call_tool(
+            "execute_code",
+            {
+                "code": (
+                    "{'nan': float('nan'), 'inf': float('inf'), "
+                    "'Bearer secretKey1234567890': 'val', "
+                    "'authorization': {'token': 'raw-secret-val'}}"
+                )
+            },
+        )
+        raw_text = _extract_text(raw_nan)
+
+        def _reject_nan(constant: str):
+            raise ValueError(f"Non-RFC JSON constant: {constant}")
+
+        parsed_nan = json.loads(raw_text, parse_constant=_reject_nan)
+        assert parsed_nan["status"] == "ok"
+        assert parsed_nan["result"]["nan"] is None
+        assert parsed_nan["result"]["inf"] is None
+        assert "secretKey1234567890" not in raw_text
+        assert "raw-secret-val" not in raw_text
+        assert "[REDACTED]" in raw_text
+        assert not math.isnan(0.0)
+
+        # Non-str tool name in call_tool raises clean error rather than uncaught host bug
+        raw_bad_call = await mcp._tool_manager.call_tool(
+            "execute_code",
+            {"code": "x = 123\nawait call_tool(x, {})"},
+        )
+        bad_call_obj = json.loads(_extract_text(raw_bad_call))
+        assert bad_call_obj["status"] != "ok"
+
+        # Slow tool timeout preserves tools_called accumulated before timeout
+        monkeypatch.setattr(settings, "mcp_codemode_timeout_seconds", 0.08)
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        session_factory = async_sessionmaker(engine, expire_on_commit=False)
+        monkeypatch.setattr("sag_api.core.db.SessionLocal", session_factory)
+
+        slow_raw = await mcp._tool_manager.call_tool(
+            "execute_code",
+            {"code": "await list_sources()\nawait get_chunk('c-slow')"},
+        )
+        slow_obj = json.loads(_extract_text(slow_raw))
+        assert slow_obj["status"] == "timeout"
+        assert slow_obj["tools_called"] == ["list_sources", "get_chunk"]
+        await engine.dispose()
+
+    # 3. Non-UTF-8 raw bytes and conflicting query params never crash ASGI mount
+    monkeypatch.setattr(mcp_mount, "authenticate_user_token", AsyncMock(return_value=SimpleNamespace(id="u1")))
+    monkeypatch.setattr(
+        mcp_mount,
+        "get_principal_assertion_verifier",
+        lambda: SimpleNamespace(verify=AsyncMock(return_value=principal)),
+    )
+    monkeypatch.setattr(mcp_mount, "list_sources", AsyncMock(return_value=[src]))
+
+    fake_app = FastAPI()
+    fake_app.state.engine_manager = SimpleNamespace()
+    sent_messages: list[dict] = []
+
+    async def _recv():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def _send(msg: dict):
+        sent_messages.append(msg)
+
+    wrapper = mcp_mount.ScopedKnowledgeMCP(fake_app, AsyncMock())
+    monkeypatch.setattr(mcp_mount, "SessionLocal", lambda: _DummyAsyncCtx())
+
+    for qs in [b"mode=codemode&\xff=1", b"mode=codemode&mode=legacy", b"source_id=s1&source_id=s2"]:
+        sent_messages.clear()
+        await wrapper(
+            {
+                "type": "http",
+                "query_string": qs,
+                "headers": [
+                    (b"authorization", b"Bearer tok"),
+                    (b"x-sag-principal-assertion", b"assertion-1"),
+                ],
+            },
+            _recv,
+            _send,
+        )
+        if qs.startswith(b"mode=codemode&\xff"):
+            assert wrapper._mcp.await_count == 1
+        else:
+            assert sent_messages[0]["status"] == 400
+
+
+class _DummyAsyncCtx:
+    async def __aenter__(self):
+        return SimpleNamespace()
+
+    async def __aexit__(self, *args):
+        return None
+
