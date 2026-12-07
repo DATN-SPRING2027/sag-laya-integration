@@ -12,8 +12,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+from sag_api.core.logging import get_logger
+
 if TYPE_CHECKING:
     from sag_api.tools.operational_ipc import OperationalIpcClient
+
+log = get_logger("codemode.catalog")
 
 WritePolicy = Literal["read", "safe_write", "confirm"]
 
@@ -271,7 +275,11 @@ class OperationalCatalog:
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> OperationalCatalog:
-        raw_tools = payload.get("tools") or []
+        if not isinstance(payload, Mapping):
+            payload = {}
+        raw_tools = payload.get("tools")
+        if not isinstance(raw_tools, (list, tuple)):
+            raw_tools = ()
         specs: list[OperationalToolSpec] = []
         for item in raw_tools:
             if not isinstance(item, Mapping):
@@ -403,8 +411,22 @@ class OperationalCatalog:
         )
 
     def render_tool_signature(self, tool: OperationalToolSpec) -> str:
-        props = tool.input_schema.get("properties") or {}
-        required = set(tool.input_schema.get("required") or ())
+        raw_props = (
+            tool.input_schema.get("properties")
+            if isinstance(tool.input_schema, Mapping)
+            else None
+        )
+        props = raw_props if isinstance(raw_props, Mapping) else {}
+        raw_required = (
+            tool.input_schema.get("required")
+            if isinstance(tool.input_schema, Mapping)
+            else None
+        )
+        required = (
+            set(raw_required)
+            if isinstance(raw_required, (list, tuple, set, frozenset))
+            else set()
+        )
         params: list[str] = []
         param_notes: list[str] = []
         for pname, pschema in props.items():
@@ -473,9 +495,15 @@ class OperationalCatalog:
                 for p in _TOKEN_RE.findall(_strip_accents(tool.description))
                 if p != "continuum"
             }
+            raw_props = (
+                tool.input_schema.get("properties")
+                if isinstance(tool.input_schema, Mapping)
+                else None
+            )
+            prop_keys = raw_props.keys() if isinstance(raw_props, Mapping) else ()
             prop_parts = set(
                 _TOKEN_RE.findall(
-                    " ".join(str(k).lower() for k in (tool.input_schema.get("properties") or {}).keys())
+                    " ".join(str(k).lower() for k in prop_keys)
                 )
             )
             score = 0.0
@@ -555,6 +583,12 @@ class OperationalCatalogCache:
             ):
                 return self._catalog
             payload = await self._client.get_catalog(cap=cap)
+            if not isinstance(payload, Mapping):
+                log.warning(
+                    "Operational catalog IPC returned non-mapping payload (%s); failing closed",
+                    type(payload).__name__,
+                )
+                return OperationalCatalog.from_payload({})
             remote_hash = str(payload.get("hash") or "").strip()
             if self._catalog is not None and remote_hash and remote_hash == self._catalog.catalog_hash:
                 self._fetched_at = time.monotonic()

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import unicodedata
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import date as _iso_date
@@ -42,7 +43,7 @@ _SIGNIFICANT_NUM_RE = re.compile(
 )
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?。！？])\s+|\n+")
 _CLAUSE_CONTRAST_SPLIT_RE = re.compile(
-    r"\s*(?:;\s*|,\s*(?:nhưng|tuy\s+nhiên|song|however|but)\b\s*)",
+    r";[ \t]*+|(?:,[ \t]*+|(?<!\s)\s++)(?:nhưng|tuy\s++nhiên|song|however|but)\b[ \t]*+",
     re.IGNORECASE,
 )
 # Meta-document absence statements describing that retrieved excerpts lack information
@@ -102,11 +103,11 @@ _VI_UNIT_MULTIPLIERS: dict[str, Decimal] = {
 }
 _VI_UNIT_SUFFIX_RE = re.compile(r"^\s*(nghìn|ngàn|triệu|tỷ|tỉ)(?!\w)", re.IGNORECASE)
 _SCALED_UNIT_TOKEN_RE = re.compile(
-    r"(?<!\d)(\d+(?:[.,]\d+)*)\s*(nghìn|ngàn|triệu|tỷ|tỉ)(?!\w)",
+    r"(?<![\d.,])(\d++(?:[.,]\d++)*+)\s*+(nghìn|ngàn|triệu|tỷ|tỉ)(?!\w)",
     re.IGNORECASE,
 )
 _FULL_SCALED_UNIT_RE = re.compile(
-    r"^\s*(\d+(?:[.,]\d+)*)\s*(nghìn|ngàn|triệu|tỷ|tỉ)\s*$",
+    r"^\s*+(\d++(?:[.,]\d++)*+)\s*+(nghìn|ngàn|triệu|tỷ|tỉ)\s*+$",
     re.IGNORECASE,
 )
 
@@ -361,14 +362,23 @@ def _decimal_to_canonical_str(val: Decimal) -> str:
     return format(val.normalize(), "f")
 
 
+def _is_thousands_grouped_number(core: str, *, has_pct: bool) -> bool:
+    """Return True for thousands-grouped integers, excluding 3-decimal percentages like 99.999% or 1.500%."""
+    if not _THOUSANDS_GROUPED_RE.fullmatch(core):
+        return False
+    if has_pct and (core.count(".") + core.count(",")) == 1:
+        return False
+    return True
+
+
 def _normalize_number_variants(token: str) -> set[str]:
     compact = re.sub(r"\s+", "", token.strip())
     has_pct = compact.endswith("%")
     core = compact.rstrip("%")
     variants: set[str] = {compact, core}
     # Only strip separators for genuine thousands-grouped integers (e.g. 1.000.000 / 1,000),
-    # NEVER turn decimals like 3.5 into 35 or 0.5 into 05!
-    if _THOUSANDS_GROUPED_RE.fullmatch(core):
+    # NEVER turn decimals like 3.5 into 35, 0.5 into 05, or 3-decimal percentages like 99.999% into 99999%!
+    if _is_thousands_grouped_number(core, has_pct=has_pct):
         digits_only = re.sub(r"[.,]", "", core)
         val = int(digits_only)
         variants.update({digits_only, f"{val:,}", f"{val:,}".replace(",", ".")})
@@ -603,7 +613,9 @@ def run_deterministic_pre_audit(
                 seen_num.add(full_tok)
                 if _number_matches_passage_boundary(raw_num, has_pct, combined_evidence):
                     continue
-                if has_pct and _number_matches_passage_boundary(raw_num, False, combined_evidence):
+                if has_pct and _number_matches_passage_boundary(
+                    raw_num, False, combined_evidence, pct_semantics=True
+                ):
                     continue
                 suspect.append(full_tok)
 
@@ -935,13 +947,20 @@ def _extract_content_words(text: str) -> set[str]:
     return words
 
 
-def _number_matches_passage_boundary(raw_num: str, has_pct: bool, passage_text: str) -> bool:
+def _number_matches_passage_boundary(
+    raw_num: str,
+    has_pct: bool,
+    passage_text: str,
+    *,
+    pct_semantics: bool = False,
+) -> bool:
     stripped = (raw_num or "").strip()
     if not stripped or not passage_text:
         return False
+    treat_as_pct = has_pct or pct_semantics
 
     # 1) Direct Vietnamese scaled-unit token (e.g. "1,5 triệu", "2 tỷ", "500 nghìn")
-    if not has_pct and (m_scaled := _FULL_SCALED_UNIT_RE.fullmatch(stripped)) is not None:
+    if not treat_as_pct and (m_scaled := _FULL_SCALED_UNIT_RE.fullmatch(stripped)) is not None:
         base = _parse_number_decimal(m_scaled.group(1))
         mult = _VI_UNIT_MULTIPLIERS.get(m_scaled.group(2).lower())
         if base is not None and mult is not None:
@@ -954,17 +973,19 @@ def _number_matches_passage_boundary(raw_num: str, has_pct: bool, passage_text: 
         return False
 
     # 2) Direct calendar date string equivalence (ISO <-> Vietnamese/slash/dash dates)
-    if not has_pct and ("/" in stripped or "-" in stripped):
+    if not treat_as_pct and ("/" in stripped or "-" in stripped):
         corpus_dates = _extract_corpus_calendar_dates(passage_text)
         if corpus_dates and _grounded_date_spans(stripped, corpus_dates):
             return True
 
     # 3) Standard / decimal-comma / thousands-grouped boundary match
-    variants = set(_normalize_number_variants(stripped))
+    variants = set(_normalize_number_variants(f"{stripped}%" if treat_as_pct else stripped))
     for v in variants:
         if v.endswith("%"):
             continue
-        is_decimal = ("." in v or "," in v) and not _THOUSANDS_GROUPED_RE.fullmatch(v)
+        is_decimal = ("." in v or "," in v) and not _is_thousands_grouped_number(
+            v, has_pct=treat_as_pct
+        )
         if has_pct:
             if v.isdigit():
                 zero_opt = r"(?:[.,]0+)?"
@@ -985,7 +1006,7 @@ def _number_matches_passage_boundary(raw_num: str, has_pct: bool, passage_text: 
             return True
 
     # 4) Reverse Vietnamese unit scaling: expanded number ("1.500.000") matching scaled form ("1,5 triệu") in passage
-    if not has_pct:
+    if not treat_as_pct:
         parsed_val = _parse_number_decimal(stripped)
         if parsed_val is not None and parsed_val >= Decimal("1000"):
             if parsed_val.normalize() in _extract_scaled_unit_values(passage_text):
@@ -1012,15 +1033,20 @@ def can_fast_pass_claim_audit(
     """
     if not search_context_called or not (answer or "").strip() or not evidence_by_n:
         return False
+    norm_query = unicodedata.normalize("NFC", query or "")
+    norm_answer = unicodedata.normalize("NFC", answer or "")
+    norm_evidence = {
+        k: unicodedata.normalize("NFC", str(v or "")) for k, v in evidence_by_n.items()
+    }
     sess_map = session_evidence_by_ref or {}
-    if sess_map or _extract_bracket_refs(answer or "", "S"):
+    if sess_map or _extract_bracket_refs(norm_answer, "S"):
         return False
 
     meta_map = evidence_meta_by_n or {}
     structured_map = structured_meta_by_n or {}
     pre = run_deterministic_pre_audit(
-        answer=answer,
-        evidence_by_n=evidence_by_n,
+        answer=norm_answer,
+        evidence_by_n=norm_evidence,
         session_evidence_by_ref=sess_map,
         evidence_meta_by_n={},
         query="",
@@ -1040,7 +1066,7 @@ def can_fast_pass_claim_audit(
         elif has_risky_evidence_metadata(meta_map.get(n)):
             return False
 
-    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split((answer or "").strip()) if s.strip()]
+    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(norm_answer.strip()) if s.strip()]
     if not sentences:
         return False
 
@@ -1054,7 +1080,7 @@ def can_fast_pass_claim_audit(
             clean_clause = _strip_prose_citation_brackets(clause).strip()
             if not clean_clause:
                 continue
-            cited_ns = [n for n in _extract_document_citation_numbers(clause) if n in evidence_by_n]
+            cited_ns = [n for n in _extract_document_citation_numbers(clause) if n in norm_evidence]
             if not cited_ns:
                 if (
                     len(clean_clause) < 28
@@ -1071,7 +1097,7 @@ def can_fast_pass_claim_audit(
             if _CONTINUOUS_SCRIPT_RE.search(clean_clause):
                 return False
 
-            cited_body = str(evidence_by_n.get(cited_ns[0]) or "")
+            cited_body = norm_evidence.get(cited_ns[0], "")
             all_cited_passages.append(cited_body)
 
             corpus_dates = _extract_corpus_calendar_dates(cited_body)
@@ -1097,12 +1123,13 @@ def can_fast_pass_claim_audit(
             clause_dirs = {
                 " ".join(m.group(0).lower().split()) for m in _DIRECTIONAL_POLARITY_RE.finditer(clean_clause)
             }
-            if clause_dirs:
-                passage_dirs = {
-                    " ".join(m.group(0).lower().split()) for m in _DIRECTIONAL_POLARITY_RE.finditer(cited_body)
-                }
-                if not (clause_dirs <= passage_dirs):
-                    return False
+            passage_dirs = {
+                " ".join(m.group(0).lower().split()) for m in _DIRECTIONAL_POLARITY_RE.finditer(cited_body)
+            }
+            if (clause_dirs and not (clause_dirs <= passage_dirs)) or (
+                passage_dirs and not clause_dirs
+            ):
+                return False
 
             clause_labels = _extract_single_upper_labels(clean_clause)
             if clause_labels:
@@ -1124,10 +1151,10 @@ def can_fast_pass_claim_audit(
     if verified_clause_count < 1:
         return False
 
-    query_words = _extract_content_words(query)
+    query_words = _extract_content_words(norm_query)
     if len(query_words) >= 4:
         combined_answer_and_ev = _extract_content_words(
-            f"{_strip_prose_citation_brackets(answer)}\n" + "\n".join(all_cited_passages)
+            f"{_strip_prose_citation_brackets(norm_answer)}\n" + "\n".join(all_cited_passages)
         )
         if (len(query_words & combined_answer_and_ev) / len(query_words)) < 0.40:
             return False
@@ -1540,7 +1567,6 @@ async def audit_and_repair_grounded_answer(
     search_more_callback: SearchMoreCallback | None = None,
 ) -> ClaimRepairOutcome:
     """Run hybrid claim audit and at most 1 surgical repair round before terminal verdict."""
-    del structured_meta_by_n
     op_map = operational_evidence_by_ref or {}
     if not evidence_by_n and not session_evidence_by_ref and not op_map:
         return ClaimRepairOutcome(answer=answer, answer_status="answered", no_answer_reason=None)
@@ -1550,6 +1576,20 @@ async def audit_and_repair_grounded_answer(
 
     mutable_ev = dict(evidence_by_n)
     mutable_meta = dict(evidence_meta_by_n)
+    if structured_meta_by_n:
+        for n, smeta in structured_meta_by_n.items():
+            if not isinstance(smeta, Mapping) or not has_risky_evidence_metadata(smeta):
+                continue
+            existing_label = (mutable_meta.get(n) or "").strip()
+            flags: list[str] = []
+            if smeta.get("is_superseded"):
+                flags.append("superseded")
+            c_status = str(smeta.get("conflict_status") or "").strip().upper()
+            if c_status and c_status not in {"NONE", "RESOLVED", "AUTHORITY_OVERRIDE"}:
+                flags.append(c_status.lower())
+            tag = f"[risk:{','.join(flags)}]" if flags else "[risk]"
+            if tag not in existing_label:
+                mutable_meta[n] = f"{existing_label} {tag}".strip()
     pre_audit = run_deterministic_pre_audit(
         answer=answer,
         evidence_by_n=mutable_ev,

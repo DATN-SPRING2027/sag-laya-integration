@@ -95,9 +95,12 @@ _TOOL_LABELS = {
 # Numeric knowledge markers are plain ``[n]``, session markers are ``[Sn]``,
 # and operational live-evidence markers are ``[Rn]`` (or compound ``[1, R1]``).
 # A Markdown link label (``[n](https://...)``) is an external link and must not be stripped.
-_CITATION_REFERENCE = re.compile(r"\[(\d+)](?!\(\s*(?:https?:|mailto:)|:\s*(?:https?:|mailto:))", re.IGNORECASE)
+_CITATION_REFERENCE = re.compile(
+    r"(?<![A-Za-z0-9_$])\[(\d+)](?!\(\s*(?:https?:|mailto:)|:\s*(?:https?:|mailto:))",
+    re.IGNORECASE,
+)
 _COMPOUND_CITATION_BRACKET = re.compile(
-    r"\[(\s*(?:\d+|[RS]\d+)(?:\s*[,;、]\s*(?:\d+|[RS]\d+))*)\s*](?!\(\s*(?:https?:|mailto:)|:\s*(?:https?:|mailto:))",
+    r"(?<![A-Za-z0-9_$])\[(\s*(?:\d+|[RS]\d+)(?:\s*[,;、]\s*(?:\d+|[RS]\d+))*)\s*](?!\(\s*(?:https?:|mailto:)|:\s*(?:https?:|mailto:))",
     re.IGNORECASE,
 )
 _ANSWER_URL = re.compile(r"https?://[^\s<>\"'`，。；：！？、（）【】《》]+", re.IGNORECASE)
@@ -983,14 +986,21 @@ def _traceable_answer_citations(
     }
 
 
+def _is_prose_year_citation_token(token: str) -> bool:
+    return len(token) == 4 and token.isdigit() and 1000 <= int(token) <= 2999
+
+
 def _numeric_citation_marker_count(answer: str) -> int:
     count = 0
 
     def observe_reference(match: re.Match[str]) -> str:
         nonlocal count
+        tokens = [token.strip() for token in re.split(r"[,;、]", match.group(1)) if token.strip()]
+        if tokens and all(_is_prose_year_citation_token(tok) for tok in tokens):
+            return match.group(0)
         count += sum(
-            token.strip().isdigit()
-            for token in re.split(r"[,;、]", match.group(1))
+            tok.isdigit() and int(tok) > 0 and not _is_prose_year_citation_token(tok)
+            for tok in tokens
         )
         return match.group(0)
 
@@ -1043,6 +1053,8 @@ def _finalize_answer_citations(
             if number == 0:
                 return match.group(0)
             if number not in traceable:
+                if _is_prose_year_citation_token(token):
+                    return match.group(0)
                 return ""
             if number not in used:
                 used.append(number)
@@ -1055,6 +1067,9 @@ def _finalize_answer_citations(
             numbers = [int(item) for item in raw_items]
             if any(num == 0 for num in numbers):
                 # Citations are 1-indexed; brackets containing 0 (e.g. [0, 1], [0, 100]) are math/index notation.
+                return match.group(0)
+            if all(_is_prose_year_citation_token(item) and int(item) not in traceable for item in raw_items):
+                # Exempt 4-digit prose years like [2025, 2026] matching openai.py:_is_zero_math_bracket.
                 return match.group(0)
             kept_nums: list[str] = []
             for num in numbers:

@@ -60,7 +60,11 @@ async def _authenticate_user_principal(
     user_id = payload.get("sub")
     _require_matching_auth_mode(payload)
     user = await get_user(session, user_id) if user_id else None
-    return (user, "jwt") if user is not None and user.is_active else None
+    if user is None or not user.is_active:
+        return None
+    if settings.auth_mode == "password" and not (user.email or "").strip():
+        return None
+    return (user, "jwt")
 
 
 async def authenticate_user_token(session: AsyncSession, token: str) -> User | None:
@@ -83,6 +87,8 @@ async def get_current_user(
     user = await get_user(session, user_id) if user_id else None
     if user is None or not user.is_active:
         raise AuthError("Người dùng không tồn tại hoặc đã bị vô hiệu hóa")
+    if settings.auth_mode == "password" and not (user.email or "").strip():
+        raise AuthError("Tài khoản chưa có email hợp lệ cho chế độ mật khẩu")
     request.state.user = user
     request.state.auth_kind = "jwt"
     return user

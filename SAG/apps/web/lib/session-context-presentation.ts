@@ -421,18 +421,19 @@ export function cleanTurnExcerpt(text: string, maxChars = 220): string {
 const MAX_DOC_CITATION_NUMBER = 999;
 
 const CITATION_BRACKET_RE =
-  /\[(\s*(?:[1-9]\d*|[SR][1-9]\d*)(?:\s*[,;、]\s*(?:[1-9]\d*|[SR][1-9]\d*))*)\s*\](?!\()/g;
+  /\[(\s*(?:[1-9]\d*|[SR][1-9]\d*)(?:\s*[,;、]\s*(?:[1-9]\d*|[SR][1-9]\d*))*)\s*\](?!\(|:\s*(?:https?:|mailto:))/gi;
 
 /**
- * Shared parser for single (`[1]`, `[S1]`, `[R1]`) and compound
- * (`[1, 2]`, `[S1, S2]`, `[1, S1]`, `[1, R1]`) bracketed citation groups in prose text.
- * Ignores Markdown inline links `[1](https://...)`, array/index accesses like `items[1]`,
- * and 4-digit prose years like `[2026]`.
+ * Shared parser for single (`[1]`, `[S1]`, `[R1]`, case-insensitive `[s1]`, `[r1]`)
+ * and compound (`[1, 2]`, `[S1, S2]`, `[1, S1]`, `[1, r2]`) bracketed citation groups
+ * in prose text. Ignores Markdown inline links `[1](https://...)`, reference
+ * definitions `[1]: https://...`, array/index accesses like `items[1]`, and 4-digit
+ * prose years like `[2026]`.
  */
 export function parseCitationBrackets(text: string): ParsedCitationBracket[] {
   if (!text) return [];
   const results: ParsedCitationBracket[] = [];
-  const re = new RegExp(CITATION_BRACKET_RE.source, "g");
+  const re = new RegExp(CITATION_BRACKET_RE.source, CITATION_BRACKET_RE.flags);
   let match: RegExpExecArray | null;
   while ((match = re.exec(text))) {
     // Do not treat identifier indexing (e.g. `items[1]`, `arr[R1]`) as prose citations.
@@ -450,9 +451,9 @@ export function parseCitationBrackets(text: string): ParsedCitationBracket[] {
     const tokens: ParsedCitationToken[] = [];
     let allMalformedFree = true;
     for (const part of parts) {
-      if (/^S[1-9]\d*$/.test(part)) {
+      if (/^[Ss][1-9]\d*$/.test(part)) {
         tokens.push({ kind: "session", ref: `S${Number.parseInt(part.slice(1), 10)}` });
-      } else if (/^R[1-9]\d*$/.test(part)) {
+      } else if (/^[Rr][1-9]\d*$/.test(part)) {
         tokens.push({ kind: "operational", ref: `R${Number.parseInt(part.slice(1), 10)}` });
       } else if (/^[1-9]\d*$/.test(part)) {
         const parsedNum = Number.parseInt(part, 10);
@@ -478,26 +479,170 @@ export function parseCitationBrackets(text: string): ParsedCitationBracket[] {
   return results;
 }
 
+export interface MatchedCodeFence {
+  marker: string;
+  afterMarker: number;
+  validOpening: boolean;
+  validClosingTail: boolean;
+}
+
+export interface InlineBacktickScanner {
+  /**
+   * Given an opening backtick run `[openStart, openStart + runLength)` outside a
+   * fenced code block, return the exclusive end offset (`closingStart + runLength`)
+   * of its matching CommonMark §6.1 closing backtick run within the same paragraph,
+   * or `-1` if unclosed in this paragraph (literal prose backticks).
+   */
+  findClosingEnd(openStart: number, runLength: number): number;
+}
+
+export function stripLineCr(text: string, start: number, end: number): number {
+  return end > start && text[end - 1] === "\r" ? end - 1 : end;
+}
+
+function isOnlySpacesOrTabs(text: string, start: number, end: number): boolean {
+  for (let i = start; i < end; i++) {
+    const ch = text[i];
+    if (ch !== " " && ch !== "\t") return false;
+  }
+  return true;
+}
+
+function hasCharInRange(text: string, ch: string, start: number, end: number): boolean {
+  const idx = text.indexOf(ch, start);
+  return idx !== -1 && idx < end;
+}
+
+/**
+ * CommonMark §4.5 fenced code block header/closer matcher (strictly O(line length)).
+ * Backtick opening fences cannot contain backticks in their info string; tilde fences may.
+ * Closing fences may only be followed by optional spaces or tabs before line end.
+ */
+export function matchCodeFenceLine(
+  text: string,
+  lineStart: number,
+  lineContentEnd: number,
+): MatchedCodeFence | null {
+  let pos = lineStart;
+  const maxIndent = Math.min(lineContentEnd, lineStart + 4);
+  while (pos < maxIndent && text[pos] === " ") pos++;
+  if (pos - lineStart > 3 || pos >= lineContentEnd) return null;
+
+  const ch = text[pos];
+  if (ch !== "`" && ch !== "~") return null;
+
+  const markerStart = pos;
+  while (pos < lineContentEnd && text[pos] === ch) pos++;
+  if (pos - markerStart < 3) return null;
+
+  const marker = text.slice(markerStart, pos);
+  const backtickInInfo = ch === "`" && hasCharInRange(text, "`", pos, lineContentEnd);
+
+  return {
+    marker,
+    afterMarker: pos,
+    validOpening: !backtickInInfo,
+    validClosingTail: isOnlySpacesOrTabs(text, pos, lineContentEnd),
+  };
+}
+
+function findInlineParagraphLimit(text: string, start: number): number {
+  const length = text.length;
+  const nlIdx = text.indexOf("\n", start);
+  if (nlIdx === -1) return length;
+  let linePos = nlIdx + 1;
+  while (linePos < length) {
+    const nextNl = text.indexOf("\n", linePos);
+    const rawEnd = nextNl === -1 ? length : nextNl;
+    const contentEnd = stripLineCr(text, linePos, rawEnd);
+    if (nextNl !== -1 && isOnlySpacesOrTabs(text, linePos, contentEnd)) {
+      return linePos;
+    }
+    const fence = matchCodeFenceLine(text, linePos, contentEnd);
+    if (fence && fence.validOpening) {
+      return linePos;
+    }
+    if (nextNl === -1) return length;
+    linePos = nextNl + 1;
+  }
+  return length;
+}
+
+function indexParagraphBacktickRuns(
+  text: string,
+  start: number,
+  limit: number,
+): Map<number, number[]> {
+  const runs = new Map<number, number[]>();
+  let pos = start;
+  while (pos < limit) {
+    const idx = text.indexOf("`", pos);
+    if (idx === -1 || idx >= limit) break;
+    let end = idx + 1;
+    while (end < limit && text[end] === "`") end++;
+    const runLen = end - idx;
+    const bucket = runs.get(runLen);
+    if (bucket) bucket.push(idx);
+    else runs.set(runLen, [idx]);
+    pos = end;
+  }
+  return runs;
+}
+
+/**
+ * Create a single-pass amortized-O(N) CommonMark §6.1 paragraph-bounded inline
+ * backtick matcher so unclosed backticks never swallow subsequent paragraphs.
+ */
+export function createInlineBacktickScanner(content: string): InlineBacktickScanner {
+  let paraLimit = -1;
+  let paraRuns = new Map<number, number[]>();
+  let paraCursors = new Map<number, number>();
+
+  return {
+    findClosingEnd(openStart: number, runLength: number): number {
+      const afterStart = openStart + runLength;
+      if (openStart >= paraLimit) {
+        paraLimit = findInlineParagraphLimit(content, afterStart);
+        paraRuns = indexParagraphBacktickRuns(content, afterStart, paraLimit);
+        paraCursors = new Map<number, number>();
+      }
+      const positions = paraRuns.get(runLength);
+      if (!positions || positions.length === 0) return -1;
+      let cursor = paraCursors.get(runLength) ?? 0;
+      while (cursor < positions.length && positions[cursor] < afterStart) {
+        cursor++;
+      }
+      if (cursor < positions.length) {
+        paraCursors.set(runLength, cursor + 1);
+        return positions[cursor] + runLength;
+      }
+      paraCursors.set(runLength, cursor);
+      return -1;
+    },
+  };
+}
+
 function stripMarkdownCodeForCitationScan(content: string): string {
   if (!content) return "";
   let codeFence: string | null = null;
-  let inlineCodeTicks = 0;
   let proseBuffer = "";
+  const inlineBackticks = createInlineBacktickScanner(content);
 
   for (let index = 0; index < content.length;) {
     const lineStart = index === 0 || content[index - 1] === "\n";
-    if (lineStart && inlineCodeTicks === 0) {
-      const fenceMatch = /^( {0,3})(`{3,}|~{3,})/.exec(content.slice(index));
-      if (fenceMatch) {
-        const marker = fenceMatch[2];
-        const newlineIndex = content.indexOf("\n", index);
-        const lineEnd = newlineIndex === -1 ? content.length : newlineIndex + 1;
-        const suffix = content.slice(index + fenceMatch[0].length, lineEnd).trim();
-        if (!codeFence) codeFence = marker;
-        else if (
-          codeFence[0] === marker[0]
-          && marker.length >= codeFence.length
-          && suffix === ""
+    if (lineStart) {
+      const newlineIndex = content.indexOf("\n", index);
+      const lineEnd = newlineIndex === -1 ? content.length : newlineIndex + 1;
+      const rawLineEnd = newlineIndex === -1 ? content.length : newlineIndex;
+      const lineContentEnd = stripLineCr(content, index, rawLineEnd);
+      const fence = matchCodeFenceLine(content, index, lineContentEnd);
+
+      if (codeFence) {
+        if (
+          fence
+          && codeFence[0] === fence.marker[0]
+          && fence.marker.length >= codeFence.length
+          && fence.validClosingTail
         ) {
           codeFence = null;
         }
@@ -505,23 +650,31 @@ function stripMarkdownCodeForCitationScan(content: string): string {
         index = lineEnd;
         continue;
       }
+
+      if (fence && fence.validOpening) {
+        codeFence = fence.marker;
+        proseBuffer += "\n";
+        index = lineEnd;
+        continue;
+      }
     }
 
-    if (!codeFence && content[index] === "`") {
+    if (content[index] === "`") {
       let runLength = 1;
       while (content[index + runLength] === "`") runLength++;
-      if (inlineCodeTicks === 0) inlineCodeTicks = runLength;
-      else if (inlineCodeTicks === runLength) inlineCodeTicks = 0;
-      proseBuffer += " ";
+      const closingEnd = inlineBackticks.findClosingEnd(index, runLength);
+      if (closingEnd !== -1) {
+        proseBuffer += hasCharInRange(content, "\n", index, closingEnd) ? "\n" : " ";
+        index = closingEnd;
+        continue;
+      }
+      // Unclosed backtick run in this paragraph is literal prose (CommonMark §6.1).
+      proseBuffer += content.slice(index, index + runLength);
       index += runLength;
       continue;
     }
 
-    if (!codeFence && inlineCodeTicks === 0) {
-      proseBuffer += content[index];
-    } else if (content[index] === "\n") {
-      proseBuffer += "\n";
-    }
+    proseBuffer += content[index];
     index++;
   }
 

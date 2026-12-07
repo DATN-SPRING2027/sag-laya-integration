@@ -275,9 +275,15 @@ async def _repair_unrequested_cjk_output(
                 max_tokens=400,
                 enable_thinking=False,
             )
-            cleaned = str(repaired or "").strip()
-            if cleaned and not _CJK_OUTPUT_RE.search(cleaned):
-                return cleaned
+            if isinstance(repaired, str):
+                cleaned = repaired.strip()
+                if cleaned and not _CJK_OUTPUT_RE.search(cleaned):
+                    return cleaned
+            else:
+                log.warning(
+                    "meeting-javis CJK repair returned non-string (%s); falling back",
+                    type(repaired).__name__,
+                )
         except Exception as exc:  # noqa: BLE001
             log.warning("meeting-javis CJK repair fallback: %s", exc)
     elif callable(complete_fn):
@@ -287,9 +293,15 @@ async def _repair_unrequested_cjk_output(
                 temperature=0.1,
                 max_tokens=400,
             )
-            cleaned = str(repaired or "").strip()
-            if cleaned and not _CJK_OUTPUT_RE.search(cleaned):
-                return cleaned
+            if isinstance(repaired, str):
+                cleaned = repaired.strip()
+                if cleaned and not _CJK_OUTPUT_RE.search(cleaned):
+                    return cleaned
+            else:
+                log.warning(
+                    "meeting-javis CJK repair returned non-string (%s); falling back",
+                    type(repaired).__name__,
+                )
         except Exception as exc:  # noqa: BLE001
             log.warning("meeting-javis CJK repair fallback: %s", exc)
     else:

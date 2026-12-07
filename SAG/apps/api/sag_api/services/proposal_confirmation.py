@@ -39,46 +39,50 @@ _UI_ACTION_TOKEN_RE = re.compile(
 )
 
 # All patterns below match accent-normalized (NFD-stripped, `đ -> d`) lowercase strings.
-_SPOKEN_PARTICLE_PREFIX = r"(?:(?:um?|o|a|vang|da|roi|dung\s+roi|chuan\s+roi)\s*,?\s*)*"
+# Possessive, non-overlapping separators guarantee strictly linear O(N) matching (zero ReDoS).
+_WS = r"[ \t]++"
+_SEP = r"(?:[ \t]*+,[ \t]*+|[ \t]++)"
+_SPOKEN_PARTICLE_PREFIX = rf"(?:(?:um?|o|a|vang|da|roi|dung{_WS}roi|chuan{_WS}roi){_SEP})*"
+_CANCEL_LEAD_PREFIX = rf"(?:(?:ok(?:ay|e)?|thoi){_SEP})*"
 _POLITE_SUFFIX = (
-    r"(?:\s*,?\s*(?:nhe|nha|a|di|luon|dau|giup\s+toi|giup\s+minh|dum\s+minh|voi|ban|em|anh|chi|please|thanks))*"
+    rf"(?:{_SEP}(?:nhe|nha|a|di|luon|dau|giup{_WS}toi|giup{_WS}minh|dum{_WS}minh|voi|ban|em|anh|chi|please|thanks))*+"
 )
 
 _CONFIRM_EXACT_RE = re.compile(
     r"^"
     + _SPOKEN_PARTICLE_PREFIX
     + r"(?:"
-    r"xac\s+nhan|dong\s+y|chot|duyet|phe\s+duyet|"
-    r"lam\s+(?:di|luon|giup\s+(?:toi|minh))|thuc\s+hien(?:\s+(?:di|luon))?|tiep\s+tuc(?:\s+(?:di|luon))?|"
-    r"trien\s+khai(?:\s+(?:di|luon))?|tao(?:\s+(?:di|luon))?|"
-    r"duoc(?:\s*,?\s*(?:lam|tao|thuc\s+hien|trien\s+khai|chot))?(?:\s+(?:di|luon))?|"
-    r"ok(?:ay|e)?(?:\s*,?\s*(?:lam|tao|thuc\s+hien|trien\s+khai|dong\s+y|xac\s+nhan|chot|duyet|go\s+ahead|proceed|do\s+it))?(?:\s+(?:di|luon))?|"
-    r"dong\s+y\s*,?\s*(?:lam|tao|thuc\s+hien|trien\s+khai|xac\s+nhan)(?:\s+(?:di|luon))?|"
-    r"xac\s+nhan\s*,?\s*(?:lam|tao|thuc\s+hien|trien\s+khai|dong\s+y)(?:\s+(?:di|luon))?|"
-    r"dung\s+roi\s*,?\s*(?:lam|tao|thuc\s+hien|trien\s+khai|xac\s+nhan|chot)(?:\s+(?:di|luon|giup\s+(?:toi|minh)))?|"
-    r"confirm(?:ed)?|yes(?:\s*,?\s*(?:please|confirm|proceed|go\s+ahead|do\s+it|go\s+for\s+it))?|"
-    r"sure(?:\s*,?\s*(?:go\s+ahead|proceed|do\s+it|go\s+for\s+it))?|"
-    r"proceed|go\s+ahead|go\s+for\s+it|do\s+it|approve(?:d)?|"
-    r"lgtm|looks\s+good(?:\s+to\s+me)?|sounds\s+good(?:\s*,?\s*(?:go\s+ahead|proceed|do\s+it))?"
-    r")"
+    + rf"xac{_WS}nhan|dong{_WS}y|chot|duyet|phe{_WS}duyet|"
+    + rf"lam{_WS}(?:di|luon|giup{_WS}(?:toi|minh))|thuc{_WS}hien(?:{_WS}(?:di|luon))?|tiep{_WS}tuc(?:{_WS}(?:di|luon))?|"
+    + rf"trien{_WS}khai(?:{_WS}(?:di|luon))?|tao(?:{_WS}(?:di|luon))?|"
+    + rf"duoc(?:{_SEP}(?:lam|tao|thuc{_WS}hien|trien{_WS}khai|chot))?(?:{_WS}(?:di|luon))?|"
+    + rf"ok(?:ay|e)?(?:{_SEP}(?:lam|tao|thuc{_WS}hien|trien{_WS}khai|dong{_WS}y|xac{_WS}nhan|chot|duyet|go{_WS}ahead|proceed|do{_WS}it))?(?:{_WS}(?:di|luon))?|"
+    + rf"dong{_WS}y{_SEP}(?:lam|tao|thuc{_WS}hien|trien{_WS}khai|xac{_WS}nhan)(?:{_WS}(?:di|luon))?|"
+    + rf"xac{_WS}nhan{_SEP}(?:lam|tao|thuc{_WS}hien|trien{_WS}khai|dong{_WS}y)(?:{_WS}(?:di|luon))?|"
+    + rf"dung{_WS}roi{_SEP}(?:lam|tao|thuc{_WS}hien|trien{_WS}khai|xac{_WS}nhan|chot)(?:{_WS}(?:di|luon|giup{_WS}(?:toi|minh)))?|"
+    + rf"confirm(?:ed)?|yes(?:{_SEP}(?:please|confirm|proceed|go{_WS}ahead|do{_WS}it|go{_WS}for{_WS}it))?|"
+    + rf"sure(?:{_SEP}(?:go{_WS}ahead|proceed|do{_WS}it|go{_WS}for{_WS}it))?|"
+    + rf"proceed|go{_WS}ahead|go{_WS}for{_WS}it|do{_WS}it|approve(?:d)?|"
+    + rf"lgtm|looks{_WS}good(?:{_WS}to{_WS}me)?|sounds{_WS}good(?:{_SEP}(?:go{_WS}ahead|proceed|do{_WS}it))?"
+    + r")"
     + _POLITE_SUFFIX
-    + r"[\s!.,?]*$",
+    + r"[\s!.,?]*+$",
     re.IGNORECASE,
 )
 
 _CANCEL_EXACT_RE = re.compile(
     r"^"
     + _SPOKEN_PARTICLE_PREFIX
-    + r"(?:(?:ok(?:ay|e)?|thoi)\s*,?\s*)*"
+    + _CANCEL_LEAD_PREFIX
     + r"(?:"
-    r"huy(?:\s+bo)?|bo\s+qua|dung(?:\s+lai)?|tam\s+dung|"
-    r"de\s+sau|de\s+luc\s+khac|khoan(?:\s+da)?|"
-    r"khong(?:\s+dong\s+y|\s+lam(?:\s+dau)?|\s+tao(?:\s+dau)?|\s+thuc\s+hien|\s*,?\s*(?:huy(?:\s+bo)?|bo\s+qua|thoi|de\s+sau))?|"
-    r"thoi(?:\s*,?\s*(?:huy(?:\s+bo)?|bo\s+qua|khong\s+lam|dung(?:\s+lai)?|tam\s+dung|de\s+sau|de\s+luc\s+khac))?|"
-    r"cancel|abort|no(?:\s*,?\s*(?:thanks|cancel|stop|hold\s+off))?|stop|reject|hold\s+off|never\s*mind"
-    r")"
+    + rf"huy(?:{_WS}bo)?|bo{_WS}qua|dung(?:{_WS}lai)?|tam{_WS}dung|"
+    + rf"de{_WS}sau|de{_WS}luc{_WS}khac|khoan(?:{_WS}da)?|"
+    + rf"khong(?:{_WS}dong{_WS}y|{_WS}lam(?:{_WS}dau)?|{_WS}tao(?:{_WS}dau)?|{_WS}thuc{_WS}hien|{_SEP}(?:huy(?:{_WS}bo)?|bo{_WS}qua|thoi|de{_WS}sau))?|"
+    + rf"thoi(?:{_SEP}(?:huy(?:{_WS}bo)?|bo{_WS}qua|khong{_WS}lam|dung(?:{_WS}lai)?|tam{_WS}dung|de{_WS}sau|de{_WS}luc{_WS}khac))?|"
+    + rf"cancel|abort|no(?:{_SEP}(?:thanks|cancel|stop|hold{_WS}off))?|stop|reject|hold{_WS}off|never[ \t]*+mind"
+    + r")"
     + _POLITE_SUFFIX
-    + r"[\s!.,?]*$",
+    + r"[\s!.,?]*+$",
     re.IGNORECASE,
 )
 
@@ -299,7 +303,13 @@ async def resolve_pending_proposal_turn(
             cancel_fn = getattr(ipc_client, "cancel_proposal", None)
             if callable(cancel_fn):
                 try:
-                    await cancel_fn(cap=cap, proposal_id=proposal_id, depth=0)
+                    cancel_resp = await cancel_fn(cap=cap, proposal_id=proposal_id, depth=0)
+                    if cancel_resp is not None and not isinstance(cancel_resp, Mapping):
+                        log.warning(
+                            "Proposal cancel IPC returned non-mapping payload (%s) for proposal %s",
+                            type(cancel_resp).__name__,
+                            proposal_id,
+                        )
                 except OperationalIpcError as exc:
                     if exc.code in {"PROPOSAL_EXPIRED", "PROPOSAL_NOT_FOUND", "PROPOSAL_CANCELLED"}:
                         pass
@@ -319,6 +329,20 @@ async def resolve_pending_proposal_turn(
                             error_code=exc.code,
                             error_message=exc.message,
                         )
+                except Exception as exc:  # noqa: BLE001
+                    log.warning(
+                        "Unexpected error cancelling proposal %s (%s: %s); failing closed",
+                        proposal_id,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    return ProposalTurnDecision(
+                        action="failed",
+                        proposal_id=proposal_id,
+                        summary=summary,
+                        error_code="OPERATIONAL_IPC_ERROR",
+                        error_message="Không thể hủy đề xuất trên máy chủ vận hành.",
+                    )
         return ProposalTurnDecision(action="cancelled", proposal_id=proposal_id, summary=summary)
     if intent == "other":
         return ProposalTurnDecision(action="superseded", proposal_id=proposal_id, summary=summary)
@@ -370,6 +394,34 @@ async def resolve_pending_proposal_turn(
             summary=summary,
             error_code=exc.code,
             error_message=exc.message,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning(
+            "Unexpected error committing proposal %s (%s: %s); failing closed",
+            proposal_id,
+            type(exc).__name__,
+            exc,
+        )
+        return ProposalTurnDecision(
+            action="failed",
+            proposal_id=proposal_id,
+            summary=summary,
+            error_code="OPERATIONAL_IPC_ERROR",
+            error_message="Không thể thực thi đề xuất trên máy chủ vận hành.",
+        )
+
+    if not isinstance(resp, Mapping):
+        log.warning(
+            "Proposal commit IPC returned malformed response (%s) for proposal %s; failing closed",
+            type(resp).__name__,
+            proposal_id,
+        )
+        return ProposalTurnDecision(
+            action="failed",
+            proposal_id=proposal_id,
+            summary=summary,
+            error_code="INVALID_IPC_RESPONSE",
+            error_message="Phản hồi từ máy chủ vận hành không hợp lệ.",
         )
 
     raw_results = resp.get("results")

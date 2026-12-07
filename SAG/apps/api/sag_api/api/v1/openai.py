@@ -92,14 +92,20 @@ def _is_zero_math_bracket(inner: str) -> bool:
     return all(len(item) == 4 and item.isdigit() and 1000 <= int(item) <= 2999 for item in items)
 
 
-def _find_incomplete_citation_tail_start(segment: str) -> int | None:
+def _find_incomplete_citation_tail_start(
+    segment: str,
+    *,
+    prev_ends_ascii_ident: bool = False,
+) -> int | None:
     """Linear O(N) scan for an unclosed trailing citation prefix (e.g. ' [1, ', ' [S1', ' [R1')."""
     bracket_idx = segment.rfind("[")
     if bracket_idx == -1:
         return None
     # ASCII identifier-attached indexing like items[1 / arr[0 is not a prose citation marker,
     # whereas CJK/Vietnamese non-ASCII characters (e.g. 根据报告[1, 500 tỷ[1) remain valid prose citations.
-    if bracket_idx > 0 and _ASCII_IDENT_CHAR_RE.match(segment[bracket_idx - 1]):
+    if (bracket_idx > 0 and _ASCII_IDENT_CHAR_RE.match(segment[bracket_idx - 1])) or (
+        bracket_idx == 0 and prev_ends_ascii_ident
+    ):
         return None
     # States: 0 = expect item (optional ws, then R/S or digit), 1 = after R/S (expect digit),
     # 2 = inside digits, 3 = whitespace after digits (expect separator).
@@ -166,6 +172,7 @@ def _split_unbuffered_citation_tail_stateful(
     *,
     at_line_start: bool = True,
     code_fence: str | None = None,
+    prev_ends_ascii_ident: bool = False,
 ) -> tuple[str, str, bool, str | None]:
     """Hold syntactic prose citation brackets or split fence headers while advancing markdown state."""
     if not text:
@@ -183,6 +190,8 @@ def _split_unbuffered_citation_tail_stateful(
         for match in _COMPLETE_CITATION_BRACKET_RE.finditer(segment):
             if _is_zero_math_bracket(match.group(1)):
                 continue
+            if match.start() == 0 and seg_start == 0 and prev_ends_ascii_ident:
+                continue
             abs_start = seg_start + match.start()
             while abs_start > seg_start and text[abs_start - 1] in " \t":
                 abs_start -= 1
@@ -197,7 +206,10 @@ def _split_unbuffered_citation_tail_stateful(
 
     if split_pos is None and segments and segments[-1][1] == len(text):
         seg_start, seg_end = segments[-1]
-        incomplete_rel = _find_incomplete_citation_tail_start(text[seg_start:seg_end])
+        incomplete_rel = _find_incomplete_citation_tail_start(
+            text[seg_start:seg_end],
+            prev_ends_ascii_ident=(seg_start == 0 and prev_ends_ascii_ident),
+        )
         if incomplete_rel is not None:
             split_pos = seg_start + incomplete_rel
             split_in_prose = True
@@ -245,6 +257,7 @@ def _resolve_turn_eof_pending(
     code_fence: str | None,
     has_prior_turn_text: bool = True,
     prior_ends_non_ws: bool = False,
+    prev_ends_ascii_ident: bool = False,
 ) -> str:
     """Resolve a held tail at turn EOF without leaking unverified prose citations or dropping code."""
     if not pending:
@@ -269,6 +282,8 @@ def _resolve_turn_eof_pending(
         clusters: list[tuple[int, int, str]] = []
         for match in _COMPLETE_CITATION_BRACKET_RE.finditer(seg):
             if _is_zero_math_bracket(match.group(1)):
+                continue
+            if match.start() == 0 and seg_start == 0 and prev_ends_ascii_ident:
                 continue
             m_start, m_end = match.start(), match.end()
             if clusters:
@@ -447,6 +462,7 @@ async def chat_completions(
             pending_bracket = ""
             stream_at_line_start = True
             stream_code_fence: str | None = None
+            stream_ends_ascii_ident = False
             should_buffer = bool(plan.citations or plan.session_citations)
             streamed_before_tool = False
             need_turn_separator = False
@@ -457,7 +473,7 @@ async def chat_completions(
 
             def _rotate_streamed_turn() -> str | None:
                 nonlocal pending_bracket, streamed_before_tool, need_turn_separator
-                nonlocal stream_at_line_start, stream_code_fence, last_rotated_turn
+                nonlocal stream_at_line_start, stream_code_fence, stream_ends_ascii_ident, last_rotated_turn
                 flushed_eof: str | None = None
                 if not should_buffer:
                     if pending_bracket:
@@ -470,6 +486,7 @@ async def chat_completions(
                                 code_fence=stream_code_fence,
                                 has_prior_turn_text=bool(streamed_parts),
                                 prior_ends_non_ws=bool(streamed_parts) and not streamed_parts[-1][-1].isspace(),
+                                prev_ends_ascii_ident=stream_ends_ascii_ident,
                             )
                         pending_bracket = ""
                         if eof_tail:
@@ -487,6 +504,7 @@ async def chat_completions(
                         streamed_parts.clear()
                     stream_at_line_start = True
                     stream_code_fence = None
+                    stream_ends_ascii_ident = False
                 return flushed_eof
 
             def chunk(delta: dict, finish: str | None = None, *, sag_meta: dict | None = None) -> str:
@@ -544,8 +562,10 @@ async def chat_completions(
                             pending_bracket + delta,
                             at_line_start=stream_at_line_start,
                             code_fence=stream_code_fence,
+                            prev_ends_ascii_ident=stream_ends_ascii_ident,
                         )
                         if flush_text:
+                            stream_ends_ascii_ident = bool(_ASCII_IDENT_CHAR_RE.match(flush_text[-1]))
                             streamed_parts.append(flush_text)
                             if need_turn_separator:
                                 need_turn_separator = False

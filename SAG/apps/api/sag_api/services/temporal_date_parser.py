@@ -151,6 +151,66 @@ _EARLY_YEAR_RE = re.compile(
     rf"(?<![a-zà-ỹ0-9_])((?:đầu|dau)(?: (?:năm|nam))?|early|(?:start|beginning) of(?: (?:the )?year)?) "
     rf"({_YEAR_PATTERN})(?![a-zà-ỹ0-9_/-])",
 )
+# Exclude non-temporal Vietnamese compound modifiers immediately preceding "đầu <YEAR>"
+# (e.g., "Top công ty hàng đầu 2025", "lần đầu 2025", "ban đầu 2025", "tốp đầu 2025").
+_EARLY_NON_TEMPORAL_PREFIX_RE = re.compile(
+    r"(?:^|[\s,(;:])(?:"
+    r"hàng|hang|lần|lan|ban|bước|buoc|giai đoạn|giai doan|tốp|top"
+    r") $"
+)
+_EN_MONTH_SUBSTRS: tuple[str, ...] = (
+    "jan",
+    "feb",
+    "mar",
+    "apr",
+    "may",
+    "jun",
+    "jul",
+    "aug",
+    "sep",
+    "oct",
+    "nov",
+    "dec",
+)
+_CUED_YEAR_SUBSTRS: tuple[str, ...] = (
+    "năm ",
+    "nam ",
+    "in ",
+    "of ",
+    "during ",
+    "year ",
+    "as of ",
+    "by ",
+    "until ",
+    "before ",
+    "prior to ",
+    "trước ",
+    "truoc ",
+    "tính đến ",
+    "tinh den ",
+    "vào ",
+    "vao ",
+    "cuối ",
+    "cuoi ",
+    "từ ",
+    "tu ",
+    "since ",
+    "from ",
+    "giai đoạn ",
+    "giai doan ",
+    "end of ",
+    "late ",
+)
+_RELATIVE_SUBSTRS: tuple[str, ...] = (
+    "qua",
+    "trước",
+    "truoc",
+    "ngoái",
+    "ngoai",
+    "yesterday",
+    "last ",
+    "previous ",
+)
 _MID_YEAR_RE = re.compile(
     rf"(?<![a-zà-ỹ0-9_])((?:giữa|giua)(?: (?:năm|nam))? |mid[ -])({_YEAR_PATTERN})(?![a-zà-ỹ0-9_/-])",
 )
@@ -418,7 +478,7 @@ def extract_as_of_datetime(
     if not clipped:
         return None
     raw = clipped if clipped.isascii() else unicodedata.normalize("NFC", clipped)
-    lower_text = _WS_RE.sub(" ", raw).strip().lower()
+    lower_text = " ".join(raw.split()).lower()
     if not lower_text:
         return None
 
@@ -430,190 +490,193 @@ def extract_as_of_datetime(
     has_slash = "/" in lower_text
     has_dot = "." in lower_text
     has_ascii_alpha = _ASCII_LETTER_RE.search(lower_text) is not None
+    has_year_prefix = "19" in lower_text or "20" in lower_text or "2100" in lower_text
+    has_en_month = has_year_prefix and has_ascii_alpha and any(m in lower_text for m in _EN_MONTH_SUBSTRS)
 
-    # Tier 1 — Exact full date
-    if has_dash:
-        for m in _ISO_DATE_RE.finditer(lower_text):
-            start, end = m.span()
-            year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
-            if not _is_valid_ymd(year, month, day):
-                _add_invalid_span(start, end, invalid_starts, invalid_ends)
-                continue
-            if _is_false_positive_match(lower_text, start, end):
-                continue
-            p_start, p_end = _day_bounds(year, month, day)
-            return _resolve_boundary(lower_text, start, p_start, p_end)
+    if has_year_prefix:
+        # Tier 1 — Exact full date
+        if has_dash:
+            for m in _ISO_DATE_RE.finditer(lower_text):
+                start, end = m.span()
+                year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                if not _is_valid_ymd(year, month, day):
+                    _add_invalid_span(start, end, invalid_starts, invalid_ends)
+                    continue
+                if _is_false_positive_match(lower_text, start, end):
+                    continue
+                p_start, p_end = _day_bounds(year, month, day)
+                return _resolve_boundary(lower_text, start, p_start, p_end)
 
-    if "ngày " in lower_text or "ngay " in lower_text:
-        check_prev = bool(invalid_starts)
-        for m in _VN_VERBOSE_DATE_RE.finditer(lower_text):
-            start, end = m.span()
-            if check_prev and _overlaps_any(start, end, invalid_starts, invalid_ends):
-                continue
-            year, month, day = int(m.group(3)), int(m.group(2)), int(m.group(1))
-            if not _is_valid_ymd(year, month, day):
-                _add_invalid_span(start, end, invalid_starts, invalid_ends)
-                continue
-            if _is_false_positive_match(lower_text, start, end, explicit_calendar_noun=True):
-                continue
-            p_start, p_end = _day_bounds(year, month, day)
-            return _resolve_boundary(lower_text, start, p_start, p_end)
+        if "ngày " in lower_text or "ngay " in lower_text:
+            check_prev = bool(invalid_starts)
+            for m in _VN_VERBOSE_DATE_RE.finditer(lower_text):
+                start, end = m.span()
+                if check_prev and _overlaps_any(start, end, invalid_starts, invalid_ends):
+                    continue
+                year, month, day = int(m.group(3)), int(m.group(2)), int(m.group(1))
+                if not _is_valid_ymd(year, month, day):
+                    _add_invalid_span(start, end, invalid_starts, invalid_ends)
+                    continue
+                if _is_false_positive_match(lower_text, start, end, explicit_calendar_noun=True):
+                    continue
+                p_start, p_end = _day_bounds(year, month, day)
+                return _resolve_boundary(lower_text, start, p_start, p_end)
 
-    if has_slash or has_dash or has_dot:
-        check_prev = bool(invalid_starts)
-        for m in _VN_NUMERIC_DATE_RE.finditer(lower_text):
-            start, end = m.span()
-            if check_prev and _overlaps_any(start, end, invalid_starts, invalid_ends):
-                continue
-            year, month, day = int(m.group(4)), int(m.group(3)), int(m.group(1))
-            if not _is_valid_ymd(year, month, day):
-                _add_invalid_span(start, end, invalid_starts, invalid_ends)
-                continue
-            has_ngay = _preceded_by_ngay(lower_text, start)
-            if _is_false_positive_match(lower_text, start, end, explicit_calendar_noun=has_ngay):
-                continue
-            p_start, p_end = _day_bounds(year, month, day)
-            return _resolve_boundary(lower_text, start, p_start, p_end)
+        if has_slash or has_dash or has_dot:
+            check_prev = bool(invalid_starts)
+            for m in _VN_NUMERIC_DATE_RE.finditer(lower_text):
+                start, end = m.span()
+                if check_prev and _overlaps_any(start, end, invalid_starts, invalid_ends):
+                    continue
+                year, month, day = int(m.group(4)), int(m.group(3)), int(m.group(1))
+                if not _is_valid_ymd(year, month, day):
+                    _add_invalid_span(start, end, invalid_starts, invalid_ends)
+                    continue
+                has_ngay = _preceded_by_ngay(lower_text, start)
+                if _is_false_positive_match(lower_text, start, end, explicit_calendar_noun=has_ngay):
+                    continue
+                p_start, p_end = _day_bounds(year, month, day)
+                return _resolve_boundary(lower_text, start, p_start, p_end)
 
-    if has_ascii_alpha:
-        check_prev = bool(invalid_starts)
-        for m in _EN_MDY_DATE_RE.finditer(lower_text):
-            start, end = m.span()
-            if check_prev and _overlaps_any(start, end, invalid_starts, invalid_ends):
-                continue
-            month_num = _EN_MONTHS.get(m.group(1))
-            if month_num is None:
-                continue
-            year, day = int(m.group(3)), int(m.group(2))
-            if not _is_valid_ymd(year, month_num, day):
-                _add_invalid_span(start, end, invalid_starts, invalid_ends)
-                continue
-            if _is_false_positive_match(lower_text, start, end, explicit_calendar_noun=True):
-                continue
-            p_start, p_end = _day_bounds(year, month_num, day)
-            return _resolve_boundary(lower_text, start, p_start, p_end)
+        if has_en_month:
+            check_prev = bool(invalid_starts)
+            for m in _EN_MDY_DATE_RE.finditer(lower_text):
+                start, end = m.span()
+                if check_prev and _overlaps_any(start, end, invalid_starts, invalid_ends):
+                    continue
+                month_num = _EN_MONTHS.get(m.group(1))
+                if month_num is None:
+                    continue
+                year, day = int(m.group(3)), int(m.group(2))
+                if not _is_valid_ymd(year, month_num, day):
+                    _add_invalid_span(start, end, invalid_starts, invalid_ends)
+                    continue
+                if _is_false_positive_match(lower_text, start, end, explicit_calendar_noun=True):
+                    continue
+                p_start, p_end = _day_bounds(year, month_num, day)
+                return _resolve_boundary(lower_text, start, p_start, p_end)
 
-        check_prev = bool(invalid_starts)
-        for m in _EN_DMY_DATE_RE.finditer(lower_text):
-            start, end = m.span()
-            if check_prev and _overlaps_any(start, end, invalid_starts, invalid_ends):
-                continue
-            month_num = _EN_MONTHS.get(m.group(2))
-            if month_num is None:
-                continue
-            year, day = int(m.group(3)), int(m.group(1))
-            if not _is_valid_ymd(year, month_num, day):
-                _add_invalid_span(start, end, invalid_starts, invalid_ends)
-                continue
-            if _is_false_positive_match(lower_text, start, end, explicit_calendar_noun=True):
-                continue
-            p_start, p_end = _day_bounds(year, month_num, day)
-            return _resolve_boundary(lower_text, start, p_start, p_end)
+            check_prev = bool(invalid_starts)
+            for m in _EN_DMY_DATE_RE.finditer(lower_text):
+                start, end = m.span()
+                if check_prev and _overlaps_any(start, end, invalid_starts, invalid_ends):
+                    continue
+                month_num = _EN_MONTHS.get(m.group(2))
+                if month_num is None:
+                    continue
+                year, day = int(m.group(3)), int(m.group(1))
+                if not _is_valid_ymd(year, month_num, day):
+                    _add_invalid_span(start, end, invalid_starts, invalid_ends)
+                    continue
+                if _is_false_positive_match(lower_text, start, end, explicit_calendar_noun=True):
+                    continue
+                p_start, p_end = _day_bounds(year, month_num, day)
+                return _resolve_boundary(lower_text, start, p_start, p_end)
 
-    # Tier 2 — Quarter-Year
-    if "quý" in lower_text or "quy" in lower_text:
-        for m in _VN_QUARTER_RE.finditer(lower_text):
-            start, end = m.span()
-            if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
-                continue
-            if _is_false_positive_match(lower_text, start, end, explicit_calendar_noun=True):
-                continue
-            p_start, p_end = _quarter_bounds(int(m.group(2)), int(m.group(1)))
-            return _resolve_boundary(lower_text, start, p_start, p_end)
+        # Tier 2 — Quarter-Year
+        if "quý" in lower_text or "quy" in lower_text:
+            for m in _VN_QUARTER_RE.finditer(lower_text):
+                start, end = m.span()
+                if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
+                    continue
+                if _is_false_positive_match(lower_text, start, end, explicit_calendar_noun=True):
+                    continue
+                p_start, p_end = _quarter_bounds(int(m.group(2)), int(m.group(1)))
+                return _resolve_boundary(lower_text, start, p_start, p_end)
 
-    if "q" in lower_text:
-        for m in _EN_QUARTER_FIRST_RE.finditer(lower_text):
-            start, end = m.span()
-            if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
-                continue
-            if _is_false_positive_match(lower_text, start, end):
-                continue
-            p_start, p_end = _quarter_bounds(int(m.group(2)), int(m.group(1)))
-            return _resolve_boundary(lower_text, start, p_start, p_end)
+        if "q1" in lower_text or "q2" in lower_text or "q3" in lower_text or "q4" in lower_text:
+            for m in _EN_QUARTER_FIRST_RE.finditer(lower_text):
+                start, end = m.span()
+                if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
+                    continue
+                if _is_false_positive_match(lower_text, start, end):
+                    continue
+                p_start, p_end = _quarter_bounds(int(m.group(2)), int(m.group(1)))
+                return _resolve_boundary(lower_text, start, p_start, p_end)
 
-        for m in _EN_YEAR_QUARTER_RE.finditer(lower_text):
-            start, end = m.span()
-            if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
-                continue
-            if _is_false_positive_match(lower_text, start, end):
-                continue
-            p_start, p_end = _quarter_bounds(int(m.group(1)), int(m.group(2)))
-            return _resolve_boundary(lower_text, start, p_start, p_end)
+            for m in _EN_YEAR_QUARTER_RE.finditer(lower_text):
+                start, end = m.span()
+                if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
+                    continue
+                if _is_false_positive_match(lower_text, start, end):
+                    continue
+                p_start, p_end = _quarter_bounds(int(m.group(1)), int(m.group(2)))
+                return _resolve_boundary(lower_text, start, p_start, p_end)
 
-    # Tier 3 — Month-Year
-    if "tháng " in lower_text or "thang " in lower_text:
-        for m in _VN_MONTH_YEAR_RE.finditer(lower_text):
-            start, end = m.span()
-            if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
-                continue
-            if _is_false_positive_match(lower_text, start, end, explicit_calendar_noun=True):
-                continue
-            p_start, p_end = _month_bounds(int(m.group(2)), int(m.group(1)))
-            return _resolve_boundary(lower_text, start, p_start, p_end)
+        # Tier 3 — Month-Year
+        if "tháng " in lower_text or "thang " in lower_text:
+            for m in _VN_MONTH_YEAR_RE.finditer(lower_text):
+                start, end = m.span()
+                if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
+                    continue
+                if _is_false_positive_match(lower_text, start, end, explicit_calendar_noun=True):
+                    continue
+                p_start, p_end = _month_bounds(int(m.group(2)), int(m.group(1)))
+                return _resolve_boundary(lower_text, start, p_start, p_end)
 
-    if has_slash:
-        for m in _NUMERIC_MONTH_YEAR_RE.finditer(lower_text):
-            start, end = m.span()
-            if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
-                continue
-            if _is_false_positive_match(lower_text, start, end):
-                continue
-            p_start, p_end = _month_bounds(int(m.group(2)), int(m.group(1)))
-            return _resolve_boundary(lower_text, start, p_start, p_end)
+        if has_slash:
+            for m in _NUMERIC_MONTH_YEAR_RE.finditer(lower_text):
+                start, end = m.span()
+                if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
+                    continue
+                if _is_false_positive_match(lower_text, start, end):
+                    continue
+                p_start, p_end = _month_bounds(int(m.group(2)), int(m.group(1)))
+                return _resolve_boundary(lower_text, start, p_start, p_end)
 
-    if has_dash:
-        for m in _ISO_YEAR_MONTH_RE.finditer(lower_text):
-            start, end = m.span()
-            if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
-                continue
-            if _is_false_positive_match(lower_text, start, end):
-                continue
-            p_start, p_end = _month_bounds(int(m.group(1)), int(m.group(2)))
-            return _resolve_boundary(lower_text, start, p_start, p_end)
+        if has_dash:
+            for m in _ISO_YEAR_MONTH_RE.finditer(lower_text):
+                start, end = m.span()
+                if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
+                    continue
+                if _is_false_positive_match(lower_text, start, end):
+                    continue
+                p_start, p_end = _month_bounds(int(m.group(1)), int(m.group(2)))
+                return _resolve_boundary(lower_text, start, p_start, p_end)
 
-    if has_ascii_alpha:
-        for m in _EN_MONTH_YEAR_RE.finditer(lower_text):
-            start, end = m.span()
-            if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
-                continue
-            if _is_false_positive_match(lower_text, start, end, explicit_calendar_noun=True):
-                continue
-            month_num = _EN_MONTHS.get(m.group(1))
-            if month_num is None:
-                continue
-            p_start, p_end = _month_bounds(int(m.group(2)), month_num)
-            return _resolve_boundary(lower_text, start, p_start, p_end)
+        if has_en_month:
+            for m in _EN_MONTH_YEAR_RE.finditer(lower_text):
+                start, end = m.span()
+                if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
+                    continue
+                if _is_false_positive_match(lower_text, start, end, explicit_calendar_noun=True):
+                    continue
+                month_num = _EN_MONTHS.get(m.group(1))
+                if month_num is None:
+                    continue
+                p_start, p_end = _month_bounds(int(m.group(2)), month_num)
+                return _resolve_boundary(lower_text, start, p_start, p_end)
 
-    # Tier 3.5 — Half-Year, Early/Mid-Year, and Fiscal Year expressions
-    if "nửa " in lower_text or "nua " in lower_text:
-        for m in _VN_HALF_YEAR_RE.finditer(lower_text):
-            start, end = m.span()
-            if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
-                continue
-            if _is_false_positive_match(lower_text, start, end, explicit_calendar_noun=True):
-                continue
-            half = 1 if m.group(1) in ("đầu", "dau") else 2
-            p_start, p_end = _half_year_bounds(int(m.group(2)), half)
-            return _resolve_boundary(lower_text, start, p_start, p_end)
+        # Tier 3.5 — Half-Year, Early/Mid-Year, and Fiscal Year expressions
+        if "nửa " in lower_text or "nua " in lower_text:
+            for m in _VN_HALF_YEAR_RE.finditer(lower_text):
+                start, end = m.span()
+                if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
+                    continue
+                if _is_false_positive_match(lower_text, start, end, explicit_calendar_noun=True):
+                    continue
+                half = 1 if m.group(1) in ("đầu", "dau") else 2
+                p_start, p_end = _half_year_bounds(int(m.group(2)), half)
+                return _resolve_boundary(lower_text, start, p_start, p_end)
 
-    if "h" in lower_text:
-        for m in _EN_HALF_YEAR_FIRST_RE.finditer(lower_text):
-            start, end = m.span()
-            if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
-                continue
-            if _is_false_positive_match(lower_text, start, end):
-                continue
-            p_start, p_end = _half_year_bounds(int(m.group(2)), int(m.group(1)))
-            return _resolve_boundary(lower_text, start, p_start, p_end)
+        if "h1" in lower_text or "h2" in lower_text:
+            for m in _EN_HALF_YEAR_FIRST_RE.finditer(lower_text):
+                start, end = m.span()
+                if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
+                    continue
+                if _is_false_positive_match(lower_text, start, end):
+                    continue
+                p_start, p_end = _half_year_bounds(int(m.group(2)), int(m.group(1)))
+                return _resolve_boundary(lower_text, start, p_start, p_end)
 
-        for m in _EN_YEAR_HALF_RE.finditer(lower_text):
-            start, end = m.span()
-            if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
-                continue
-            if _is_false_positive_match(lower_text, start, end):
-                continue
-            p_start, p_end = _half_year_bounds(int(m.group(1)), int(m.group(2)))
-            return _resolve_boundary(lower_text, start, p_start, p_end)
+            for m in _EN_YEAR_HALF_RE.finditer(lower_text):
+                start, end = m.span()
+                if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
+                    continue
+                if _is_false_positive_match(lower_text, start, end):
+                    continue
+                p_start, p_end = _half_year_bounds(int(m.group(1)), int(m.group(2)))
+                return _resolve_boundary(lower_text, start, p_start, p_end)
 
         if "half" in lower_text:
             for m in _EN_HALF_WORD_RE.finditer(lower_text):
@@ -626,61 +689,65 @@ def extract_as_of_datetime(
                 p_start, p_end = _half_year_bounds(int(m.group(2)), half)
                 return _resolve_boundary(lower_text, start, p_start, p_end)
 
-    if (
-        "đầu " in lower_text
-        or "dau " in lower_text
-        or "early " in lower_text
-        or "start of " in lower_text
-        or "beginning of " in lower_text
-    ):
-        for m in _EARLY_YEAR_RE.finditer(lower_text):
-            start, end = m.span()
-            if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
-                continue
-            cue = m.group(1)
-            is_cal_noun = any(w in cue for w in ("năm", "nam", "year"))
-            if _is_false_positive_match(lower_text, start, end, explicit_calendar_noun=is_cal_noun):
-                continue
-            p_start, p_end = _quarter_bounds(int(m.group(2)), 1)
-            return _resolve_boundary(lower_text, start, p_start, p_end)
+        if (
+            "đầu " in lower_text
+            or "dau " in lower_text
+            or "early " in lower_text
+            or "start of " in lower_text
+            or "beginning of " in lower_text
+        ):
+            for m in _EARLY_YEAR_RE.finditer(lower_text):
+                start, end = m.span()
+                if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
+                    continue
+                cue = m.group(1)
+                if cue.startswith(("đầu", "dau")) and start > 0:
+                    before_early = lower_text[max(0, start - 20) : start]
+                    if _EARLY_NON_TEMPORAL_PREFIX_RE.search(before_early):
+                        continue
+                is_cal_noun = any(w in cue for w in ("năm", "nam", "year"))
+                if _is_false_positive_match(lower_text, start, end, explicit_calendar_noun=is_cal_noun):
+                    continue
+                p_start, p_end = _quarter_bounds(int(m.group(2)), 1)
+                return _resolve_boundary(lower_text, start, p_start, p_end)
 
-    if "giữa " in lower_text or "giua " in lower_text or "mid " in lower_text or "mid-" in lower_text:
-        for m in _MID_YEAR_RE.finditer(lower_text):
-            start, end = m.span()
-            if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
-                continue
-            cue = m.group(1)
-            is_cal_noun = "năm" in cue or "nam" in cue
-            if _is_false_positive_match(lower_text, start, end, explicit_calendar_noun=is_cal_noun):
-                continue
-            p_start, p_end = _month_bounds(int(m.group(2)), 6)
-            return _resolve_boundary(lower_text, start, p_start, p_end)
+        if "giữa " in lower_text or "giua " in lower_text or "mid " in lower_text or "mid-" in lower_text:
+            for m in _MID_YEAR_RE.finditer(lower_text):
+                start, end = m.span()
+                if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
+                    continue
+                cue = m.group(1)
+                is_cal_noun = "năm" in cue or "nam" in cue
+                if _is_false_positive_match(lower_text, start, end, explicit_calendar_noun=is_cal_noun):
+                    continue
+                p_start, p_end = _month_bounds(int(m.group(2)), 6)
+                return _resolve_boundary(lower_text, start, p_start, p_end)
 
-    if "fy" in lower_text:
-        for m in _FISCAL_YEAR_RE.finditer(lower_text):
-            start, end = m.span()
-            if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
-                continue
-            if _is_false_positive_match(lower_text, start, end):
-                continue
-            p_start, p_end = _year_bounds(int(m.group(1)))
-            return _resolve_boundary(lower_text, start, p_start, p_end)
+        if "fy" in lower_text:
+            for m in _FISCAL_YEAR_RE.finditer(lower_text):
+                start, end = m.span()
+                if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
+                    continue
+                if _is_false_positive_match(lower_text, start, end):
+                    continue
+                p_start, p_end = _year_bounds(int(m.group(1)))
+                return _resolve_boundary(lower_text, start, p_start, p_end)
 
-    # Tier 4 — Cued Year ONLY
-    if has_ascii_alpha:
-        for m in _CUED_YEAR_RE.finditer(lower_text):
-            start, end = m.span()
-            if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
-                continue
-            is_cal_noun = m.group(1) in _EXPLICIT_YEAR_CUES
-            if _is_false_positive_match(lower_text, start, end, explicit_calendar_noun=is_cal_noun):
-                continue
-            p_start, p_end = _year_bounds(int(m.group(2)))
-            # Check prefix up to the year token start so "before 2025" / "trước 2025" / "trước năm 2025"
-            # are all recognized as exclusive-before boundaries.
-            return _resolve_boundary(lower_text, m.start(2), p_start, p_end)
+        # Tier 4 — Cued Year ONLY
+        if has_ascii_alpha and any(c in lower_text for c in _CUED_YEAR_SUBSTRS):
+            for m in _CUED_YEAR_RE.finditer(lower_text):
+                start, end = m.span()
+                if invalid_starts and _overlaps_any(start, end, invalid_starts, invalid_ends):
+                    continue
+                is_cal_noun = m.group(1) in _EXPLICIT_YEAR_CUES
+                if _is_false_positive_match(lower_text, start, end, explicit_calendar_noun=is_cal_noun):
+                    continue
+                p_start, p_end = _year_bounds(int(m.group(2)))
+                # Check prefix up to the year token start so "before 2025" / "trước 2025" / "trước năm 2025"
+                # are all recognized as exclusive-before boundaries.
+                return _resolve_boundary(lower_text, m.start(2), p_start, p_end)
 
     # Tier 5 — Relative expressions anchored to ref in UTC
-    if has_ascii_alpha:
+    if has_ascii_alpha and any(r in lower_text for r in _RELATIVE_SUBSTRS):
         return _relative_period(lower_text, ref)
     return None

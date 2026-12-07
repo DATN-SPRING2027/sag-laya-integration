@@ -141,6 +141,11 @@ def _score_decision_state_view(
         if not (slot_match or ent_match or term_overlap > 0.0):
             scores[turn.turn_id] = 0.0
             continue
+        # Do not award decision-state bonus to turns explicitly assigned to a DIFFERENT decision slot
+        # (prevents cross-slot / homonym-role contamination like Minh FE leaking into slot:owner_backend).
+        if q_slot and turn.topic_slot_key and turn.topic_slot_key != q_slot and not ent_match:
+            scores[turn.turn_id] = 0.0
+            continue
 
         if slot_match:
             val += 0.55
@@ -470,6 +475,14 @@ async def build_ecce_context_pack(
     recent_turns: list[IndexedTurn] = []
     recent_tokens = 0
     recent_budget_ratio = float(getattr(settings, "session_context_recent_budget_ratio", 0.35))
+    is_long_horizon = total_all_tokens > budget_tokens * 2
+    if keep_recent_default is None and (
+        memory_scope == "full_session_audit"
+        or (is_long_horizon and memory_scope in {"session_history", "hybrid_both"})
+    ):
+        # Preserve >= 80% of tight long-horizon / audit budgets for evidence retrieval rather than filler tail.
+        effective_keep_recent = min(effective_keep_recent, 2)
+        recent_budget_ratio = min(recent_budget_ratio, 0.20)
     recent_cap = max(64, int(budget_tokens * recent_budget_ratio))
     if effective_keep_recent > 0:
         recent_pool = [
@@ -948,10 +961,29 @@ async def build_ecce_context_pack(
                     if selected_turn_objs
                     else 0.0
                 )
+                cand_units: set[str] = set()
+                for gt in grp_turns:
+                    cand_units |= q_terms & gt.content_terms
+                    cand_units |= q_ent_keys & {e.key for e in gt.entities}
+                new_cov = len(cand_units - covered_query_units) / total_query_units
+
                 cand_nums = _extract_numeric_tokens(grp_turns)
                 cand_ents = _extract_entity_keys(grp_turns)
-                has_distinct_fact = bool(selected_turn_objs) and bool(
-                    (cand_nums - selected_numeric_tokens) or (cand_ents - selected_entity_keys)
+                slot_mismatch = bool(
+                    q_slot
+                    and any(gt.topic_slot_key and gt.topic_slot_key != q_slot for gt in grp_turns)
+                    and not (q_ent_keys & cand_ents)
+                )
+                # Preserve distinct numeric/entity updates on the SAME query topic (e.g. Budget 550M vs 500M)
+                # without admitting unrelated low-utility or homonym-mismatched tail turns.
+                has_distinct_fact = (
+                    bool(selected_turn_objs)
+                    and not slot_mismatch
+                    and bool(cand_units)
+                    and utility >= 0.50
+                    and bool(
+                        (cand_nums - selected_numeric_tokens) or (cand_ents - selected_entity_keys)
+                    )
                 )
                 if (
                     red_sim >= red_sim_threshold
@@ -970,19 +1002,15 @@ async def build_ecce_context_pack(
                     )
                     continue
 
-                cand_units: set[str] = set()
-                for gt in grp_turns:
-                    cand_units |= q_terms & gt.content_terms
-                    cand_units |= q_ent_keys & {e.key for e in gt.entities}
-                new_cov = len(cand_units - covered_query_units) / total_query_units
-
-                eff_red_sim = red_sim * 0.5 if has_distinct_fact else red_sim
+                eff_red_sim = (
+                    red_sim * 0.5 if (has_distinct_fact and red_sim >= red_sim_threshold) else red_sim
+                )
                 marginal_val = utility - (lambda_red * eff_red_sim) + (mu_cov * new_cov)
                 # Diminishing-returns stop: once primary evidence is admitted, reject zero-new-coverage filler
                 min_marginal = (
                     min_marginal_first
                     if not selected_groups
-                    else (min_marginal_new_cov if (new_cov > 0.0 or has_distinct_fact) else min_marginal_no_new_cov)
+                    else (min_marginal_new_cov if new_cov > 0.0 else min_marginal_no_new_cov)
                 )
                 if marginal_val < min_marginal:
                     rejected.append(

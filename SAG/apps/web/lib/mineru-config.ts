@@ -6,7 +6,8 @@ const LEGACY_302_HOSTS = new Set(["api.302.ai", "api.302ai.cn"]);
 
 /** Normalize any legacy provider value (including retired "302") to "official". */
 export function normalizeMinerUProvider(value?: unknown): MinerUProvider {
-  return value === "official" ? "official" : "official";
+  void value;
+  return "official";
 }
 
 function isLegacy302Url(url: string): boolean {
@@ -35,6 +36,6 @@ export function mineruProviderBaseUrl(
 ): string {
   void current;
   void previous;
-  const resolved = normalizeMinerUProvider(next);
-  return resolved === "official" ? MINERU_OFFICIAL_BASE_URL : MINERU_OFFICIAL_BASE_URL;
+  void next;
+  return MINERU_OFFICIAL_BASE_URL;
 }

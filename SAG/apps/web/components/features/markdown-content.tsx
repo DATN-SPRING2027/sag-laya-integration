@@ -9,8 +9,11 @@ import remarkMath from "remark-math";
 
 import { splitMarkdownBlocks } from "@/lib/markdown-blocks";
 import {
+  createInlineBacktickScanner,
+  matchCodeFenceLine,
   parseCitationBrackets,
   sessionCitationPillClasses,
+  stripLineCr,
   type ParsedCitationToken,
 } from "@/lib/session-context-presentation";
 import type { Citation, SessionCitation } from "@/lib/types";
@@ -36,9 +39,9 @@ type HastNode = {
 export function normalizeExplicitMathDelimiters(content: string): string {
   let normalized = "";
   let codeFence: string | null = null;
-  let inlineCodeTicks = 0;
   let linkDestinationDepth = 0;
   let autolinkDestination = false;
+  const inlineBackticks = createInlineBacktickScanner(content);
 
   const hasOddBackslashRun = (index: number) => {
     let count = 0;
@@ -61,7 +64,13 @@ export function normalizeExplicitMathDelimiters(content: string): string {
       if (inline && content[cursor] === "\n") return -1;
       if (content[cursor] === "`") return -1;
       const lineStart = cursor === 0 || content[cursor - 1] === "\n";
-      if (lineStart && /^ {0,3}(?:`{3,}|~{3,})/.test(content.slice(cursor))) return -1;
+      if (lineStart) {
+        const nl = content.indexOf("\n", cursor);
+        const rawEnd = nl === -1 ? content.length : nl;
+        const lineContentEnd = stripLineCr(content, cursor, rawEnd);
+        const fence = matchCodeFenceLine(content, cursor, lineContentEnd);
+        if (fence && fence.validOpening) return -1;
+      }
       if (content.startsWith(token, cursor) && hasOddBackslashRun(cursor)) return cursor;
     }
     return -1;
@@ -90,78 +99,87 @@ export function normalizeExplicitMathDelimiters(content: string): string {
 
   for (let index = 0; index < content.length;) {
     const lineStart = index === 0 || content[index - 1] === "\n";
-    if (lineStart && inlineCodeTicks === 0) {
-      const fenceMatch = /^( {0,3})(`{3,}|~{3,})/.exec(content.slice(index));
-      if (fenceMatch) {
-        const marker = fenceMatch[2];
-        const newlineIndex = content.indexOf("\n", index);
-        const lineEnd = newlineIndex === -1 ? content.length : newlineIndex + 1;
-        const markerSuffix = content.slice(index + fenceMatch[0].length, lineEnd).trim();
-        if (!codeFence) codeFence = marker;
-        else if (
-          codeFence[0] === marker[0]
-          && marker.length >= codeFence.length
-          && markerSuffix === ""
-        ) codeFence = null;
+    if (lineStart) {
+      const newlineIndex = content.indexOf("\n", index);
+      const lineEnd = newlineIndex === -1 ? content.length : newlineIndex + 1;
+      const rawLineEnd = newlineIndex === -1 ? content.length : newlineIndex;
+      const lineContentEnd = stripLineCr(content, index, rawLineEnd);
+      const fence = matchCodeFenceLine(content, index, lineContentEnd);
+
+      if (codeFence) {
+        if (
+          fence
+          && codeFence[0] === fence.marker[0]
+          && fence.marker.length >= codeFence.length
+          && fence.validClosingTail
+        ) {
+          codeFence = null;
+        }
         normalized += content.slice(index, lineEnd);
         index = lineEnd;
         continue;
       }
 
-      if (!codeFence && /^ {0,3}\[[^\]\n]+\]:\s*/.test(content.slice(index))) {
-        const newlineIndex = content.indexOf("\n", index);
-        const lineEnd = newlineIndex === -1 ? content.length : newlineIndex + 1;
+      if (fence && fence.validOpening) {
+        codeFence = fence.marker;
+        normalized += content.slice(index, lineEnd);
+        index = lineEnd;
+        continue;
+      }
+
+      if (/^ {0,3}\[[^\]\n]+\]:/.test(content.slice(index, lineContentEnd))) {
         normalized += content.slice(index, lineEnd);
         index = lineEnd;
         continue;
       }
     }
 
-    if (!codeFence && content[index] === "`") {
+    if (content[index] === "`") {
       let runLength = 1;
       while (content[index + runLength] === "`") runLength++;
-      if (inlineCodeTicks === 0) inlineCodeTicks = runLength;
-      else if (inlineCodeTicks === runLength) inlineCodeTicks = 0;
+      const closingEnd = inlineBackticks.findClosingEnd(index, runLength);
+      if (closingEnd !== -1) {
+        normalized += content.slice(index, closingEnd);
+        index = closingEnd;
+        continue;
+      }
+      // Unclosed backtick run in this paragraph is literal prose (CommonMark §6.1).
       normalized += content.slice(index, index + runLength);
       index += runLength;
       continue;
     }
 
-    if (!codeFence && inlineCodeTicks === 0) {
-      if (autolinkDestination) {
-        if (content[index] === ">" && !isEscaped(index)) autolinkDestination = false;
-        normalized += content[index];
-        index++;
-        continue;
-      }
-      if (
-        content[index] === "<"
-        && /^(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:|[^ <>@]+@)/.test(content.slice(index + 1))
-      ) {
-        autolinkDestination = true;
-        normalized += content[index];
-        index++;
-        continue;
-      }
-      if (linkDestinationDepth > 0) {
-        if (content[index] === "(" && !isEscaped(index)) linkDestinationDepth++;
-        else if (content[index] === ")" && !isEscaped(index)) linkDestinationDepth--;
-        normalized += content[index];
-        index++;
-        continue;
-      }
-      if (content[index] === "(" && content[index - 1] === "]" && !isEscaped(index)) {
-        linkDestinationDepth = 1;
-        normalized += content[index];
-        index++;
-        continue;
-      }
+    if (autolinkDestination) {
+      if (content[index] === ">" && !isEscaped(index)) autolinkDestination = false;
+      normalized += content[index];
+      index++;
+      continue;
+    }
+    if (
+      content[index] === "<"
+      && /^(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:|[^ <>@]+@)/.test(content.slice(index + 1))
+    ) {
+      autolinkDestination = true;
+      normalized += content[index];
+      index++;
+      continue;
+    }
+    if (linkDestinationDepth > 0) {
+      if (content[index] === "(" && !isEscaped(index)) linkDestinationDepth++;
+      else if (content[index] === ")" && !isEscaped(index)) linkDestinationDepth--;
+      normalized += content[index];
+      index++;
+      continue;
+    }
+    if (content[index] === "(" && content[index - 1] === "]" && !isEscaped(index)) {
+      linkDestinationDepth = 1;
+      normalized += content[index];
+      index++;
+      continue;
     }
 
     if (
-      !codeFence
-      && inlineCodeTicks === 0
-      && content.startsWith("\\(", index)
+      content.startsWith("\\(", index)
       && hasOddBackslashRun(index)
     ) {
       const closingIndex = findExplicitClose(index + 2, "\\)", true);
@@ -176,9 +194,7 @@ export function normalizeExplicitMathDelimiters(content: string): string {
     }
 
     if (
-      !codeFence
-      && inlineCodeTicks === 0
-      && content.startsWith("\\[", index)
+      content.startsWith("\\[", index)
       && hasOddBackslashRun(index)
     ) {
       const closingIndex = findExplicitClose(index + 2, "\\]", false);
@@ -194,9 +210,7 @@ export function normalizeExplicitMathDelimiters(content: string): string {
     }
 
     if (
-      !codeFence
-      && inlineCodeTicks === 0
-      && content[index] === "$"
+      content[index] === "$"
       && !isEscaped(index)
     ) {
       // Preserve explicit display math delimiters `$$` untouched.
@@ -216,9 +230,7 @@ export function normalizeExplicitMathDelimiters(content: string): string {
     }
 
     if (
-      !codeFence
-      && inlineCodeTicks === 0
-      && (content.startsWith("\\)", index) || content.startsWith("\\]", index))
+      (content.startsWith("\\)", index) || content.startsWith("\\]", index))
       && hasOddBackslashRun(index)
     ) {
       normalized += `\\\\${content[index + 1]}`;

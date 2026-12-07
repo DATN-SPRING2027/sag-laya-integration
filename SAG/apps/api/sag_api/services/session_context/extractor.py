@@ -48,7 +48,7 @@ _SINGLE_WORD_STOP_ENTITIES = frozenset(
     }
 )
 _TICKET_ID_RE = re.compile(r"^(pr|adr|rfc|issue|task|bug)\s*#?\s*(\d+)$")
-_VERSION_SUFFIX_RE = re.compile(r"^(.+?)\s+(v?\d+(?:\.\d+)*)$")
+_VERSION_SUFFIX_RE = re.compile(r"^(\S++(?:\s++\S++)*?)\s++(v?\d++(?:\.\d++)*+)$")
 
 _CANONICAL_TECH_SYNONYMS: dict[str, str] = {
     "postgres": "postgresql",

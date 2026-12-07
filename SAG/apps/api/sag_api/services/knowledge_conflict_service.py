@@ -1203,7 +1203,7 @@ async def classify_conflict_candidates(
                 decisions.extend(_fallback_classify_candidate(c, reason=reason) for c in batch)
                 continue
 
-            parsed = decode_json_object(raw_content or "")
+            parsed = decode_json_object(raw_content) if isinstance(raw_content, str) else None
             raw_items = parsed.get("items") if isinstance(parsed, dict) else None
             if not isinstance(raw_items, list):
                 reason = "classifier_invalid_json"

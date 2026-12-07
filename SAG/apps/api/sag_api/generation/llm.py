@@ -94,13 +94,13 @@ _SECRET_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # 5. Prefixed API / secret keys (sk-, pk-, rk-, api_, token_)
     (re.compile(r"(?i)\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}\b"), "[REDACTED]"),
     (re.compile(r"(?i)\b(?:sk|pk|rk|api|token)[_-][A-Za-z0-9_-]{12,}\b"), "[REDACTED]"),
-    # 6. Key-value secret assignments (skip already-redacted values)
+    # 6. Key-value secret assignments, including JSON-quoted keys (skip already-redacted values)
     (
         re.compile(
-            r"(?i)\b(api[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|authorization|token|password|passwd|secret)"
-            r"\s*[=:]\s*(?!\[REDACTED\]|(?:bearer|basic)\s+\[REDACTED\])['\"]?[^\s,'\";}\]]+['\"]?"
+            r"(?i)(['\"]?)\b(api[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|authorization|token|password|passwd|secret)\1"
+            r"\s*+[=:]\s*+(?!['\"]?(?:\[REDACTED\]|(?:bearer|basic)\s++\[REDACTED\]))['\"]?[^\s,'\";}\]]++['\"]?"
         ),
-        r"\1=[REDACTED]",
+        r"\2=[REDACTED]",
     ),
 )
 
@@ -588,14 +588,16 @@ class LLMClient:
         model_override: str | None = None,
         enable_thinking: bool | None = None,
         thinking_budget: int | None = None,
+        extra_body: dict[str, Any] | None = None,
     ) -> str:
         """Completion with optional role-specific model override and bounded thinking controls."""
         self._ensure_configured()
-        extra_body: dict[str, Any] | None = None
+        thinking_override: tuple[bool, int | None] | None = None
         if enable_thinking is not None:
-            extra_body = {"enable_thinking": bool(enable_thinking)}
-            if enable_thinking and thinking_budget is not None and int(thinking_budget) > 0:
-                extra_body["thinking_budget"] = int(thinking_budget)
+            thinking_override = (
+                bool(enable_thinking),
+                int(thinking_budget) if thinking_budget is not None else None,
+            )
         effective_model = (model_override or "").strip() or self._settings.llm_model
         try:
             resp = await self._create_completion(
@@ -605,6 +607,7 @@ class LLMClient:
                 max_tokens=max_tokens,
                 model_override=model_override,
                 extra_body_override=extra_body,
+                thinking_override=thinking_override,
             )
             choices = _attr(resp, "choices", []) or []
             if not choices:

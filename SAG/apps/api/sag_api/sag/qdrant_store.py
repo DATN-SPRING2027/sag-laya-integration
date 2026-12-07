@@ -448,14 +448,14 @@ class QdrantVectorStore:
 
     @staticmethod
     def _normalize_score(score: float, distance: str) -> float:
+        if not math.isfinite(score):
+            return 0.0
         d = (distance or "cosine").strip().lower()
         if d == "dot":
             clamped = max(-50.0, min(50.0, score))
             return 1.0 / (1.0 + math.exp(-clamped))
         if d in {"euclid", "manhattan"}:
             return 1.0 / (1.0 + max(0.0, score))
-        if not math.isfinite(score):
-            return 0.0
         return max(0.0, min(1.0, float(score)))
 
     async def query(self, collection: str, request: VectorQuery) -> list[VectorHit]:
