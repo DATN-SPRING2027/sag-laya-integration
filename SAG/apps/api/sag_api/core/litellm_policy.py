@@ -298,9 +298,9 @@ def apply_litellm_completion_policy(
             else:
                 extra_body["thinking"] = {"type": "disabled"}
         normalized["extra_body"] = extra_body
-        if req_enabled and normalized.get("reasoning_effort") == "none":
+        if req_enabled:
             normalized.pop("reasoning_effort", None)
-        elif not req_enabled:
+        else:
             normalized["reasoning_effort"] = "none"
 
     thinking = _thinking_override(normalized.get("extra_body"))

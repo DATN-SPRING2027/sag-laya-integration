@@ -1112,7 +1112,7 @@ def test_r4_redact_compound_tail_nested_json_backslash_and_claim_multiplicity_or
             "Costs exceeding 10 million require director approval.",
         ),
         (
-            "Biến động doanh thu quý 1 và quý 2?",
+            "Quý 1 và quý 2 tăng giảm thế nào?",
             "Quý 1 giảm 10% và quý 2 tăng 5% [1].",
             "Quý 1 tăng 10% và quý 2 giảm 5%.",
         ),
@@ -1123,6 +1123,14 @@ def test_r4_redact_compound_tail_nested_json_backslash_and_claim_multiplicity_or
             evidence_by_n={1: ev_txt},
             search_context_called=True,
         ), (ans_txt, ev_txt)
+
+    # Positive twin for directional swap (non-vacuous proof that ordered list parity drives the rejection)
+    assert claim_repair_service.can_fast_pass_claim_audit(
+        query="Quý 1 và quý 2 tăng giảm thế nào?",
+        answer="Quý 1 tăng 10% và quý 2 giảm 5% [1].",
+        evidence_by_n={1: "Quý 1 tăng 10% và quý 2 giảm 5%."},
+        search_context_called=True,
+    )
 
     # 4) Challenger R4 NB2 & NB4: explicit disable overrides stale reasoning_effort="high"; bracket/verb prefixes
     qwen_s = Settings(_env_file=None, llm_provider="openai", llm_model="Qwen/Qwen3.5-35B-A3B", llm_api_key="sk-test12345678")
@@ -1138,3 +1146,54 @@ def test_r4_redact_compound_tail_nested_json_backslash_and_claim_multiplicity_or
     assert qwen_disabled["reasoning_effort"] == "none"
     for phrase in ("Top [dẫn đầu 2025]", "Top/hàng đầu 2025", "Lễ mở đầu 2025", "Trận đối đầu 2025"):
         assert temporal_date_parser.extract_as_of_datetime(phrase) is None, phrase
+
+
+def test_r5_redact_outer_envelope_backslash_truncation_multiline_and_stale_reasoning_effort() -> None:
+    import json
+
+    from sag_api.core.litellm_policy import apply_litellm_completion_policy
+
+    # 1) Challenger R5 B1a: truncated escaped JSON ending in trailing backslashes inside outer JSON envelope
+    env_samples = [
+        ("my_secret_999", json.dumps({"error": '{"api_key": "my_secret_999\\', "status": 400}), '"status": 400'),
+        ("my_secret_999", json.dumps({"error": '{"api_key": "my_secret_999\\\\\\', "status": 400}), '"status": 400'),
+        ("my_secret_999", json.dumps({"error": '{"api_key": "my_secret_999\\'}), None),
+        ("raw_secret_999", r'{"error": "{\\"api_key\\": \\"raw_secret_999\\\\", "ok": 1}', '"ok": 1'),
+        ("raw_secret_999", r'{"error": "{\\"api_key\\": \\"raw_secret_999\", "ok": 1}', '"ok": 1'),
+        ("raw_secret_999", r'{"error": "{\\"api_key\\": \\"raw_secret_999\\\", "ok": 1}', '"ok": 1'),
+    ]
+    for secret, sample, keep_field in env_samples:
+        redacted = llm_module.redact_secrets(sample)
+        assert secret not in redacted, (sample, redacted)
+        assert llm_module.redact_secrets(redacted) == redacted
+        if keep_field:
+            assert keep_field in redacted, (sample, redacted)
+
+    # 2) Challenger R5 B1b: 1-layer json.dumps multiline/tab/unicode escapes in single- & double-escaped JSON
+    multiline_samples = [
+        ("SUPER_SECRET_12345", json.dumps({"error": '{"secret": "-----BEGIN KEY-----\nSUPER_SECRET_12345\n-----END KEY-----"}'})),
+        ("secret_p2", json.dumps({"error": '{"password": "secret_p1\tsecret_p2"}', "status": 400})),
+        ("raw_secret", r'{"error": "{\"api_key\": \"raw_secret\u0041999\"}"}'),
+        ("raw_secret", r'{"error": "{\"api_key\": \"raw_secret\\\n999\"}"}'),
+        ("ret", r'{"error": "{\\"api_key\\": \\"sec\\nret\\"}"}'),
+        ("ret", r'{"error": "{\\"api_key\\": \\"sec\nret\\"}"}'),
+    ]
+    for secret, sample in multiline_samples:
+        redacted = llm_module.redact_secrets(sample)
+        assert secret not in redacted, (sample, redacted)
+        assert llm_module.redact_secrets(redacted) == redacted
+
+    # 3) Challenger R5 NB1: stale reasoning_effort ("high" / "NONE") cleared when thinking is explicitly enabled
+    for model_name in ("Qwen/Qwen3.5-35B-A3B", "deepseek/deepseek-v4-flash", "anthropic/claude-sonnet-4"):
+        s = Settings(_env_file=None, llm_provider="openai", llm_model=model_name, llm_api_key="sk-test12345678")
+        for stale_effort in ("high", "NONE", "none"):
+            req = apply_litellm_completion_policy(
+                s,
+                {
+                    "model": model_name,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "reasoning_effort": stale_effort,
+                    "_sag_thinking_override": (True, 512),
+                },
+            )
+            assert "reasoning_effort" not in req, (model_name, stale_effort, req)

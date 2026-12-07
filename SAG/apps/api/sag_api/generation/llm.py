@@ -100,12 +100,12 @@ _KV_SECRET_NAMES = (
 _KV_DOUBLE_ESCAPED_JSON_RE = re.compile(
     rf'(?ia)\\\\"({_KV_SECRET_NAMES})\\\\"\s*+[=:]\s*+\\\\"'
     r'(?!(?:\[REDACTED\]|(?:bearer|basic|token)\s++\[REDACTED\])\\\\")'
-    r'(?:\\\\\\\\\\\\\\\\|\\\\\\\\\\\\"|\\\\\\\\[^"\\]|[^"\\])*+(?:\\\\"|(?=")|\\*+$)'
+    r'(?:\\\\\\\\\\\\\\\\|\\\\\\\\\\\\"|\\{1,7}+[^"\\]|[^"\\])*+(?:\\\\"|\\*+(?="|$))'
 )
 _KV_SINGLE_ESCAPED_JSON_RE = re.compile(
     rf'(?ia)(?<!\\)\\"({_KV_SECRET_NAMES})\\"\s*+[=:]\s*+\\"'
     r'(?!(?:\[REDACTED\]|(?:bearer|basic|token)\s++\[REDACTED\])\\")'
-    r'(?:\\\\\\\\|\\\\\\"|\\\\[^"\\]|[^"\\])*+(?:\\"|(?=")|\\*+$)'
+    r'(?:\\\\\\\\|\\\\\\"|\\{1,3}+[^"\\]|[^"\\])*+(?:\\"|\\*+(?="|$))'
 )
 _KV_QUOTED_RE = re.compile(
     rf"""(?ia)(['"]?)\b({_KV_SECRET_NAMES})\1\s*+[=:]\s*+"""
