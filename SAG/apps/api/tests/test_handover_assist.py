@@ -778,3 +778,156 @@ async def test_handover_assist_filters_indexed_units_by_exact_version_in_sql_bef
                 assert "UNREFERENCED_BLOCK_" not in prompt_user_text
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_handover_assist_qa_uses_package_context_history_role_and_sanitizes_prose(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "bff_service_token", "test-bff-token")
+    captured: list[list[dict[str, str]]] = []
+
+    async def _complete_spy(messages: list[dict[str, str]], **_kwargs: Any) -> str:
+        captured.append(messages)
+        return json.dumps(
+            {
+                "answerStatus": "ANSWERED",
+                "message": "Grounded answer",
+                "sections": [
+                    {
+                        "text": (
+                            "**PULSE-13** thiếu ghi chú bàn giao (handoverNote=MISSING_NOTE) "
+                            "(evidence [1]). Xem lại `config/webhook.json` (Section: doc-body-1)."
+                        ),
+                        "evidenceIndices": [],
+                        "groundedInPackageContext": True,
+                    }
+                ],
+            }
+        )
+
+    llm = SimpleNamespace(configured=True, complete=AsyncMock(side_effect=_complete_spy))
+    app = _build_app(llm)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        res = await client.post(
+            "/api/v1/projects/751a2b3c4d5e6f7a8b9c0d20/handover/assist",
+            headers=_bff_headers(),
+            json={
+                "task": "QUESTION_ANSWER",
+                "query": "Công việc nào của tôi chưa có ghi chú bàn giao?",
+                "actorRole": "DEPARTING",
+                "conversationHistory": [
+                    {"role": "user", "content": "Kiểm tra giúp tôi gói bàn giao."},
+                    {"role": "assistant", "content": "Gói hiện có 2 công việc PULSE-9 và PULSE-13."},
+                ],
+                "packageContext": {
+                    "handoverTitle": "Bàn giao Sprint 1",
+                    "handoverStatus": "OPEN",
+                    "targetCompletionDate": "2026-11-08T17:00:00.000Z",
+                    "overdue": True,
+                    "packageAccepted": False,
+                    "successorAssigned": True,
+                    "departingName": "Pham Anh",
+                    "successorName": "Vo Khoa",
+                    "coordinatorName": "Nguyen Minh",
+                    "tasks": [
+                        {
+                            "key": "PULSE-13",
+                            "title": "Outbound HMAC Webhook",
+                            "status": "DONE",
+                            "priority": "HIGH",
+                            "dueDate": "2026-11-04T18:00:00.000Z",
+                            "disposition": "DEPARTING",
+                            "hasNote": False,
+                        }
+                    ],
+                    "publishedItems": [],
+                    "followUps": [],
+                    "sourcesInventory": [],
+                },
+                "sources": [],
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["answerStatus"] == "ANSWERED"
+        assert len(body["sections"]) == 1
+        sec = body["sections"][0]
+        assert sec["groundedInPackageContext"] is True
+        assert sec["citations"] == []
+        # Prose sanitizer removes internal tokens while preserving code spans
+        assert "MISSING_NOTE" not in sec["text"]
+        assert "evidence [1]" not in sec["text"]
+        assert "doc-body-1" not in sec["text"]
+        assert "`config/webhook.json`" in sec["text"]
+
+        assert len(captured) == 1
+        sys_msg = captured[0][0]["content"]
+        user_msg = captured[0][1]["content"]
+        assert "DEPARTING MEMBER" in sys_msg
+        assert "VIETNAMESE" in sys_msg
+        assert "Vo Khoa" in user_msg
+        assert "Not assigned yet" not in user_msg
+        assert "PULSE-13" in user_msg
+        assert "RECENT CONVERSATION HISTORY" in user_msg
+
+
+@pytest.mark.asyncio
+async def test_handover_assist_qa_enforces_english_language_and_fail_closed_without_package_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "bff_service_token", "test-bff-token")
+    captured: list[list[dict[str, str]]] = []
+
+    async def _complete_spy(messages: list[dict[str, str]], **_kwargs: Any) -> str:
+        captured.append(messages)
+        # LLM claims groundedInPackageContext=True even though no packageContext was supplied
+        return json.dumps(
+            {
+                "answerStatus": "ANSWERED",
+                "message": "Uncited claim",
+                "sections": [
+                    {
+                        "text": "Fabricated package answer without citations.",
+                        "evidenceIndices": [],
+                        "groundedInPackageContext": True,
+                    }
+                ],
+            }
+        )
+
+    llm = SimpleNamespace(configured=True, complete=AsyncMock(side_effect=_complete_spy))
+    app = _build_app(llm)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        res = await client.post(
+            "/api/v1/projects/751a2b3c4d5e6f7a8b9c0d20/handover/assist",
+            headers=_bff_headers(),
+            json={
+                "task": "QUESTION_ANSWER",
+                "query": "Summarize the deployment risks and reading order.",
+                "sources": [
+                    {
+                        "kind": "PROJECT_DOCUMENT",
+                        "id": "851a2b3c4d5e6f7a8b9c0d31",
+                        "version": 1,
+                        "title": "Runbook",
+                        "excerpts": [
+                            {
+                                "locatorKind": "SECTION",
+                                "locatorValue": "intro",
+                                "heading": "Intro",
+                                "content": "Deployment requires canary verification.",
+                            }
+                        ],
+                    }
+                ],
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        # Must fail closed because packageContext was NOT provided and citations=[]
+        assert body["answerStatus"] == "INSUFFICIENT_EVIDENCE"
+        assert body["sections"] == []
+        assert "ENGLISH" in captured[0][0]["content"]
