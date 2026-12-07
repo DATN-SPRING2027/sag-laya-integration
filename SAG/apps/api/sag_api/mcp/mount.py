@@ -71,25 +71,28 @@ class ScopedKnowledgeMCP:
             (scope.get("query_string") or b"").decode("utf-8", errors="replace"),
             keep_blank_values=True,
         )
-        source_values = [
+        raw_source_entries = [
             item.strip()
             for key, vals in params.items()
             if key.lower() == "source_id"
             for item in vals
-            if item.strip()
         ]
-        mode_values = [
+        raw_mode_entries = [
             item.strip().lower()
             for key, vals in params.items()
             if key.lower() == "mode"
             for item in vals
-            if item.strip()
         ]
+        has_bracketed_source = any(
+            key.lower().startswith("source_id[") for key in params
+        )
         has_bracketed_mode = any(
             key.lower().startswith("mode[") for key in params
         )
-        source_id = source_values[0] if len(source_values) == 1 else ""
-        mode_param = mode_values[0] if len(mode_values) == 1 else ""
+        has_conflicting_source = has_bracketed_source or len(raw_source_entries) > 1
+        has_conflicting_mode = has_bracketed_mode or len(raw_mode_entries) > 1
+        source_id = raw_source_entries[0] if len(raw_source_entries) == 1 else ""
+        mode_param = raw_mode_entries[0] if len(raw_mode_entries) == 1 else ""
 
         token = _bearer(scope)
         if not token:
@@ -112,6 +115,12 @@ class ScopedKnowledgeMCP:
             if await authenticate_user_token(session, token) is None:
                 await _send_json(send, 401, {"error": "令牌无效或已过期"})
                 return
+            if has_conflicting_source:
+                await _send_json(send, 400, {"error": "CONFLICTING_SOURCE_ID"})
+                return
+            if has_conflicting_mode or mode_param not in ("", "codemode", "legacy"):
+                await _send_json(send, 400, {"error": "INVALID_MCP_MODE"})
+                return
             try:
                 if source_id:
                     source = await get_authorized_source(session, principal=principal, source_id=source_id)
@@ -123,13 +132,6 @@ class ScopedKnowledgeMCP:
                 return
         if source_id and not sources:
             await _send_json(send, 404, {"error": "信源不存在或不可访问"})
-            return
-
-        if len(source_values) > 1:
-            await _send_json(send, 400, {"error": "CONFLICTING_SOURCE_ID"})
-            return
-        if has_bracketed_mode or len(mode_values) > 1 or mode_param not in ("", "codemode", "legacy"):
-            await _send_json(send, 400, {"error": "INVALID_MCP_MODE"})
             return
 
         if mode_param == "legacy":

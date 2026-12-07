@@ -561,7 +561,7 @@ async def test_adversarial_edge_cases_nan_alias_dict_key_redaction_timeout_and_r
     principal = _principal("u-edge", ("proj-edge",))
 
     async def _slow_chunk(*_args, **_kwargs):
-        await asyncio.sleep(0.25)
+        await asyncio.sleep(1.5)
         return None
 
     mgr = SimpleNamespace(get_chunk=_slow_chunk)
@@ -613,7 +613,7 @@ async def test_adversarial_edge_cases_nan_alias_dict_key_redaction_timeout_and_r
         assert bad_call_obj["status"] != "ok"
 
         # Slow tool timeout preserves tools_called accumulated before timeout
-        monkeypatch.setattr(settings, "mcp_codemode_timeout_seconds", 0.08)
+        monkeypatch.setattr(settings, "mcp_codemode_timeout_seconds", 0.45)
         engine = create_async_engine("sqlite+aiosqlite:///:memory:")
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
@@ -651,13 +651,16 @@ async def test_adversarial_edge_cases_nan_alias_dict_key_redaction_timeout_and_r
     wrapper = mcp_mount.ScopedKnowledgeMCP(fake_app, AsyncMock())
     monkeypatch.setattr(mcp_mount, "SessionLocal", lambda: _DummyAsyncCtx())
 
+    monkeypatch.setattr(settings, "mcp_legacy_mode_enabled", True)
     for qs in [
         b"mode=codemode&\xff=1",
         b"mode=codemode&mode=legacy",
         b"mode=codemode&MODE=legacy",
-        b"MODE=legacy",
+        b"mode=&mode=legacy",
+        b"mode=&Mode=codemode",
         b"MODE[foo]=bar",
         b"source_id=s1&source_id=s2",
+        b"source_id=&source_id=s1",
     ]:
         sent_messages.clear()
         await wrapper(
@@ -675,7 +678,25 @@ async def test_adversarial_edge_cases_nan_alias_dict_key_redaction_timeout_and_r
         if qs.startswith(b"mode=codemode&\xff"):
             assert wrapper._mcp.await_count == 1
         else:
-            assert sent_messages[0]["status"] == 400
+            assert sent_messages[0]["status"] == 400, f"Expected 400 for {qs!r}, got {sent_messages}"
+
+    # Verify disabled legacy gate with uppercase ?MODE=legacy returns 400 LEGACY_MCP_MODE_DISABLED
+    monkeypatch.setattr(settings, "mcp_legacy_mode_enabled", False)
+    sent_messages.clear()
+    await wrapper(
+        {
+            "type": "http",
+            "query_string": b"MODE=legacy",
+            "headers": [
+                (b"authorization", b"Bearer tok"),
+                (b"x-sag-principal-assertion", b"assertion-1"),
+            ],
+        },
+        _recv,
+        _send,
+    )
+    assert sent_messages[0]["status"] == 400
+    assert b"LEGACY_MCP_MODE_DISABLED" in sent_messages[-1]["body"]
 
 
 class _DummyAsyncCtx:
