@@ -11042,15 +11042,18 @@
             },
             "type": "array",
             "maxItems": 50,
-            "minItems": 1,
             "title": "Citations"
+          },
+          "groundedInPackageContext": {
+            "type": "boolean",
+            "title": "Groundedinpackagecontext",
+            "default": false
           }
         },
         "additionalProperties": false,
         "type": "object",
         "required": [
-          "text",
-          "citations"
+          "text"
         ],
         "title": "GroundedAnswerSectionOut"
       },
@@ -11104,6 +11107,41 @@
             "type": "array",
             "maxItems": 100,
             "title": "Sources"
+          },
+          "actorRole": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "DEPARTING",
+                  "SUCCESSOR",
+                  "COORDINATOR",
+                  "VIEWER"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Actorrole"
+          },
+          "conversationHistory": {
+            "items": {
+              "$ref": "#/components/schemas/HandoverConversationTurn"
+            },
+            "type": "array",
+            "maxItems": 12,
+            "title": "Conversationhistory"
+          },
+          "packageContext": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HandoverPackageContextInput"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false,
@@ -11297,6 +11335,412 @@
         "additionalProperties": false,
         "type": "object",
         "title": "HandoverAssistUsageOut"
+      },
+      "HandoverConversationTurn": {
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": [
+              "user",
+              "assistant"
+            ],
+            "title": "Role"
+          },
+          "content": {
+            "type": "string",
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Content"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "role",
+          "content"
+        ],
+        "title": "HandoverConversationTurn"
+      },
+      "HandoverFollowUpContextInput": {
+        "properties": {
+          "itemTitle": {
+            "type": "string",
+            "maxLength": 255,
+            "title": "Itemtitle",
+            "default": ""
+          },
+          "question": {
+            "type": "string",
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Question"
+          },
+          "status": {
+            "type": "string",
+            "maxLength": 32,
+            "title": "Status",
+            "default": "OPEN"
+          },
+          "ownerName": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ownername"
+          },
+          "dueDate": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duedate"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "question"
+        ],
+        "title": "HandoverFollowUpContextInput"
+      },
+      "HandoverItemContextInput": {
+        "properties": {
+          "title": {
+            "type": "string",
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Title"
+          },
+          "body": {
+            "type": "string",
+            "maxLength": 4000,
+            "title": "Body",
+            "default": ""
+          },
+          "requirement": {
+            "type": "string",
+            "maxLength": 1000,
+            "title": "Requirement",
+            "default": ""
+          },
+          "isRequired": {
+            "type": "boolean",
+            "title": "Isrequired",
+            "default": true
+          },
+          "acknowledgement": {
+            "type": "string",
+            "maxLength": 32,
+            "title": "Acknowledgement",
+            "default": "PENDING"
+          },
+          "sourceState": {
+            "type": "string",
+            "maxLength": 32,
+            "title": "Sourcestate",
+            "default": "CURRENT"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "title"
+        ],
+        "title": "HandoverItemContextInput"
+      },
+      "HandoverPackageContextInput": {
+        "properties": {
+          "handoverTitle": {
+            "type": "string",
+            "maxLength": 300,
+            "minLength": 1,
+            "title": "Handovertitle"
+          },
+          "handoverStatus": {
+            "type": "string",
+            "maxLength": 32,
+            "title": "Handoverstatus",
+            "default": "OPEN"
+          },
+          "targetCompletionDate": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Targetcompletiondate"
+          },
+          "overdue": {
+            "type": "boolean",
+            "title": "Overdue",
+            "default": false
+          },
+          "packageAccepted": {
+            "type": "boolean",
+            "title": "Packageaccepted",
+            "default": false
+          },
+          "successorAssigned": {
+            "type": "boolean",
+            "title": "Successorassigned",
+            "default": false
+          },
+          "departingName": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Departingname"
+          },
+          "successorName": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Successorname"
+          },
+          "coordinatorName": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Coordinatorname"
+          },
+          "tasks": {
+            "items": {
+              "$ref": "#/components/schemas/HandoverTaskContextInput"
+            },
+            "type": "array",
+            "maxItems": 50,
+            "title": "Tasks"
+          },
+          "publishedItems": {
+            "items": {
+              "$ref": "#/components/schemas/HandoverItemContextInput"
+            },
+            "type": "array",
+            "maxItems": 50,
+            "title": "Publisheditems"
+          },
+          "followUps": {
+            "items": {
+              "$ref": "#/components/schemas/HandoverFollowUpContextInput"
+            },
+            "type": "array",
+            "maxItems": 30,
+            "title": "Followups"
+          },
+          "sourcesInventory": {
+            "items": {
+              "$ref": "#/components/schemas/HandoverSourceInventoryInput"
+            },
+            "type": "array",
+            "maxItems": 100,
+            "title": "Sourcesinventory"
+          },
+          "readiness": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HandoverReadinessContextInput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "handoverTitle"
+        ],
+        "title": "HandoverPackageContextInput"
+      },
+      "HandoverReadinessContextInput": {
+        "properties": {
+          "selectedTaskCount": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Selectedtaskcount",
+            "default": 0
+          },
+          "tasksWithNotesCount": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Taskswithnotescount",
+            "default": 0
+          },
+          "totalItemCount": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Totalitemcount",
+            "default": 0
+          },
+          "understoodItemCount": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Understooditemcount",
+            "default": 0
+          },
+          "pendingItemCount": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Pendingitemcount",
+            "default": 0
+          },
+          "openFollowUpCount": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Openfollowupcount",
+            "default": 0
+          },
+          "driftedSourceCount": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Driftedsourcecount",
+            "default": 0
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "HandoverReadinessContextInput"
+      },
+      "HandoverSourceInventoryInput": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "PROJECT_DOCUMENT",
+              "WORK_REPORT",
+              "KNOWLEDGE_OBJECT"
+            ],
+            "title": "Kind"
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Title"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Version"
+          },
+          "isCurrent": {
+            "type": "boolean",
+            "title": "Iscurrent",
+            "default": true
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "kind",
+          "title",
+          "version"
+        ],
+        "title": "HandoverSourceInventoryInput"
+      },
+      "HandoverTaskContextInput": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Key"
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 300,
+            "minLength": 1,
+            "title": "Title"
+          },
+          "status": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Status"
+          },
+          "priority": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Priority"
+          },
+          "dueDate": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duedate"
+          },
+          "disposition": {
+            "type": "string",
+            "maxLength": 32,
+            "title": "Disposition",
+            "default": "DEPARTING"
+          },
+          "hasNote": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hasnote"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "key",
+          "title",
+          "status"
+        ],
+        "title": "HandoverTaskContextInput"
       },
       "IngestRequest": {
         "properties": {
