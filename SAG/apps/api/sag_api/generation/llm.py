@@ -82,20 +82,113 @@ def _attr(value: Any, name: str, default: Any = None) -> Any:
     return getattr(value, name, default)
 
 
-_SECRET_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 [REDACTED]"),
-    (re.compile(r"(?i)\b(sk|pk|rk|api|token)[_-][A-Za-z0-9_-]{12,}\b"), "[REDACTED_KEY]"),
-    (re.compile(r"(?i)(api[_-]?key|authorization|token|password|secret)\s*[=:]\s*['\"]?[^\s,'\";}]+"), r"\1=[REDACTED]"),
-    (re.compile(r"(https?://)([^:@/\s]+):([^@/\s]+)@"), r"\1[REDACTED]:[REDACTED]@"),
+_URL_CRED_RE = re.compile(
+    r"(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,31}+://)([^:@/\s]*+):([^@/\s]++)@"
 )
+_AUTH_HEADER_RE = re.compile(r"(?ia)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}")
+_JWT_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?![A-Za-z0-9_-])"
+)
+_CTM_MCP_RE = re.compile(r"\bctm_mcp_[A-Za-z0-9_-]{12,}\b")
+_PREFIX_DASH_KEY_RE = re.compile(r"(?ia)\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}\b")
+_PREFIX_SEP_KEY_RE = re.compile(r"(?ia)\b(?:sk|pk|rk|api|token)[_-][A-Za-z0-9_-]{12,}\b")
+
+_KV_SECRET_NAMES = (
+    r"api[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token"
+    r"|authorization|token|password|passwd|secret"
+)
+_KV_DOUBLE_ESCAPED_JSON_RE = re.compile(
+    rf'(?ia)\\\\"({_KV_SECRET_NAMES})\\\\"\s*+[=:]\s*+\\\\"'
+    r'(?!(?:\[REDACTED\]|(?:bearer|basic|token)\s++\[REDACTED\])\\\\")'
+    r'(?:\\\\\\\\\\\\\\\\|\\\\\\\\\\\\"|\\{1,7}+[^"\\]|[^"\\])*+(?:\\\\"|\\*+(?="|$))'
+)
+_KV_SINGLE_ESCAPED_JSON_RE = re.compile(
+    rf'(?ia)(?<!\\)\\"({_KV_SECRET_NAMES})\\"\s*+[=:]\s*+\\"'
+    r'(?!(?:\[REDACTED\]|(?:bearer|basic|token)\s++\[REDACTED\])\\")'
+    r'(?:\\\\\\\\|\\\\\\"|\\{1,3}+[^"\\]|[^"\\])*+(?:\\"|\\*+(?="|$))'
+)
+_KV_QUOTED_RE = re.compile(
+    rf"""(?ia)(['"]?)\b({_KV_SECRET_NAMES})\1\s*+[=:]\s*+"""
+    r"""(?:"(?!\[REDACTED\]"|(?:bearer|basic|token)\s++\[REDACTED\]")(?:\\[\s\S]|[^"\\])*+(?:"|\\?$)"""
+    r"""|'(?!\[REDACTED\]'|(?:bearer|basic|token)\s++\[REDACTED\]')(?:\\[\s\S]|[^'\\])*+(?:'|\\?$))"""
+)
+_KV_UNQUOTED_RE = re.compile(
+    rf"""(?ia)(['"]?)\b({_KV_SECRET_NAMES})\1\s*+[=:]\s*+"""
+    r"""(?![{"'\\]|\[(?!REDACTED\])|(?:\[REDACTED\]|(?:bearer|basic|token)\s++\[REDACTED\])(?=$|[\s,'";}\]]))"""
+    r"""(?:(?:bearer|basic|token)[ \t]++)?(?:\[REDACTED\]|[^\s,'";}\]])++"""
+)
+
+_SECRET_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # 1. Credentials embedded in URLs (http/https/postgresql/redis/etc., including empty-user ACL URLs)
+    (_URL_CRED_RE, r"\1[REDACTED]:[REDACTED]@"),
+    # 2. Bearer / Basic auth headers
+    (_AUTH_HEADER_RE, r"\1 [REDACTED]"),
+    # 3. Standalone JWTs (3-part base64url starting with eyJ)
+    (_JWT_RE, "[REDACTED]"),
+    # 4. Continuum MCP service tokens
+    (_CTM_MCP_RE, "[REDACTED]"),
+    # 5. Prefixed API / secret keys (sk-, pk-, rk-, api_, token_)
+    (_PREFIX_DASH_KEY_RE, "[REDACTED]"),
+    (_PREFIX_SEP_KEY_RE, "[REDACTED]"),
+    # 6a. Double- & single-escaped JSON key-value secret assignments
+    (_KV_DOUBLE_ESCAPED_JSON_RE, r"\1=[REDACTED]"),
+    (_KV_SINGLE_ESCAPED_JSON_RE, r"\1=[REDACTED]"),
+    # 6b. Quoted key-value secret assignments (closed or truncated, supporting escaped inner quotes & multiline)
+    (_KV_QUOTED_RE, r"\2=[REDACTED]"),
+    # 6c. Unquoted single-token or auth-scheme secret assignments (skip nested JSON objects/arrays)
+    (_KV_UNQUOTED_RE, r"\2=[REDACTED]"),
+)
+
+_PREFIX_KEY_HINTS: tuple[str, ...] = (
+    "sk-",
+    "pk-",
+    "rk-",
+    "sk_",
+    "pk_",
+    "rk_",
+    "api_",
+    "api-",
+    "token_",
+    "token-",
+)
+_KV_KEY_HINTS: tuple[str, ...] = ("key", "token", "authorization", "pass", "secret")
+
+
+def redact_secrets(text: str) -> str:
+    """Canonical secret redaction for LLM error messages, sandbox stdout/errors, and traces."""
+    if not text:
+        return ""
+    cleaned = text
+    # Necessary-condition C-speed substring pre-filters keep benign/non-matching payloads
+    # strictly O(N) at <0.2ms for 20KB+ buffers without changing any match semantics.
+    if "://" in cleaned and "@" in cleaned:
+        cleaned = _URL_CRED_RE.sub(r"\1[REDACTED]:[REDACTED]@", cleaned)
+    low = cleaned.lower()
+    if "bearer" in low or "basic" in low:
+        cleaned = _AUTH_HEADER_RE.sub(r"\1 [REDACTED]", cleaned)
+    if "eyJ" in cleaned and "." in cleaned:
+        cleaned = _JWT_RE.sub("[REDACTED]", cleaned)
+    if "ctm_mcp_" in cleaned:
+        cleaned = _CTM_MCP_RE.sub("[REDACTED]", cleaned)
+    if ("-" in cleaned or "_" in cleaned) and any(h in low for h in _PREFIX_KEY_HINTS):
+        cleaned = _PREFIX_DASH_KEY_RE.sub("[REDACTED]", cleaned)
+        cleaned = _PREFIX_SEP_KEY_RE.sub("[REDACTED]", cleaned)
+    if ("=" in cleaned or ":" in cleaned) and any(h in low for h in _KV_KEY_HINTS):
+        if '\\"' in cleaned:
+            if '\\\\"' in cleaned:
+                cleaned = _KV_DOUBLE_ESCAPED_JSON_RE.sub(r"\1=[REDACTED]", cleaned)
+            cleaned = _KV_SINGLE_ESCAPED_JSON_RE.sub(r"\1=[REDACTED]", cleaned)
+        if '"' in cleaned or "'" in cleaned:
+            cleaned = _KV_QUOTED_RE.sub(r"\2=[REDACTED]", cleaned)
+        cleaned = _KV_UNQUOTED_RE.sub(r"\2=[REDACTED]", cleaned)
+    return cleaned
 
 
 def sanitize_llm_error_message(error: object, *, max_length: int = 320) -> str:
     """Redact credentials, internal URLs/passwords, and control chars from upstream LLM errors (SAG-CHAT-003)."""
     text = str(error or "").replace("\r", " ").replace("\n", " ")
     text = " ".join(text.split())
-    for pattern, repl in _SECRET_REDACTION_PATTERNS:
-        text = pattern.sub(repl, text)
+    text = redact_secrets(text)
     if len(text) > max_length:
         text = text[: max_length - 1].rstrip() + "…"
     return text
@@ -219,10 +312,16 @@ class LLMClient:
             if tool_choice is not None:
                 request["tool_choice"] = tool_choice
         if response_format is not None:
-            request["response_format"] = response_format
-            # SAG-CHAT-003: avoid multiplicative retries across structured-output fallback tiers
-            if self._settings.llm_structured_output_mode == "auto":
-                request["num_retries"] = 0
+            structured_mode = self._settings.llm_structured_output_mode
+            if structured_mode == "prompt_only":
+                pass  # Honor prompt_only consistently by omitting response_format before LiteLLM calls.
+            elif structured_mode == "json_object" and response_format.get("type") == "json_schema":
+                request["response_format"] = {"type": "json_object"}
+            else:
+                request["response_format"] = response_format
+                # SAG-CHAT-003: avoid multiplicative retries across structured-output fallback tiers
+                if structured_mode == "auto":
+                    request["num_retries"] = 0
         if extra_body_override:
             merged_extra = dict(self._settings.llm_extra_body or {})
             merged_extra.update(extra_body_override)
@@ -558,14 +657,16 @@ class LLMClient:
         model_override: str | None = None,
         enable_thinking: bool | None = None,
         thinking_budget: int | None = None,
+        extra_body: dict[str, Any] | None = None,
     ) -> str:
         """Completion with optional role-specific model override and bounded thinking controls."""
         self._ensure_configured()
-        extra_body: dict[str, Any] | None = None
+        thinking_override: tuple[bool, int | None] | None = None
         if enable_thinking is not None:
-            extra_body = {"enable_thinking": bool(enable_thinking)}
-            if enable_thinking and thinking_budget is not None and int(thinking_budget) > 0:
-                extra_body["thinking_budget"] = int(thinking_budget)
+            thinking_override = (
+                bool(enable_thinking),
+                int(thinking_budget) if thinking_budget is not None else None,
+            )
         effective_model = (model_override or "").strip() or self._settings.llm_model
         try:
             resp = await self._create_completion(
@@ -575,6 +676,7 @@ class LLMClient:
                 max_tokens=max_tokens,
                 model_override=model_override,
                 extra_body_override=extra_body,
+                thinking_override=thinking_override,
             )
             choices = _attr(resp, "choices", []) or []
             if not choices:

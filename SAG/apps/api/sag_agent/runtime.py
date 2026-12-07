@@ -85,8 +85,10 @@ class Agent:
     transform_context: TransformContext | None = None
     finalize_on_max_turns: bool = False
     final_instructions: str = (
-        "The tool-call limit has been reached. Give the best final answer from the available "
-        "tool results. Do not call more tools, and state any missing information clearly."
+        "The tool-call limit has been reached. Reply STRICTLY in the same language as the "
+        "user's original question above (never switch languages because of this notice). "
+        "Give the best final answer from the available tool results. Do not call more tools, "
+        "and state any missing information clearly."
     )
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
@@ -551,8 +553,9 @@ class AgentRuntime:
             assistant, duration_ms = await self._model_turn(
                 agent,
                 handle,
-                ToolRegistry(),
+                tools,
                 turn,
+                tool_choice_override="none",
             )
             await self._emit(
                 handle,
@@ -569,6 +572,8 @@ class AgentRuntime:
         handle: RunHandle,
         tools: ToolRegistry,
         turn: int,
+        *,
+        tool_choice_override: str | Mapping[str, Any] | None = None,
     ) -> tuple[AgentMessage, int]:
         ctx = handle.context
         ctx.cancellation.raise_if_cancelled()
@@ -577,10 +582,15 @@ class AgentRuntime:
             transformed = agent.transform_context(tuple(ctx.messages), ctx)
             model_messages = await transformed if inspect.isawaitable(transformed) else transformed
         prepared = tuple(normalize_messages(model_messages))
+        effective_tool_choice = (
+            tool_choice_override
+            if tool_choice_override is not None
+            else (agent.initial_tool_choice if turn == 1 and tools.all() else None)
+        )
         request = ModelRequest(
             messages=prepared,
             tools=tools.schemas(),
-            tool_choice=(agent.initial_tool_choice if turn == 1 and tools.all() else None),
+            tool_choice=(effective_tool_choice if tools.all() else None),
             run_id=ctx.run_id,
             turn=turn,
             metadata=dict(ctx.metadata),

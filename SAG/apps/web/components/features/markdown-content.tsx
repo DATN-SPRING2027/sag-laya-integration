@@ -9,8 +9,11 @@ import remarkMath from "remark-math";
 
 import { splitMarkdownBlocks } from "@/lib/markdown-blocks";
 import {
+  createInlineBacktickScanner,
+  matchCodeFenceLine,
   parseCitationBrackets,
   sessionCitationPillClasses,
+  stripLineCr,
   type ParsedCitationToken,
 } from "@/lib/session-context-presentation";
 import type { Citation, SessionCitation } from "@/lib/types";
@@ -33,12 +36,12 @@ type HastNode = {
 };
 
 /** Convert paired LaTeX delimiters only; never infer math from its contents. */
-function normalizeExplicitMathDelimiters(content: string): string {
+export function normalizeExplicitMathDelimiters(content: string): string {
   let normalized = "";
   let codeFence: string | null = null;
-  let inlineCodeTicks = 0;
   let linkDestinationDepth = 0;
   let autolinkDestination = false;
+  const inlineBackticks = createInlineBacktickScanner(content);
 
   const hasOddBackslashRun = (index: number) => {
     let count = 0;
@@ -61,97 +64,122 @@ function normalizeExplicitMathDelimiters(content: string): string {
       if (inline && content[cursor] === "\n") return -1;
       if (content[cursor] === "`") return -1;
       const lineStart = cursor === 0 || content[cursor - 1] === "\n";
-      if (lineStart && /^ {0,3}(?:`{3,}|~{3,})/.test(content.slice(cursor))) return -1;
+      if (lineStart) {
+        const nl = content.indexOf("\n", cursor);
+        const rawEnd = nl === -1 ? content.length : nl;
+        const lineContentEnd = stripLineCr(content, cursor, rawEnd);
+        const fence = matchCodeFenceLine(content, cursor, lineContentEnd);
+        if (fence && fence.validOpening) return -1;
+      }
       if (content.startsWith(token, cursor) && hasOddBackslashRun(cursor)) return cursor;
     }
     return -1;
   };
 
-  const findNextDollar = (start: number) => {
+  const findNextDollarOnSameLine = (start: number) => {
     for (let cursor = start; cursor < content.length; cursor++) {
+      if (content[cursor] === "\n") return -1;
       if (content[cursor] === "$" && !isEscaped(cursor)) return cursor;
     }
     return -1;
   };
 
+  // Strictly match same-line currency (`$10`, `$ 20`) or multi-char shell env vars (`$HOME`, `$API_KEY`).
+  // Never cross newlines (`[ \t]*` instead of `\s*`) and never treat single-letter math vars like `$A = 10$` as env vars.
   const startsLiteralDollarToken = (value: string) => {
-    return /^(?:\s*\d|[A-Z][A-Z0-9_]*(?=$|[^A-Z0-9_]))/.test(value);
+    return /^(?:[ \t]*\d|[A-Z][A-Z0-9_]+(?=$|[^A-Z0-9_]))/.test(value);
+  };
+
+  const isLiteralDollarOpenerAt = (dollarIndex: number) => {
+    const prev = dollarIndex > 0 ? content[dollarIndex - 1] : "";
+    const precededByMathContent = prev !== "" && !/[\s([{/,:;+\-=<>]/.test(prev);
+    if (precededByMathContent) return false;
+    return startsLiteralDollarToken(content.slice(dollarIndex + 1));
   };
 
   for (let index = 0; index < content.length;) {
     const lineStart = index === 0 || content[index - 1] === "\n";
-    if (lineStart && inlineCodeTicks === 0) {
-      const fenceMatch = /^( {0,3})(`{3,}|~{3,})/.exec(content.slice(index));
-      if (fenceMatch) {
-        const marker = fenceMatch[2];
-        const newlineIndex = content.indexOf("\n", index);
-        const lineEnd = newlineIndex === -1 ? content.length : newlineIndex + 1;
-        const markerSuffix = content.slice(index + fenceMatch[0].length, lineEnd).trim();
-        if (!codeFence) codeFence = marker;
-        else if (
-          codeFence[0] === marker[0]
-          && marker.length >= codeFence.length
-          && markerSuffix === ""
-        ) codeFence = null;
+    if (lineStart) {
+      const newlineIndex = content.indexOf("\n", index);
+      const lineEnd = newlineIndex === -1 ? content.length : newlineIndex + 1;
+      const rawLineEnd = newlineIndex === -1 ? content.length : newlineIndex;
+      const lineContentEnd = stripLineCr(content, index, rawLineEnd);
+      const fence = matchCodeFenceLine(content, index, lineContentEnd);
+
+      if (codeFence) {
+        if (
+          fence
+          && codeFence[0] === fence.marker[0]
+          && fence.marker.length >= codeFence.length
+          && fence.validClosingTail
+        ) {
+          codeFence = null;
+        }
         normalized += content.slice(index, lineEnd);
         index = lineEnd;
         continue;
       }
 
-      if (!codeFence && /^ {0,3}\[[^\]\n]+\]:\s*/.test(content.slice(index))) {
-        const newlineIndex = content.indexOf("\n", index);
-        const lineEnd = newlineIndex === -1 ? content.length : newlineIndex + 1;
+      if (fence && fence.validOpening) {
+        codeFence = fence.marker;
+        normalized += content.slice(index, lineEnd);
+        index = lineEnd;
+        continue;
+      }
+
+      if (/^ {0,3}\[[^\]\n]+\]:/.test(content.slice(index, lineContentEnd))) {
         normalized += content.slice(index, lineEnd);
         index = lineEnd;
         continue;
       }
     }
 
-    if (!codeFence && content[index] === "`") {
+    if (content[index] === "`") {
       let runLength = 1;
       while (content[index + runLength] === "`") runLength++;
-      if (inlineCodeTicks === 0) inlineCodeTicks = runLength;
-      else if (inlineCodeTicks === runLength) inlineCodeTicks = 0;
+      const closingEnd = inlineBackticks.findClosingEnd(index, runLength);
+      if (closingEnd !== -1) {
+        normalized += content.slice(index, closingEnd);
+        index = closingEnd;
+        continue;
+      }
+      // Unclosed backtick run in this paragraph is literal prose (CommonMark §6.1).
       normalized += content.slice(index, index + runLength);
       index += runLength;
       continue;
     }
 
-    if (!codeFence && inlineCodeTicks === 0) {
-      if (autolinkDestination) {
-        if (content[index] === ">" && !isEscaped(index)) autolinkDestination = false;
-        normalized += content[index];
-        index++;
-        continue;
-      }
-      if (
-        content[index] === "<"
-        && /^(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:|[^ <>@]+@)/.test(content.slice(index + 1))
-      ) {
-        autolinkDestination = true;
-        normalized += content[index];
-        index++;
-        continue;
-      }
-      if (linkDestinationDepth > 0) {
-        if (content[index] === "(" && !isEscaped(index)) linkDestinationDepth++;
-        else if (content[index] === ")" && !isEscaped(index)) linkDestinationDepth--;
-        normalized += content[index];
-        index++;
-        continue;
-      }
-      if (content[index] === "(" && content[index - 1] === "]" && !isEscaped(index)) {
-        linkDestinationDepth = 1;
-        normalized += content[index];
-        index++;
-        continue;
-      }
+    if (autolinkDestination) {
+      if (content[index] === ">" && !isEscaped(index)) autolinkDestination = false;
+      normalized += content[index];
+      index++;
+      continue;
+    }
+    if (
+      content[index] === "<"
+      && /^(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:|[^ <>@]+@)/.test(content.slice(index + 1))
+    ) {
+      autolinkDestination = true;
+      normalized += content[index];
+      index++;
+      continue;
+    }
+    if (linkDestinationDepth > 0) {
+      if (content[index] === "(" && !isEscaped(index)) linkDestinationDepth++;
+      else if (content[index] === ")" && !isEscaped(index)) linkDestinationDepth--;
+      normalized += content[index];
+      index++;
+      continue;
+    }
+    if (content[index] === "(" && content[index - 1] === "]" && !isEscaped(index)) {
+      linkDestinationDepth = 1;
+      normalized += content[index];
+      index++;
+      continue;
     }
 
     if (
-      !codeFence
-      && inlineCodeTicks === 0
-      && content.startsWith("\\(", index)
+      content.startsWith("\\(", index)
       && hasOddBackslashRun(index)
     ) {
       const closingIndex = findExplicitClose(index + 2, "\\)", true);
@@ -166,9 +194,7 @@ function normalizeExplicitMathDelimiters(content: string): string {
     }
 
     if (
-      !codeFence
-      && inlineCodeTicks === 0
-      && content.startsWith("\\[", index)
+      content.startsWith("\\[", index)
       && hasOddBackslashRun(index)
     ) {
       const closingIndex = findExplicitClose(index + 2, "\\]", false);
@@ -184,27 +210,27 @@ function normalizeExplicitMathDelimiters(content: string): string {
     }
 
     if (
-      !codeFence
-      && inlineCodeTicks === 0
-      && content[index] === "$"
+      content[index] === "$"
       && !isEscaped(index)
-      && startsLiteralDollarToken(content.slice(index + 1))
     ) {
-      const closingIndex = findNextDollar(index + 1);
-      if (
-        closingIndex === -1
-        || startsLiteralDollarToken(content.slice(closingIndex + 1))
-      ) {
-        normalized += "\\$";
-        index++;
+      // Preserve explicit display math delimiters `$$` untouched.
+      if (content[index + 1] === "$") {
+        normalized += "$$";
+        index += 2;
         continue;
+      }
+      if (startsLiteralDollarToken(content.slice(index + 1))) {
+        const closingIndex = findNextDollarOnSameLine(index + 1);
+        if (closingIndex === -1 || isLiteralDollarOpenerAt(closingIndex)) {
+          normalized += "\\$";
+          index++;
+          continue;
+        }
       }
     }
 
     if (
-      !codeFence
-      && inlineCodeTicks === 0
-      && (content.startsWith("\\)", index) || content.startsWith("\\]", index))
+      (content.startsWith("\\)", index) || content.startsWith("\\]", index))
       && hasOddBackslashRun(index)
     ) {
       normalized += `\\\\${content[index + 1]}`;
@@ -221,30 +247,44 @@ function normalizeExplicitMathDelimiters(content: string): string {
 export function remarkCitationLinks(
   validNumbers: ReadonlySet<string>,
   validSessionRefs: ReadonlySet<string> = new Set(),
+  validOperationalRefs: ReadonlySet<string> = new Set(),
 ) {
   const isTokenValid = (token: ParsedCitationToken): boolean =>
     token.kind === "doc"
       ? validNumbers.has(token.number)
-      : validSessionRefs.has(token.ref);
+      : token.kind === "session"
+        ? validSessionRefs.has(token.ref)
+        : validOperationalRefs.has(token.ref);
 
-  const toCitationLinkNode = (token: ParsedCitationToken): MdNode =>
-    token.kind === "doc"
-      ? {
-          type: "link",
-          // Hash URLs survive react-markdown's URL sanitizer; the renderer below
-          // replaces them with buttons, so citation clicks never navigate.
-          url: `#citation-${token.number}`,
-          title: null,
-          children: [{ type: "text", value: token.number }],
-          data: { hProperties: { "data-citation": token.number } },
-        }
-      : {
-          type: "link",
-          url: `#session-citation-${token.ref}`,
-          title: null,
-          children: [{ type: "text", value: token.ref }],
-          data: { hProperties: { "data-session-citation": token.ref } },
-        };
+  const toCitationLinkNode = (token: ParsedCitationToken): MdNode => {
+    if (token.kind === "doc") {
+      return {
+        type: "link",
+        // Hash URLs survive react-markdown's URL sanitizer; the renderer below
+        // replaces them with buttons, so citation clicks never navigate.
+        url: `#citation-${token.number}`,
+        title: null,
+        children: [{ type: "text", value: token.number }],
+        data: { hProperties: { "data-citation": token.number } },
+      };
+    }
+    if (token.kind === "session") {
+      return {
+        type: "link",
+        url: `#session-citation-${token.ref}`,
+        title: null,
+        children: [{ type: "text", value: token.ref }],
+        data: { hProperties: { "data-session-citation": token.ref } },
+      };
+    }
+    return {
+      type: "link",
+      url: `#operational-citation-${token.ref}`,
+      title: null,
+      children: [{ type: "text", value: token.ref }],
+      data: { hProperties: { "data-operational-citation": token.ref } },
+    };
+  };
 
   return () => {
     const visit = (node: MdNode) => {
@@ -270,14 +310,14 @@ export function remarkCitationLinks(
         const parts: MdNode[] = [];
         let last = 0;
         for (const bracket of brackets) {
-          const hasSessionToken = bracket.tokens.some(
-            (token) => token.kind === "session",
+          const hasNonDocToken = bracket.tokens.some(
+            (token) => token.kind === "session" || token.kind === "operational",
           );
           // A bracketed reference is only interactive when the backend supplied
           // traceable metadata for that exact reference. For purely numeric
           // brackets (`[1]`, `[1, 2]`), require every number to be valid so prose
           // intervals like `[1, 100]` stay plain text.
-          if (!hasSessionToken) {
+          if (!hasNonDocToken) {
             if (!bracket.tokens.every(isTokenValid)) continue;
             if (bracket.start > last) {
               parts.push({
@@ -410,13 +450,32 @@ export const MarkdownContent = React.memo(function MarkdownContent({
     return new Map(
       (citations ?? [])
         .filter(
-          (citation) => citation.kind !== "external"
+          (citation) =>
+            citation.kind !== "external"
+            && citation.kind !== "operational"
+            && citation.provenance !== "operational_live"
             && Number.isInteger(citation.n)
             && citation.n > 0
             && Boolean(citation.chunk_id && citation.source_id),
         )
         .map((citation) => [String(citation.n), citation]),
     );
+  }, [citations]);
+
+  const operationalCitationByRef = React.useMemo(() => {
+    const map = new Map<string, Citation>();
+    for (const citation of citations ?? []) {
+      const isOperational =
+        citation.kind === "operational"
+        || citation.provenance === "operational_live"
+        || (typeof citation.ref === "string" && /^R[1-9]\d*$/i.test(citation.ref.trim()));
+      if (!isOperational) continue;
+      const rawRef = citation.ref?.trim().toUpperCase() || `R${citation.n}`;
+      if (/^R[1-9]\d*$/.test(rawRef)) {
+        map.set(rawRef, citation);
+      }
+    }
+    return map;
   }, [citations]);
 
   const sessionCitationByRef = React.useMemo(() => {
@@ -432,8 +491,9 @@ export const MarkdownContent = React.memo(function MarkdownContent({
       remarkCitationLinks(
         new Set(citationByNumber.keys()),
         new Set(sessionCitationByRef.keys()),
+        new Set(operationalCitationByRef.keys()),
       ),
-    [citationByNumber, sessionCitationByRef],
+    [citationByNumber, sessionCitationByRef, operationalCitationByRef],
   );
 
   return (
@@ -518,6 +578,36 @@ export const MarkdownContent = React.memo(function MarkdownContent({
                       ? t("openSessionSource", { ref })
                       : t("sessionSource", { ref })
                   }
+                  title={tooltipText}
+                >
+                  {children}
+                </button>
+              );
+            }
+
+            const operationalMatch = href?.match(/^#operational-citation-(R[1-9]\d*)$/);
+            if (operationalMatch) {
+              const ref = operationalMatch[1];
+              const operationalItem = operationalCitationByRef.get(ref);
+              const detailText = [
+                operationalItem?.tool,
+                operationalItem?.summary || operationalItem?.snippet,
+              ]
+                .filter(Boolean)
+                .join(" — ");
+              const tooltipText = detailText
+                ? `[${ref}] ${detailText}`
+                : t("operationalSource", { ref });
+              return (
+                <button
+                  type="button"
+                  onClick={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    if (operationalItem) onCitationClick?.(operationalItem);
+                  }}
+                  className="relative -top-px mx-0.5 inline-flex h-[18px] min-w-[22px] cursor-pointer items-center justify-center rounded-md border border-indigo-600/35 bg-indigo-500/12 px-1 font-mono text-[10px] font-semibold leading-none tabular-nums text-indigo-800 no-underline outline-none transition-colors align-baseline hover:bg-indigo-500/20 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 dark:border-indigo-400/35 dark:bg-indigo-400/15 dark:text-indigo-200"
+                  aria-label={t("operationalSource", { ref })}
                   title={tooltipText}
                 >
                   {children}

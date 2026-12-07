@@ -12,7 +12,6 @@ Implements:
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import math
@@ -58,6 +57,7 @@ from sag_api.services.tree_publish_service import (
     PublishVerificationError,
     TreePublishError,
     _scoped_profile_checksum,
+    compute_manifest_checksum,
 )
 
 log = logging.getLogger(__name__)
@@ -324,12 +324,7 @@ def _refresh_incremental_snapshot(
     if lineage_events is not None:
         manifest["lineage_events"] = lineage_events
 
-    canonical = dict(manifest)
-    for key in ("tree_version", "checksum", "unit_count", "node_count", "status", "lineage_events"):
-        canonical.pop(key, None)
-    checksum = hashlib.sha256(
-        json.dumps(canonical, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-    ).hexdigest()
+    checksum = compute_manifest_checksum(manifest)
     manifest["checksum"] = checksum
     manifest["tree_version"] = f"tree-{checksum[:24]}"
     return TreeRoutingSnapshot(
@@ -1275,14 +1270,10 @@ async def verify_inactive_slot_manifest(
 
     # 2. Checksum recalculation & verification
     manifest = snapshot.manifest
-    canonical_data = dict(manifest)
-    for k in ["tree_version", "checksum", "unit_count", "node_count", "status", "lineage_events"]:
-        canonical_data.pop(k, None)
-
-    # Recalculate checksum over canonical fields
-    recomputed_checksum = hashlib.sha256(
-        json.dumps(canonical_data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-    ).hexdigest()
+    try:
+        recomputed_checksum = compute_manifest_checksum(manifest)
+    except PublishVerificationError:
+        return False, "checksum_invalid_json"
 
     stored_checksum = manifest.get("checksum")
     if not stored_checksum or stored_checksum != recomputed_checksum:

@@ -14,6 +14,13 @@ describe("SAG Web API proxy route (XSS isolation & Conflict BFF forwarding)", ()
   afterEach(() => {
     vi.restoreAllMocks();
     delete process.env.CONTINUUM_API_BASE_URL;
+    delete process.env.CONTINUUM_CONFLICT_URL_TEMPLATE;
+    delete process.env.CONTINUUM_SSO_URL;
+    delete process.env.NEXT_PUBLIC_CONTINUUM_SSO_URL;
+    delete process.env.CONTINUUM_CSRF_COOKIE_NAME;
+    delete process.env.SAG_API_INTERNAL_URL;
+    delete process.env.SAG_API_URL;
+    delete process.env.NEXT_PUBLIC_SAG_API_URL;
   });
 
   it("forces active HTML original downloads to safe attachment and strips browser-supplied privileged headers", async () => {
@@ -114,5 +121,76 @@ describe("SAG Web API proxy route (XSS isolation & Conflict BFF forwarding)", ()
 
     expect(res.status).toBe(403);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("forwards conflict writes directly to SAG API in standalone mode using SAG_API_URL when Continuum BFF is not configured", async () => {
+    process.env.SAG_API_URL = "http://127.0.0.1:8123";
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(JSON.stringify({ id: "res-2", status: "ACTIVE" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    const cookieName = tokenCookieName("localhost:3002");
+    const standaloneJwt = makeJwt({ sub: "user-1", auth_mode: "password" });
+    const req = new NextRequest("http://localhost:3002/api/sag/api/v1/conflicts/res-2/resolve", {
+      method: "POST",
+      headers: {
+        host: "localhost:3002",
+        origin: "http://localhost:3002",
+        "content-type": "application/json",
+        cookie: `${cookieName}=${standaloneJwt}`,
+      },
+      body: JSON.stringify({ action: "WINNER_A" }),
+    });
+
+    const res = await POST(req, {
+      params: Promise.resolve({ path: ["api", "v1", "conflicts", "res-2", "resolve"] }),
+    });
+
+    expect(res.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      "http://127.0.0.1:8123/api/v1/conflicts/res-2/resolve",
+    );
+  });
+
+  it("supports CONTINUUM_CONFLICT_URL_TEMPLATE and multi-project reviewers via x-project-id", async () => {
+    process.env.CONTINUUM_CONFLICT_URL_TEMPLATE =
+      "http://continuum.internal/v2/p/{projectId}/c/{resolutionId}/{action}";
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(JSON.stringify({ id: "res-3", status: "ACTIVE" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    const cookieName = tokenCookieName("localhost:3002");
+    const multiProjJwt = makeJwt({
+      auth_mode: "continuum",
+      allowed_project_ids: ["proj_alpha", "proj_beta"],
+      organization_id: "org_1",
+    });
+    const req = new NextRequest("http://localhost:3002/api/sag/api/v1/conflicts/res-3/reopen", {
+      method: "POST",
+      headers: {
+        host: "localhost:3002",
+        origin: "http://localhost:3002",
+        "content-type": "application/json",
+        "x-project-id": "proj_beta",
+        cookie: `${cookieName}=${multiProjJwt}; continuum_csrf=csrf-multi`,
+      },
+      body: JSON.stringify({ reason: "Re-evaluate" }),
+    });
+
+    const res = await POST(req, {
+      params: Promise.resolve({ path: ["api", "v1", "conflicts", "res-3", "reopen"] }),
+    });
+
+    expect(res.status).toBe(200);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      "http://continuum.internal/v2/p/proj_beta/c/res-3/reopen",
+    );
   });
 });

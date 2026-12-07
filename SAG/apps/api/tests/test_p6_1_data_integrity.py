@@ -673,6 +673,7 @@ async def test_boilerplate_skip_vs_hydrate_and_qdrant_rebuild_match_hash(p6_1_db
             await search_index_service.index_search_units_to_qdrant(
                 q_client,
                 project_id="proj-bp-hyd",
+                tenant_id="t1",
                 units=[rehydrated_unit],
                 version=ver,
                 embedder=FakeEmb(),

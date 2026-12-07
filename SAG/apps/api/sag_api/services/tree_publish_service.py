@@ -8,7 +8,7 @@ import json
 import logging
 import math
 from collections import Counter, defaultdict
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
@@ -39,7 +39,7 @@ from sag_api.services.search_index_service import generate_search_unit_point_id
 log = logging.getLogger(__name__)
 
 _CHECKSUM_EXCLUDED_FIELDS = frozenset(
-    {"tree_version", "checksum", "unit_count", "node_count", "status"}
+    {"tree_version", "checksum", "unit_count", "node_count", "status", "lineage_events"}
 )
 _MAX_QDRANT_POINT_BATCH = 256
 _LOCAL_PUBLISH_LOCKS: dict[str, asyncio.Lock] = {}
@@ -119,7 +119,8 @@ class TreePublishResult:
     point_count: int
 
 
-def _checksum_manifest(manifest: dict[str, Any]) -> str:
+def compute_manifest_checksum(manifest: Mapping[str, Any]) -> str:
+    """Compute canonical SHA-256 checksum over a tree manifest excluding volatile/lineage fields."""
     canonical = {
         key: value for key, value in manifest.items() if key not in _CHECKSUM_EXCLUDED_FIELDS
     }
@@ -133,6 +134,10 @@ def _checksum_manifest(manifest: dict[str, Any]) -> str:
     except (TypeError, ValueError) as error:
         raise PublishVerificationError("Tree manifest is not canonical JSON") from error
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _checksum_manifest(manifest: Mapping[str, Any]) -> str:
+    return compute_manifest_checksum(manifest)
 
 
 def _scoped_profile_checksum(tree_version: str, profile: dict[str, Any]) -> str:

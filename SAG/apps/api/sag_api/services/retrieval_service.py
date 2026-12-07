@@ -629,6 +629,11 @@ def _is_superseded_section(
     *,
     reference_time: datetime | None = None,
 ) -> bool:
+    """Rely strictly on structured lifecycle metadata (is_superseded / valid_to <= reference_time).
+
+    Never scan prose or headings for English substrings like "status: deprecated" or "[deprecated]",
+    which falsely purge active API migration guides, ADRs, and OpenAPI specifications (05b-009).
+    """
     if bool(getattr(sec, "is_superseded", False)):
         return True
     valid_to = getattr(sec, "valid_to", None)
@@ -645,31 +650,7 @@ def _is_superseded_section(
         )
         if vt_utc <= ref_utc:
             return True
-    meta = normalize_text(
-        f"{sec.document_name or ''}\n{sec.section_path or ''}\n{sec.heading or ''}"
-    ).lower()
-    if any(
-        marker in meta
-        for marker in (
-            "superseded",
-            "[deprecated]",
-            "(deprecated)",
-            "[obsolete]",
-            "(obsolete)",
-            "[archived]",
-            "(archived)",
-        )
-    ):
-        return True
-    body = normalize_text(sec.content or "", preserve_code=True).lower()
-    body_norm = normalize_lexical_text(body)
-    return (
-        'status: "superseded"' in body
-        or "status: superseded" in body
-        or "status: deprecated" in body
-        or "statussuperseded" in body_norm
-        or "statusdeprecated" in body_norm
-    )
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1301,11 +1282,14 @@ def select_diverse_sections(
 
     top_doc_score = doc_best_score.get(ordered_docs[0], 0.0) if ordered_docs else 0.0
     configured_admission_ratio = float(settings.search_doc_admission_ratio)
+    multihop_admission_ratio = float(settings.search_multihop_admission_ratio)
     admission_ratio = (
         configured_admission_ratio
         if unbounded_limit
+        else min(multihop_admission_ratio, configured_admission_ratio)
+        if effective_multi_hop
         else min(0.75, configured_admission_ratio)
-        if effective_multi_hop or per_document_limit == 1
+        if per_document_limit == 1
         else configured_admission_ratio
     )
     salient_doc_terms = {
@@ -1329,6 +1313,8 @@ def select_diverse_sections(
                     or doc_rank_idx == 1
                     or len(unique) <= limit + 1
                 )
+                else multihop_admission_ratio
+                if effective_multi_hop
                 else max(admission_ratio, 0.82)
             )
             doc_name_tokens = {
@@ -1610,7 +1596,8 @@ async def retrieve_relevant_sections(
 ) -> SearchOutcome:
     """One retrieval contract for search UI and the Agent's search_context tool."""
     from sag_api.services.retrieval_plan import (
-        TargetUnit,
+        OrderMode,
+        apply_plan_constraints_and_order,
         build_retrieval_plan,
         group_sections_by_document,
         rebuild_retrieval_plan_with_top_k,
@@ -1687,39 +1674,65 @@ async def retrieve_relevant_sections(
     lexical_sections = [section for section in lexical if visible(section)]
     hidden_count = len(outcome.sections) + len(lexical) - len(semantic_sections) - len(lexical_sections)
     rerank_start = time.perf_counter()
-    rerank_pool_limit = (
-        candidate_limit
-        if retrieval_plan.target == TargetUnit.DOCUMENT
-        else requested_limit
-    )
+    # Always rerank across the full candidate pool so constraints, non-relevance ordering,
+    # document grouping, and real has_more are computed BEFORE truncation (05b-010).
     reranked = await asyncio.to_thread(
         rerank_sections,
         query,
         semantic_sections,
         lexical=lexical_sections,
         exact_lexical_keys=exact_lexical_keys,
-        limit=rerank_pool_limit,
+        limit=candidate_limit,
         analysis=analysis,
         subqueries=subqueries,
         entities=entities,
         temporal_mode=temporal_mode,
     )
-    final_sections = (
-        group_sections_by_document(
-            reranked.sections,
-            limit=requested_limit,
+    constrained_sections, plan_execution = apply_plan_constraints_and_order(
+        reranked.sections,
+        retrieval_plan,
+    )
+    per_doc_limit = retrieval_plan.per_document_limit
+    if per_doc_limit == 1:
+        grouped_all = group_sections_by_document(
+            constrained_sections,
+            limit=len(constrained_sections),
             temporal_mode=temporal_mode,
         )
-        if retrieval_plan.target == TargetUnit.DOCUMENT
-        else reranked.sections[:requested_limit]
-    )
-    from sag_api.services.retrieval_plan import apply_plan_constraints_and_order
-
-    final_sections, plan_execution = apply_plan_constraints_and_order(
-        final_sections, retrieval_plan
-    )
+        if retrieval_plan.order != OrderMode.RELEVANCE:
+            grouped_all, _ = apply_plan_constraints_and_order(grouped_all, retrieval_plan)
+        pool_after_filter = grouped_all
+    elif per_doc_limit is not None:
+        capped: list[RetrievedSection] = []
+        counts_by_doc: dict[str, int] = {}
+        for sec in constrained_sections:
+            d_key = str(
+                sec.document_id
+                or sec.document_version_id
+                or sec.document_name
+                or sec.chunk_id
+                or ""
+            )
+            if d_key and counts_by_doc.get(d_key, 0) >= per_doc_limit:
+                continue
+            if d_key:
+                counts_by_doc[d_key] = counts_by_doc.get(d_key, 0) + 1
+            capped.append(sec)
+        pool_after_filter = capped
+    else:
+        pool_after_filter = constrained_sections
+    total_after_filter = len(pool_after_filter)
+    final_sections = [
+        sec.model_copy(update={"rank": idx})
+        for idx, sec in enumerate(pool_after_filter[:requested_limit])
+    ]
     rerank_latency_ms = round((time.perf_counter() - rerank_start) * 1000, 2)
     total_latency_ms = round((time.perf_counter() - total_start) * 1000, 2)
+    budget_exhausted = (
+        len(final_sections) >= settings.search_unit_candidate_limit
+        or len(outcome.sections) >= settings.search_unit_candidate_limit
+        or len(lexical) >= settings.search_unit_candidate_limit
+    )
     stats = {
         **outcome.stats,
         "requested_top_k": requested_limit,
@@ -1727,11 +1740,7 @@ async def retrieve_relevant_sections(
         "effective_top_k": len(final_sections),
         "retrieval_plan": retrieval_plan.as_trace(),
         "plan_execution": plan_execution,
-        "budget_exhausted": (
-            len(final_sections) >= settings.search_unit_candidate_limit
-            or len(outcome.sections) >= settings.search_unit_candidate_limit
-            or len(lexical) >= settings.search_unit_candidate_limit
-        ),
+        "budget_exhausted": budget_exhausted,
         "candidate_top_k": candidate_limit,
         "candidates": reranked.candidate_count,
         "relevant": reranked.relevant_count,
@@ -1742,7 +1751,7 @@ async def retrieve_relevant_sections(
         "fusion_retrievers": int(bool(semantic_sections)) + int(bool(lexical_sections)),
         "chinese_segmentation_used": analysis.chinese_segmentation_used,
         "lexical_term_count": len(analysis.lookup_terms),
-        "has_more": False,
+        "has_more": bool(total_after_filter > len(final_sections) or budget_exhausted),
         "logically_deleted_filtered": hidden_count,
         "latency_engine_ms": engine_latency_ms,
         "latency_rerank_ms": rerank_latency_ms,

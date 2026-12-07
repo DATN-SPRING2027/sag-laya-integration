@@ -30,8 +30,6 @@ from sag_api.tools.base import Tool, ToolContext, ToolMeta, ToolResult
 log = get_logger("tools.web_search")
 
 
-_WEB_SEARCH_HOSTS = frozenset({"api.302.ai", "api.302ai.cn"})
-_WEB_SEARCH_PROVIDER = "tavily"
 _WEB_RESULT_CONTENT_LIMIT = 1_200
 _WEB_REFERENCE_SNIPPET_LIMIT = 320
 _WEB_PAGE_MAX_BYTES = 2 * 1024 * 1024
@@ -1246,12 +1244,41 @@ class GetTimeTool(Tool):
         )
 
 
+def _web_search_api_key() -> str | None:
+    return settings.web_search_api_key or settings.llm_api_key
+
+
+def _web_search_provider() -> str:
+    return (settings.web_search_provider or "tavily").strip() or "tavily"
+
+
 def _web_search_endpoint() -> str | None:
+    explicit_base = (settings.web_search_base_url or "").strip()
+    if explicit_base:
+        parsed = urlsplit(explicit_base)
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            return None
+        path = parsed.path.rstrip("/")
+        if path:
+            return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+        root = urlunsplit((parsed.scheme, parsed.netloc, "", "", "")).rstrip("/")
+        return f"{root}/302/general/search"
+
+    allowed_hosts = {
+        host.strip().lower()
+        for host in (settings.web_search_allowed_hosts or ())
+        if isinstance(host, str) and host.strip()
+    }
     parsed = urlsplit(settings.llm_base_url or "")
     host = (parsed.hostname or "").lower()
     if (
-        parsed.scheme not in {"http", "https"}
-        or host not in _WEB_SEARCH_HOSTS
+        parsed.scheme.lower() not in {"http", "https"}
+        or host not in allowed_hosts
         or parsed.username is not None
         or parsed.password is not None
     ):
@@ -1444,7 +1471,7 @@ class WebSearchTool(Tool):
 
     @staticmethod
     def configured() -> bool:
-        return bool(_web_search_endpoint() and settings.llm_api_key)
+        return bool(_web_search_endpoint() and _web_search_api_key())
 
     async def invoke(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         query = str(args.get("query") or "").strip()
@@ -1452,9 +1479,10 @@ class WebSearchTool(Tool):
             return ToolResult(content="(Thiếu nội dung truy vấn để tìm kiếm Internet.)", data={"section_count": 0})
 
         endpoint = _web_search_endpoint()
-        if endpoint is None or not settings.llm_api_key:
+        api_key = _web_search_api_key()
+        if endpoint is None or not api_key:
             return ToolResult(
-                content="(Tìm kiếm Internet tích hợp chưa được cấu hình giao diện API và khóa API của 302.AI.)",
+                content="(Tìm kiếm Internet tích hợp chưa được cấu hình endpoint hoặc khóa API.)",
                 data={"section_count": 0},
             )
 
@@ -1465,7 +1493,7 @@ class WebSearchTool(Tool):
         count = max(1, min(requested_count, 10))
         request_payload: dict[str, Any] = {
             "query": query,
-            "provider": _WEB_SEARCH_PROVIDER,
+            "provider": _web_search_provider(),
             "max_results": count,
         }
         requested_time_range = str(args.get("time_range") or "").strip().lower()
@@ -1487,7 +1515,7 @@ class WebSearchTool(Tool):
             async with httpx.AsyncClient(timeout=settings.llm_timeout_ms / 1000) as client:
                 response = await client.post(
                     endpoint,
-                    headers={"Authorization": f"Bearer {settings.llm_api_key}"},
+                    headers={"Authorization": f"Bearer {api_key}"},
                     json=request_payload,
                 )
                 response.raise_for_status()

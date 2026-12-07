@@ -581,7 +581,7 @@ async def test_stage2b_governance_matrix_all_5_classes(p2a_db):
             ("supports", 1, T_JUN, 2, T_JAN, 0.88, "SUPPORTS_OR_EQUIVALENT", 0.95, "NONE"),
             ("perspective", 1, T_JUN, 2, T_JAN, 0.85, "DIFFERENT_PERSPECTIVE", 0.91, "NONE"),
             ("scoped_hi", 1, T_JUN, 2, T_JAN, 0.85, "SCOPED_EXCEPTION", 0.90, "NONE"),
-            ("scoped_lo", 1, T_JUN, 2, T_JAN, 0.75, "SCOPED_EXCEPTION", 0.90, "NONE"),
+            ("scoped_lo", 1, T_JUN, 2, T_JAN, 0.65, "SCOPED_EXCEPTION", 0.90, "NONE"),
             ("auto_tier", 1, T_JAN, 2, T_JUN, 0.91, "DIRECT_SUPERSEDES", 0.92, "NEW"),
             ("auto_eq_newer", 2, T_JUN, 2, T_JAN, 0.90, "DIRECT_SUPERSEDES", 0.92, "NEW"),
             ("auto_existing_wins", 2, T_JAN, 1, T_JAN, 0.89, "DIRECT_SUPERSEDES", 0.93, "EXISTING"),
@@ -704,7 +704,7 @@ async def test_stage2b_governance_matrix_all_5_classes(p2a_db):
         assert await _get_row("perspective") is None
         assert await _get_row("scoped_lo") is None
 
-        # 2. SCOPED_EXCEPTION (cos >= 0.80) -> DISMISSED_SCOPED, never supersedes
+        # 2. SCOPED_EXCEPTION (cos >= conflict_vector_min_cosine=0.72) -> DISMISSED_SCOPED, never supersedes
         r_scoped = await _get_row("scoped_hi")
         assert r_scoped is not None
         assert r_scoped.status == ConflictResolutionStatus.DISMISSED_SCOPED.value

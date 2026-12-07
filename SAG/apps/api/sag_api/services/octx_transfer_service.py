@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 from fastapi import UploadFile
-from packaging.version import InvalidVersion, Version
 from sqlalchemy import select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1217,8 +1216,8 @@ async def create_export_transfer(
         active_version = str((active.checkpoint or {}).get("selected_version") or "")
         if version is not None:
             try:
-                requested_version = str(Version(version))
-            except InvalidVersion as error:
+                requested_version = validate_semver(version)
+            except (TypeError, ValueError) as error:
                 raise ValidationError("OCTX export version must be SemVer") from error
             if active_version and requested_version != active_version:
                 raise ConflictError(f"OCTX export {active_version} is already active for this source")
@@ -1294,15 +1293,16 @@ async def create_export_transfer(
 
     if version is not None:
         try:
-            selected_version = str(Version(version))
-        except InvalidVersion as error:
+            selected_version = validate_semver(version)
+        except (TypeError, ValueError) as error:
             raise ValidationError("OCTX export version must be SemVer") from error
     elif active_release is None:
         selected_version = "1.0.0"
     else:
-        current = Version(active_release.version)
-        selected_version = f"{current.major}.{current.minor}.{current.micro + 1}"
-    if active_release is not None and Version(selected_version) <= Version(active_release.version):
+        selected_version = bump_semver_patch(active_release.version)
+    if active_release is not None and parse_semver(selected_version) <= parse_semver(
+        active_release.version
+    ):
         raise ConflictError("OCTX export version must be greater than the active release")
 
     source_revision = binding.content_revision if binding is not None else 0

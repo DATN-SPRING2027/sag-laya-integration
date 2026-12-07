@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections import defaultdict
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from sag_api.core.config import settings
 from sag_api.core.error_taxonomy import ErrorCode, ErrorLayer, ErrorStage
 from sag_api.core.errors import ServiceUnavailableError, UpstreamError
 from sag_api.core.logging import get_logger
@@ -45,8 +47,46 @@ _MAX_BLOCKS_PER_UNIT = 8
 _MAX_UNIT_CHARS = 1600
 
 
+def _handover_max_evidence_units() -> int:
+    return max(1, int(getattr(settings, "handover_max_evidence_units", _MAX_EVIDENCE_UNITS)))
+
+
+def _handover_max_indexed_units_per_source() -> int:
+    return max(
+        1,
+        int(getattr(settings, "handover_max_indexed_units_per_source", _MAX_INDEXED_UNITS_PER_SOURCE)),
+    )
+
+
+def _handover_max_blocks_per_unit() -> int:
+    return max(1, int(getattr(settings, "handover_max_blocks_per_unit", _MAX_BLOCKS_PER_UNIT)))
+
+
+def _handover_max_unit_chars() -> int:
+    return max(200, int(getattr(settings, "handover_max_unit_chars", _MAX_UNIT_CHARS)))
+
+
+def _handover_llm_timeout_seconds() -> float:
+    configured = getattr(settings, "handover_llm_timeout_seconds", None)
+    if configured is not None:
+        return max(0.01, float(configured))
+    raw_timeout_ms = float(getattr(settings, "llm_timeout_ms", 60_000))
+    return max(1.0, raw_timeout_ms / 1000.0)
+
+
 async def _complete_json(llm: StructuredLLMClient, messages: list[dict[str, str]]) -> str:
-    return await llm.complete(messages, response_format={"type": "json_object"})
+    try:
+        return await asyncio.wait_for(
+            llm.complete(messages, response_format={"type": "json_object"}),
+            timeout=_handover_llm_timeout_seconds(),
+        )
+    except TimeoutError as exc:
+        raise ServiceUnavailableError(
+            "Handover AI model request timed out",
+            code=ErrorCode.LLM_UNAVAILABLE,
+            layer=ErrorLayer.LLM,
+            stage=ErrorStage.GENERATE,
+        ) from exc
 
 
 @dataclass(frozen=True)
@@ -206,7 +246,11 @@ async def _load_indexed_units(
             .where(*where_clauses)
             .subquery()
         )
-        max_rows = max(_MAX_EVIDENCE_UNITS, len(logical_targets) * _MAX_INDEXED_UNITS_PER_SOURCE)
+        max_evidence = _handover_max_evidence_units()
+        max_per_source = _handover_max_indexed_units_per_source()
+        max_blocks = _handover_max_blocks_per_unit()
+        max_unit_chars = _handover_max_unit_chars()
+        max_rows = max(max_evidence, len(logical_targets) * max_per_source)
         stmt = (
             select(
                 ranked_subq.c.logical_source_id,
@@ -225,7 +269,7 @@ async def _load_indexed_units(
                 ranked_subq.c.source_total,
                 ranked_subq.c.is_superseded,
             )
-            .where(ranked_subq.c.source_rn <= _MAX_INDEXED_UNITS_PER_SOURCE)
+            .where(ranked_subq.c.source_rn <= max_per_source)
             .order_by(
                 ranked_subq.c.logical_source_id.asc(),
                 ranked_subq.c.version_no.asc(),
@@ -280,7 +324,7 @@ async def _load_indexed_units(
                 ),
                 func.substr(CanonicalBlock.normalized_text, 1, selected.c.char_end),
             ),
-            else_=func.substr(CanonicalBlock.normalized_text, 1, _MAX_UNIT_CHARS),
+            else_=func.substr(CanonicalBlock.normalized_text, 1, max_unit_chars),
         )
         block_window = (
             select(
@@ -311,7 +355,7 @@ async def _load_indexed_units(
         blk_stmt = (
             select(block_window)
             .where(
-                block_window.c.block_rn <= _MAX_BLOCKS_PER_UNIT,
+                block_window.c.block_rn <= max_blocks,
             )
             .order_by(block_window.c.unit_id, block_window.c.block_rn)
         )
@@ -321,7 +365,7 @@ async def _load_indexed_units(
         ).all():
             blocks_by_unit[str(unit_id)].append(SimpleNamespace(normalized_text=str(text or "")))
             if truncated_sources is not None and not sliced_flag and (
-                int(block_total) > _MAX_BLOCKS_PER_UNIT or int(text_length or 0) > _MAX_UNIT_CHARS
+                int(block_total) > max_blocks or int(text_length or 0) > max_unit_chars
             ):
                 truncated_sources.add((str(logical_id), int(version_no)))
     except SQLAlchemyError as exc:
@@ -358,7 +402,7 @@ async def _load_indexed_units(
         )
         combined_text = resolve_search_unit_text(unit_proxy, blocks_by_unit.get(str(unit_id), ())).strip()
         if truncated_sources is not None and (
-            int(source_total) > _MAX_INDEXED_UNITS_PER_SOURCE or len(combined_text) > _MAX_UNIT_CHARS
+            int(source_total) > max_per_source or len(combined_text) > max_unit_chars
         ):
             truncated_sources.add(key)
         if not combined_text:
@@ -366,7 +410,7 @@ async def _load_indexed_units(
         loc_kind: LocatorKind = "CHUNK" if unit_id else "PAGE"
         loc_val = str(unit_id)[:200] if unit_id else str(max(1, int(page_from or 1)))
         heading = str(section_path or "")[:255]
-        mapped.setdefault(key, []).append((loc_kind, loc_val, heading, combined_text[:_MAX_UNIT_CHARS]))
+        mapped.setdefault(key, []).append((loc_kind, loc_val, heading, combined_text[:max_unit_chars]))
         if superseded_unit_keys is not None and bool(is_superseded):
             superseded_unit_keys.add((key[0], key[1], loc_kind, loc_val))
     return mapped
@@ -387,6 +431,7 @@ def _build_evidence_units(
     truncated_buckets: set[int] = set()
     superseded_keys = superseded_unit_keys or set()
 
+    unit_char_cap = _handover_max_unit_chars()
     for src in sources:
         src_key = (src.kind, src.id, src.version)
         if src_key in seen_source_refs:
@@ -401,7 +446,7 @@ def _build_evidence_units(
 
         logical_id = src.logicalSourceId.strip() if src.logicalSourceId else ""
         if (logical_id, src.version) in (truncated_indexed_sources or set()) or any(
-            len(excerpt.content.strip()) > _MAX_UNIT_CHARS for excerpt in src.excerpts
+            len(excerpt.content.strip()) > unit_char_cap for excerpt in src.excerpts
         ):
             truncated_buckets.add(bucket_idx)
 
@@ -420,7 +465,7 @@ def _build_evidence_units(
                         loc_kind,
                         loc_val,
                         heading,
-                        cleaned[:_MAX_UNIT_CHARS],
+                        cleaned[:unit_char_cap],
                         (logical_id, src.version, loc_kind, loc_val) in superseded_keys,
                     )
                 )
@@ -436,12 +481,15 @@ def _build_evidence_units(
                     excerpt.locatorKind,
                     excerpt.locatorValue,
                     excerpt.heading,
-                    cleaned[:_MAX_UNIT_CHARS],
+                    cleaned[:unit_char_cap],
                     False,
                 )
             )
 
-    effective_cap = max(0, int(_MAX_EVIDENCE_UNITS if max_units is None else max_units))
+    effective_cap = max(
+        0,
+        int(_handover_max_evidence_units() if max_units is None else max_units),
+    )
     selected_per_source: list[list[tuple[LocatorKind, str, str, str, bool]]] = [
         [] for _ in source_buckets
     ]

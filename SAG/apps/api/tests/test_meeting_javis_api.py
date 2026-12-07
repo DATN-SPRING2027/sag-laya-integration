@@ -429,27 +429,34 @@ async def test_meeting_javis_private_profile_prior_turns_roster_and_fast_operati
     assert priv_plan.meeting_title == "Họp Sprint Kỳ 8"
     assert priv_plan.meeting_participants == ["Development Project Leader", "Trần Minh"]
     assert priv_plan.route_decision is not None
-    assert priv_plan.route_decision["question_scope"] == "application"
-    assert priv_plan.route_decision["coarse_intent"] == "COMMAND"
+    assert priv_plan.route_decision["question_scope"] == "project"
+    assert priv_plan.route_decision["coarse_intent"] == "KNOWLEDGE"
+    assert priv_plan.route_decision["memory_scope"] == "hybrid_both"
+    assert priv_plan.route_decision["reason_codes"] == ["MEETING_FAST_HYBRID"]
     # Ephemeral prior turn is present in message history so follow-up pronouns work
     joined_msgs = json.dumps(priv_plan.messages, ensure_ascii=False)
     assert "Dự án hiện có 2 task [R1]." in joined_msgs
 
     en_plan = captured_plans[1]
     assert en_plan.route_decision is not None
-    assert en_plan.route_decision["question_scope"] == "application"
+    assert en_plan.route_decision["question_scope"] == "project"
+    assert en_plan.route_decision["memory_scope"] == "project_documents"
+    assert en_plan.route_decision["reason_codes"] == ["MEETING_FAST_HYBRID"]
 
-    # Colloquial STT-misheard Vietnamese query ("việc nào đang chế" for "trễ") must route operational, not RAG abstention!
+    # Colloquial STT-misheard Vietnamese query ("việc nào đang chế" for "trễ") enters unified hybrid workspace plane
+    # so both execute_code and search_context remain available without brittle keyword regex blindfolding!
     from sag_api.api.v1.meeting_javis import _fast_meeting_route_decision
 
     stt_route = _fast_meeting_route_decision(
         "Javis ơi, hiện tại trong dự án có việc nào đang chế hay không?",
         has_session_context=False,
     )
-    assert stt_route["question_scope"] == "application"
-    assert stt_route["reason_codes"] == ["MEETING_FAST_OPERATIONAL"]
+    assert stt_route["question_scope"] == "project"
+    assert stt_route["coarse_intent"] == "KNOWLEDGE"
+    assert stt_route["memory_scope"] == "project_documents"
+    assert stt_route["reason_codes"] == ["MEETING_FAST_HYBRID"]
 
-    # Open-ended & analytical questions enter unified project cognitive deep mode (`multi_hop` + `hybrid_both`)!
+    # Open-ended & analytical questions enter unified project hybrid plane (`project` + `hybrid_both`) without regex gating
     for analytical_q in (
         "dự án hiện tại đang làm gì?",
         "phân tích rủi ro lớn nhất và điểm nghẽn của nhóm hiện nay",
@@ -457,8 +464,8 @@ async def test_meeting_javis_private_profile_prior_turns_roster_and_fast_operati
         r_ana = _fast_meeting_route_decision(analytical_q, has_session_context=True)
         assert r_ana["question_scope"] == "project"
         assert r_ana["memory_scope"] == "hybrid_both"
-        assert r_ana["retrieval_mode_hint"] == "multi_hop"
-        assert r_ana["reason_codes"] == ["MEETING_FAST_COGNITIVE_DEEP"]
+        assert r_ana["retrieval_mode_hint"] == "auto"
+        assert r_ana["reason_codes"] == ["MEETING_FAST_HYBRID"]
 
     # Explicit document/runbook question without operational cues keeps hybrid doc search open
     r_doc = _fast_meeting_route_decision("Xem tài liệu runbook KMS nói gì?", has_session_context=False)
@@ -566,6 +573,11 @@ async def test_hybrid_tools_do_not_force_search_context_and_private_channel_stag
         "proposal_id": "prop-priv-draft-1",
         "expires_at": (datetime.now(UTC) + timedelta(minutes=10)).isoformat(),
     }
+    ipc.commit_proposal.return_value = {
+        "ok": True,
+        "proposal_id": "prop-priv-draft-1",
+        "results": [{"ok": True, "data": {"id": "t-priv-1", "title": "Private Draft Task"}}],
+    }
 
     class _FakeSandbox:
         async def run(self, _code: str, *, host_functions: dict[str, Any], **_kw: Any) -> SandboxOutcome:
@@ -576,16 +588,31 @@ async def test_hybrid_tools_do_not_force_search_context_and_private_channel_stag
             return SandboxOutcome(status="ok", output=out, stdout="", elapsed_ms=1.0)
 
     tool = ExecuteCodeTool(catalog=catalog, ipc_client=ipc, sandbox_runner=_FakeSandbox())  # type: ignore[arg-type]
-    ctx = ToolContext(
+    # Typed meeting_private_text is NOT restricted by live-audio ASR staging overrides (V1-MISS-10)
+    ctx_priv = ToolContext(
         engine_manager=SimpleNamespace(),  # type: ignore[arg-type]
         run_capability="rcap_priv_1",
         user_query="Create task Private Draft Task",
         operational_project_id=VALID_PROJECT_ID,
         channel_profile="meeting_private_text",
     )
-    res = await tool.invoke({"code": "await call_tool(...)"}, ctx)
-    parsed = json.loads(res.content)
-    assert parsed["write_resolution"]["mode"] == "awaiting_user_confirmation"
+    res_priv = await tool.invoke({"code": "await call_tool(...)"}, ctx_priv)
+    parsed_priv = json.loads(res_priv.content)
+    assert parsed_priv["write_resolution"]["mode"] == "auto_committed"
+    ipc.commit_proposal.assert_awaited_once()
+
+    # Live-audio meeting_voice STILL stages drafts awaiting confirmation (ASR safety preserved)
+    ipc.commit_proposal.reset_mock()
+    ctx_voice = ToolContext(
+        engine_manager=SimpleNamespace(),  # type: ignore[arg-type]
+        run_capability="rcap_voice_1",
+        user_query="Create task Private Draft Task",
+        operational_project_id=VALID_PROJECT_ID,
+        channel_profile="meeting_voice",
+    )
+    res_voice = await tool.invoke({"code": "await call_tool(...)"}, ctx_voice)
+    parsed_voice = json.loads(res_voice.content)
+    assert parsed_voice["write_resolution"]["mode"] == "awaiting_user_confirmation"
     ipc.commit_proposal.assert_not_called()
 
 

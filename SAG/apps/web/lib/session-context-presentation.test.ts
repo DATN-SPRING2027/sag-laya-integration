@@ -547,4 +547,55 @@ describe("session-context-presentation", () => {
     ]);
     expect(Math.round(views[0].sharePercent)).toBe(34);
   });
+
+  it("prefers structured superseded_by_turn_id over English prose regex and respects backendCit.kind without fabricating research ablation defaults", () => {
+    const minimalAudit = normalizeSessionContextAudit({
+      mode: "on",
+      selected_groups: [],
+      rejected_candidates: [
+        {
+          turn_id: "turn_old",
+          turn_ordinal: 0,
+          raw_score: 0.7,
+          epistemic_status: "SUPERSEDED",
+          reason_code: "SUPERSEDED_BY_NEWER_DECISION",
+          superseded_by_turn_id: "turn_new_vn",
+          detail: "Đã bị thay thế bởi lượt xác nhận mới",
+        },
+      ],
+    })!;
+
+    expect(minimalAudit.ablation).toBe("");
+    expect(minimalAudit.router_model).toBe("");
+
+    const lineage = buildDecisionLineage({
+      currentAudit: minimalAudit,
+      messages: [
+        { id: "turn_old", role: "user", content: "Old option" },
+        { id: "turn_new_vn", role: "user", content: "New confirmed option" },
+      ],
+    });
+    expect(lineage.chains).toHaveLength(1);
+    expect(lineage.chains[0].nodes.map((n) => n.turnId)).toEqual([
+      "turn_old",
+      "turn_new_vn",
+    ]);
+
+    const resolved = resolveSessionCitations({
+      content: "Verbatim recall [S2].",
+      audit: minimalAudit,
+      messages: [{ id: "turn_old", role: "user", content: "Old option" }],
+      sessionCitations: [
+        {
+          ref: "S2",
+          kind: "short_verbatim",
+          primary_message_id: "turn_old",
+          message_ids: ["turn_old"],
+          epistemic_status: "FACT",
+        },
+      ],
+    });
+    expect(resolved).toHaveLength(1);
+    expect(resolved[0].kind).toBe("short_verbatim");
+  });
 });

@@ -89,23 +89,42 @@ def test_date_anchor_or_groups_match_either_dmy_or_iso_and_reject_wrong_date() -
         assert tpack.status == "sufficient", f"tool_pack failed for {query!r}: {tpack.no_answer_reason}"
         assert epack.status == "sufficient", f"search_pack failed for {query!r}: {epack.no_answer_reason}"
 
-    # Wrong date must STILL fail weak_evidence
-    tpack_wrong = build_tool_evidence_pack(
+    # Wrong date must STILL fail weak_evidence under strict soft_anchors=False,
+    # and surface missing_exact_anchors under default soft_anchors=True (S04-025).
+    tpack_wrong_strict = build_tool_evidence_pack(
+        [sec_wrong],
+        query="Chính sách ngày 15/03/2025 là gì?",
+        render=lambda xs: xs[0].content,
+        context_budget_tokens=4000,
+        soft_anchors=False,
+    )
+    epack_wrong_strict = build_evidence_pack(
+        "Chính sách ngày 15/03/2025 là gì?",
+        [sec_wrong],
+        context_window_tokens=16000,
+        reserved_output_tokens=2000,
+        soft_anchors=False,
+    )
+    assert tpack_wrong_strict.status == "weak" and tpack_wrong_strict.no_answer_reason == "weak_evidence"
+    assert epack_wrong_strict.status == "weak" and epack_wrong_strict.no_answer_reason == "weak_evidence"
+
+    tpack_wrong_soft = build_tool_evidence_pack(
         [sec_wrong],
         query="Chính sách ngày 15/03/2025 là gì?",
         render=lambda xs: xs[0].content,
         context_budget_tokens=4000,
     )
-    epack_wrong = build_evidence_pack(
+    epack_wrong_soft = build_evidence_pack(
         "Chính sách ngày 15/03/2025 là gì?",
         [sec_wrong],
         context_window_tokens=16000,
         reserved_output_tokens=2000,
     )
-    assert tpack_wrong.status == "weak" and tpack_wrong.no_answer_reason == "weak_evidence"
-    assert epack_wrong.status == "weak" and epack_wrong.no_answer_reason == "weak_evidence"
+    assert tpack_wrong_soft.status == "sufficient" and len(tpack_wrong_soft.missing_exact_anchors) == 1
+    assert epack_wrong_soft.status == "sufficient" and len(epack_wrong_soft.missing_exact_anchors) == 1
 
-    # Two distinct dates remain ANDed across groups, while each date matches either DMY or ISO
+    # Two distinct dates remain ANDed across groups under strict soft_anchors=False,
+    # while each date matches either DMY or ISO
     two_date_q = "So sánh thay đổi giữa ngày 15/03/2025 và 2025-04-20"
     assert len(evidence_service._query_anchor_groups(two_date_q)) == 2
     assert (
@@ -114,6 +133,7 @@ def test_date_anchor_or_groups_match_either_dmy_or_iso_and_reject_wrong_date() -
             [sec_dmy],
             context_window_tokens=16000,
             reserved_output_tokens=2000,
+            soft_anchors=False,
         ).status
         == "weak"
     )
@@ -123,6 +143,7 @@ def test_date_anchor_or_groups_match_either_dmy_or_iso_and_reject_wrong_date() -
             [sec_dmy, sec_wrong],
             context_window_tokens=16000,
             reserved_output_tokens=2000,
+            soft_anchors=False,
         ).status
         == "sufficient"
     )

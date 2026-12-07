@@ -232,7 +232,7 @@ async def test_knowledge_gap_question_routes_through_llm_client_and_handover_pas
         gap_calls.append({"messages": messages, **kwargs})
         return "What is the exact token expiration TTL?"
 
-    monkeypatch.setattr(LLMClient, "complete", fake_client_complete)
+    monkeypatch.setattr(LLMClient, "complete_with_options", fake_client_complete)
     monkeypatch.setattr(settings, "llm_api_key", "sk-test")
     monkeypatch.setattr(settings, "llm_provider", "openai")
     monkeypatch.setattr(settings, "llm_model", "gpt-4o-mini")
@@ -241,7 +241,8 @@ async def test_knowledge_gap_question_routes_through_llm_client_and_handover_pas
     assert "token expiration TTL" in phrased
     assert len(gap_calls) == 1
     assert gap_calls[0]["temperature"] == 0
-    assert gap_calls[0]["max_tokens"] == 120
+    assert gap_calls[0]["max_tokens"] == settings.knowledge_gap_question_max_tokens
+    assert gap_calls[0]["enable_thinking"] is False
 
     # Handover assist must pass response_format={"type": "json_object"}
     monkeypatch.setattr(settings, "bff_service_token", "test-bff-token")

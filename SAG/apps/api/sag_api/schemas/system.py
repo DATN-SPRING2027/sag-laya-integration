@@ -49,6 +49,7 @@ class ModelConfigUpdate(BaseModel):
     llm_temperature: float | None = Field(default=None, ge=0, le=2)
     llm_max_tokens: int | None = Field(default=None, ge=1, le=32768)
     llm_context_window: int | None = Field(default=None, ge=1024, le=2_000_000)
+    llm_effective_context_window: int | None = Field(default=None, ge=2048, le=2_000_000)
     llm_timeout_ms: int | None = Field(default=None, ge=1_000, le=600_000)
     llm_max_retries: int | None = Field(default=None, ge=0, le=10)
 
@@ -75,6 +76,13 @@ class ModelConfigUpdate(BaseModel):
     search_strategy: SearchStrategy | None = None
     search_top_k: int | None = Field(default=None, ge=1)
     sag_language: Literal["en", "zh", "vi"] | None = None
+
+    @field_validator("llm_effective_context_window", mode="before")
+    @classmethod
+    def normalize_optional_effective_context_window(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @field_validator("sag_language", mode="before")
     @classmethod

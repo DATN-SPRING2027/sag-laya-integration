@@ -31,6 +31,7 @@ from sag_api.core.errors import (
     ValidationError,
 )
 from sag_api.core.text_utils import normalize_text
+from sag_api.parsing.text import is_meaningful_markdown as _is_meaningful_markdown
 
 _IMAGE_RELATIONSHIP_TYPE = (
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
@@ -192,18 +193,6 @@ def _parse_binary_file_worker(
     return _convert_via_markitdown(path)
 
 
-def _is_meaningful_markdown(markdown: str) -> bool:
-    normalized = markdown.strip().casefold()
-    return bool(normalized) and normalized not in {
-        "none",
-        "null",
-        "undefined",
-        "nan",
-        "{}",
-        "[]",
-    }
-
-
 # ---------------------------------------------------------------------------
 # 1. PDF Page-by-Page Streaming Extractor (< 20 MB RAM, preserves <!-- PAGE N -->)
 # ---------------------------------------------------------------------------
@@ -217,7 +206,6 @@ def _extract_pdf_streaming(path: str) -> str:
         "Tệp PDF không có lớp văn bản (scanned PDF). "
         "Vui lòng cấu hình SAG_MINERU_OFFICIAL_API_TOKEN để bật MinerU OCR."
     )
-    blank_note = "*(Trang {page_no} trống hoặc chỉ chứa hình ảnh/scan không có lớp văn bản)*"
 
     # Priority 1: PyMuPDF (fitz) — C-speed page-by-page extraction with table awareness
     try:
@@ -297,7 +285,7 @@ def _extract_pdf_streaming(path: str) -> str:
                     has_any_text = True
                     pages_out.append(f"<!-- PAGE {page_no} -->\n\n" + "\n\n".join(parts))
                 else:
-                    pages_out.append(f"<!-- PAGE {page_no} -->\n\n{blank_note.format(page_no=page_no)}")
+                    pages_out.append(f"<!-- PAGE {page_no} -->")
         if has_any_text:
             return "\n\n".join(pages_out).strip()
         if page_count > 0:
@@ -346,7 +334,7 @@ def _extract_pdf_streaming(path: str) -> str:
                     has_any_text = True
                     pages_out.append(f"<!-- PAGE {page_no} -->\n\n" + "\n\n".join(parts))
                 else:
-                    pages_out.append(f"<!-- PAGE {page_no} -->\n\n{blank_note.format(page_no=page_no)}")
+                    pages_out.append(f"<!-- PAGE {page_no} -->")
         if has_any_text:
             return "\n\n".join(pages_out).strip()
         if page_count > 0:
@@ -367,7 +355,7 @@ def _extract_pdf_streaming(path: str) -> str:
                 has_any_text = True
                 pages_out.append(f"<!-- PAGE {page_no} -->\n\n{text}")
             else:
-                pages_out.append(f"<!-- PAGE {page_no} -->\n\n{blank_note.format(page_no=page_no)}")
+                pages_out.append(f"<!-- PAGE {page_no} -->")
         if has_any_text:
             return "\n\n".join(pages_out).strip()
         if page_count > 0:

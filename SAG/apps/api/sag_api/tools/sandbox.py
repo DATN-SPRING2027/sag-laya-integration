@@ -17,6 +17,7 @@ from pydantic_monty import AsyncMonty, ResourceLimits
 
 from sag_api.core.config import settings
 from sag_api.core.logging import get_logger
+from sag_api.generation.llm import redact_secrets as redact_secrets
 
 log = get_logger("codemode.sandbox")
 
@@ -29,14 +30,6 @@ SandboxStatus = Literal[
     "output_too_large",
 ]
 
-_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"),
-    re.compile(r"\bctm_mcp_[A-Za-z0-9_-]{12,}\b"),
-    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}"),
-    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b"),
-    re.compile(r"(?i)\b(?:api[_-]?key|secret[_-]?key|access[_-]?token)\s*[:=]\s*['\"]?[A-Za-z0-9._~+/=-]{8,}['\"]?"),
-)
-
 _MONTY_TYPING_ERROR = getattr(_monty, "MontyTypingError", None)
 _MONTY_SYNTAX_ERROR = getattr(_monty, "MontySyntaxError", None)
 _MONTY_RUNTIME_ERROR = getattr(_monty, "MontyRuntimeError", None)
@@ -45,16 +38,6 @@ _MONTY_RUNTIME_ERROR = getattr(_monty, "MontyRuntimeError", None)
 _SENSITIVE_KEY_RE = re.compile(
     r"(?i)^(?:authorization|cookie|cookies|set-cookie|x[-_]?csrf[-_]?token|x[-_]?sag[-_]?principal[-_]?assertion|x[-_]?api[-_]?key|x[-_]?auth[-_]?token|api[_-]?keys?|secret[_-]?keys?|access[_-]?tokens?|refresh[_-]?tokens?|token|secret|secrets|password|passwords|passphrase|credential|credentials|client[_-]?secrets?)$"
 )
-
-
-def redact_secrets(text: str) -> str:
-    """Redact common bearer tokens, API keys, and JWTs from sandbox text output."""
-    if not text:
-        return ""
-    cleaned = text
-    for pattern in _SECRET_PATTERNS:
-        cleaned = pattern.sub("[REDACTED]", cleaned)
-    return cleaned
 
 
 def _redact_all_leaves(

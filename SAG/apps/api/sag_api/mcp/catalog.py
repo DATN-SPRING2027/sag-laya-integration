@@ -574,7 +574,7 @@ async def handle_read(
     document, source = match
 
     from sag_api.core.db import SessionLocal
-    from sag_api.parsing.text import is_plain_text_path
+    from sag_api.parsing.text import TextDecodingError, is_plain_text_path, read_text_file
     from sag_api.services.document_service import resolve_document_parsed_markdown
 
     storage_path = document.storage_path or ""
@@ -598,12 +598,23 @@ async def handle_read(
             return "(Tài liệu nhị phân chưa có nội dung Markdown đã phân tích.)"
     else:
         def _read_lines_sync(path: str) -> list[str]:
-            with open(path, encoding="utf-8", errors="replace") as file:
-                return file.readlines()
+            return read_text_file(path).text.splitlines(keepends=True)
 
         try:
             lines = await asyncio.to_thread(_read_lines_sync, storage_path)
-        except OSError:
+        except TextDecodingError as exc:
+            log.warning(
+                "MCP read text decoding failed document_id=%s error_type=%s",
+                document.id,
+                type(exc).__name__,
+            )
+            return "(Không nhận diện được mã hóa văn bản của tệp.)"
+        except OSError as exc:
+            log.warning(
+                "MCP read file failed document_id=%s error_type=%s",
+                document.id,
+                type(exc).__name__,
+            )
             return "(Đọc tệp thất bại.)"
 
     start = max(0, offset - 1)

@@ -25,6 +25,7 @@ from weakref import WeakKeyDictionary
 from sqlalchemy import desc, inspect, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sag_api.core.config import settings
 from sag_api.core.logging import get_logger
 from sag_api.core.text_utils import normalize_text
 from sag_api.db.models.document import Document
@@ -251,6 +252,23 @@ _NEUTRAL_AUX: frozenset[str] = frozenset({
     "được", "bị", "có", "là", "đã", "sẽ", "đang", "phải",
 })
 
+# Keep Vietnamese permission/prohibition auxiliaries ("được" / "bị") intact when paired with
+# polarity/permission predicates so "được phép" vs "bị cấm" and "được quyền" vs "bị từ chối"
+# are never stripped into unmatched fragments (S07-010).
+_VN_DUOC_POLARITY_NEXT: frozenset[str] = frozenset({
+    "phép", "quyền", "chấp", "duyệt", "phê", "cho", "hưởng",
+})
+_VN_BI_POLARITY_NEXT: frozenset[str] = frozenset({
+    "cấm", "từ", "chặn", "khóa", "thu", "hủy", "loại", "đình", "phạt", "nghiêm",
+})
+_NEGATION_MODIFIERS: frozenset[str] = _POLARITY_PARTICLES - {"cấm"}
+_POLARITY_HUNK_MAX_TOKENS = 16
+_HUNK_CONTENT_STOPWORDS: frozenset[str] = frozenset({
+    "to", "from", "of", "in", "on", "at", "by", "for", "with", "as", "the", "a", "an",
+    "and", "or", "that", "this", "it", "all", "any", "into", "over", "under",
+    "và", "hoặc", "của", "cho", "với", "từ", "tại", "trong", "trên", "dưới", "ra", "vào",
+})
+
 # Only unambiguous productive negation prefixes (avoid blind in-/dis-/un- collisions like formation/information)
 _NEG_MORPH_PREFIXES: tuple[str, ...] = (
     "non", "не",
@@ -339,7 +357,20 @@ _PHRASE_ANTONYM_PAIRS: frozenset[tuple[tuple[str, ...], tuple[str, ...]]] = froz
     for a, b in (
         (("yes",), ("no",)),
         (("cho", "phép"), ("cấm",)),
+        (("cho", "phép"), ("bị", "cấm")),
+        (("cho", "phép"), ("nghiêm", "cấm")),
+        (("cho", "phép"), ("từ", "chối")),
         (("được", "phép"), ("cấm",)),
+        (("được", "phép"), ("bị", "cấm")),
+        (("được", "phép"), ("nghiêm", "cấm")),
+        (("được", "quyền"), ("bị", "từ", "chối")),
+        (("được", "quyền"), ("từ", "chối")),
+        (("được", "quyền"), ("bị", "cấm")),
+        (("được", "quyền"), ("cấm",)),
+        (("được", "chấp", "thuận"), ("bị", "từ", "chối")),
+        (("chấp", "thuận"), ("từ", "chối")),
+        (("phê", "duyệt"), ("từ", "chối")),
+        (("được", "duyệt"), ("bị", "từ", "chối")),
         (("cho",), ("cấm",)),
         (("bắt", "buộc"), ("tùy", "chọn")),
         (("bắt", "buộc"), ("cấm",)),
@@ -408,24 +439,64 @@ def _is_negation_prefix_pair(w1: str, w2: str) -> bool:
     return False
 
 
+def _is_protected_vn_aux(tokens: Sequence[str], idx: int) -> bool:
+    tok = tokens[idx]
+    if idx + 1 >= len(tokens):
+        return False
+    nxt = tokens[idx + 1]
+    if tok == "được" and nxt in _VN_DUOC_POLARITY_NEXT:
+        return True
+    return tok == "bị" and nxt in _VN_BI_POLARITY_NEXT
+
+
+def _strip_neutral_aux_preserving_polarity(tokens: list[str]) -> list[str]:
+    out: list[str] = []
+    for idx, tok in enumerate(tokens):
+        if tok in _NEUTRAL_AUX and not _is_protected_vn_aux(tokens, idx):
+            continue
+        out.append(tok)
+    return out
+
+
+def _decompose_phrase_polarity(tokens: list[str]) -> tuple[int, tuple[str, ...]]:
+    """Split pure negation modifiers from core phrase tokens while preserving 'cấm' and 'được/bị'+predicate."""
+    sign = 1
+    rem: list[str] = []
+    for idx, tok in enumerate(tokens):
+        if tok in _NEGATION_MODIFIERS:
+            sign *= -1
+        elif tok in _NEUTRAL_AUX and not _is_protected_vn_aux(tokens, idx):
+            continue
+        else:
+            rem.append(tok)
+    return sign, tuple(rem)
+
+
 def _decompose_polarity_hunk(tokens: list[str]) -> tuple[int, list[str]]:
     sign = 1
     rem: list[str] = []
-    for tok in tokens:
+    for idx, tok in enumerate(tokens):
         if tok in _POLARITY_PARTICLES:
             sign *= -1
-        elif tok in _NEUTRAL_AUX:
+        elif tok in _NEUTRAL_AUX and not _is_protected_vn_aux(tokens, idx):
             continue
         else:
             rem.append(tok)
     return sign, rem
 
 
+def _contains_subsequence(seq: tuple[str, ...], sub: tuple[str, ...]) -> bool:
+    n = len(sub)
+    if n == 0 or n > len(seq):
+        return False
+    return any(seq[i : i + n] == sub for i in range(len(seq) - n + 1))
+
+
 def _hunk_is_polarity_flip(h1: list[str], h2: list[str]) -> bool:
     """Check whether a localized SequenceMatcher edit hunk inverts predicate polarity."""
     if not h1 and not h2:
         return False
-    if max(len(h1), len(h2)) > 5:
+    if max(len(h1), len(h2)) > _POLARITY_HUNK_MAX_TOKENS:
         return False
 
     j1 = "".join(h1)
@@ -435,15 +506,20 @@ def _hunk_is_polarity_flip(h1: list[str], h2: list[str]) -> bool:
     if (j1, j2) in _CONTINUOUS_ANTONYM_PAIRS:
         return True
 
-    if max(len(h1), len(h2)) > 3:
-        return False
-
     if (tuple(h1), tuple(h2)) in _PHRASE_ANTONYM_PAIRS:
         return True
-    core1 = tuple(tok for tok in h1 if tok not in _NEUTRAL_AUX)
-    core2 = tuple(tok for tok in h2 if tok not in _NEUTRAL_AUX)
+
+    core1 = tuple(_strip_neutral_aux_preserving_polarity(h1))
+    core2 = tuple(_strip_neutral_aux_preserving_polarity(h2))
     if (core1, core2) in _PHRASE_ANTONYM_PAIRS:
         return True
+
+    # Phrase-level antonym check with leading/internal negation parity (handles double-negation equivalence
+    # such as "không được phép" vs "bị cấm" -> False, and "được phép" vs "bị cấm" -> True).
+    psign1, pcore1 = _decompose_phrase_polarity(h1)
+    psign2, pcore2 = _decompose_phrase_polarity(h2)
+    if (pcore1, pcore2) in _PHRASE_ANTONYM_PAIRS:
+        return psign1 != (psign2 * -1)
 
     sign1, rem1 = _decompose_polarity_hunk(h1)
     sign2, rem2 = _decompose_polarity_hunk(h2)
@@ -455,6 +531,26 @@ def _hunk_is_polarity_flip(h1: list[str], h2: list[str]) -> bool:
             return sign1 != sign2
         if _is_negation_prefix_pair(w1, w2) or (w1, w2) in _STATE_ANTONYM_PAIRS:
             return sign1 != (sign2 * -1)
+
+    # Paraphrased multi-token replacement hunks (>= 4 tokens supported, S07-011):
+    # Require both sides non-empty so appended clauses with "not" never cause false positives.
+    if h1 and h2:
+        if pcore1 and pcore2:
+            for p1, p2 in _PHRASE_ANTONYM_PAIRS:
+                if _contains_subsequence(pcore1, p1) and _contains_subsequence(pcore2, p2):
+                    if psign1 != (psign2 * -1):
+                        return True
+        if rem1 and rem2:
+            for w1 in rem1:
+                for w2 in rem2:
+                    if _is_negation_prefix_pair(w1, w2) or (w1, w2) in _STATE_ANTONYM_PAIRS:
+                        if sign1 != (sign2 * -1):
+                            return True
+            if sign1 != sign2:
+                content1 = [w for w in rem1 if len(w) >= 3 and w not in _HUNK_CONTENT_STOPWORDS]
+                content2 = [w for w in rem2 if len(w) >= 3 and w not in _HUNK_CONTENT_STOPWORDS]
+                if any(_same_inflected_stem(w1, w2) for w1 in content1 for w2 in content2):
+                    return True
     return False
 
 
@@ -1010,7 +1106,8 @@ def _dedup_candidates(curr_blocks, prior_blocks, signatures, block_embeddings, c
                     cosine_sim = compute_cosine_similarity(block_embeddings[b.id], block_embeddings[pb.id])
 
                 is_lexical_match = sim >= threshold
-                is_semantic_match = cosine_sim >= 0.90
+                semantic_min_cos = float(settings.dedup_semantic_min_cosine)
+                is_semantic_match = cosine_sim >= semantic_min_cos
 
                 if is_lexical_match or is_semantic_match:
                     pb_doc_id = getattr(pb, "document_id", None)
@@ -1030,7 +1127,7 @@ def _dedup_candidates(curr_blocks, prior_blocks, signatures, block_embeddings, c
                     evidence_note = (
                         f"MinHash similarity {sim:.3f} >= {threshold}"
                         if is_lexical_match
-                        else f"Tier 4 Cosine similarity {cosine_sim:.3f} >= 0.90"
+                        else f"Tier 4 Cosine similarity {cosine_sim:.3f} >= {semantic_min_cos:.2f}"
                     )
                     block_candidates.append({
                         "source_block_id": b.id,

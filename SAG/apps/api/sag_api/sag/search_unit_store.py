@@ -30,15 +30,20 @@ class SearchUnitHit:
     point_id: str
     score: float
     payload: dict[str, Any]
+    raw_score: float | None = None
 
 
 _TRANSIENT_STATUS_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
 _SPARSE_QUERY_STOPWORDS = COMMON_STOPWORDS
+# Strictly conversational / question-framing filler verbs & particles (S11-006):
+# NEVER penalize technical domain nouns ("state", "response", "reference", "information",
+# "config", "error", "status", "system", "service", "data").
 _QUERY_FRAMING_STOPWORDS = frozenset(
     {
-        "question", "answer", "response", "give", "discuss", "reference",
-        "based", "according", "provide", "provided", "information", "please", "state",
+        "question", "answer", "give", "discuss",
+        "based", "according", "provide", "provided", "please",
         "tell", "explain", "describe", "whether",
+        "giúp", "hãy",
     }
 )
 

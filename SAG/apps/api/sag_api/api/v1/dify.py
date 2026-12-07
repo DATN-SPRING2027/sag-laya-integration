@@ -105,18 +105,16 @@ async def retrieval(
     fallback_used = bool(outcome.stats.get("fallback_used", False))
     records = []
     for section in outcome.sections:
-        semantic_score = float(
-            section.raw_dense_score
-            if section.raw_dense_score is not None
-            else section.score
-        )
-        if semantic_score < body.retrieval_setting.score_threshold:
+        raw_dense = float(section.raw_dense_score) if section.raw_dense_score is not None else 0.0
+        hybrid_score = float(section.score or 0.0)
+        effective_score = max(raw_dense, hybrid_score)
+        if effective_score < body.retrieval_setting.score_threshold:
             continue
         records.append(
             DifyRetrievalRecord(
                 content=section.content,
                 title=_section_title(source.name, section.heading),
-                score=max(0.0, semantic_score),
+                score=max(0.0, effective_score),
                 metadata={
                     "document_id": section.document_id or (
                         f"{source.id}:{section.chunk_id}" if section.chunk_id else source.id
@@ -126,6 +124,7 @@ async def retrieval(
                     "chunk_id": getattr(section, "search_unit_id", None) or section.chunk_id or "",
                     "heading": section.heading,
                     "hybrid_score": section.score,
+                    "raw_dense_score": section.raw_dense_score,
                     "retrieval_strategy": effective_strategy,
                     "fallback_used": fallback_used,
                 },

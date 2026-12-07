@@ -10,6 +10,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from sag_api.core.config import settings
 from sag_api.core.errors import ServiceUnavailableError
 from sag_api.core.logging import get_logger
 from sag_api.db.models import Document, Job
@@ -340,7 +341,10 @@ async def _try_incremental_tree_update(
     if not existing_ids.issubset(current_by_id.keys()):
         return None
     delta_ids = sorted(current_by_id.keys() - existing_ids)
-    max_delta = max(24, int(len(existing_ids) * 0.15))
+    max_delta = max(
+        int(settings.universe_tree_incremental_min_delta),
+        int(len(existing_ids) * float(settings.universe_tree_incremental_max_delta_ratio)),
+    )
     if not delta_ids or len(delta_ids) > max_delta:
         return None
     try:
@@ -376,10 +380,12 @@ async def _try_incremental_tree_update(
             qdrant_client=qdrant_client,
         )
     except Exception as exc:  # noqa: BLE001 - safe fallback to full rebuild
-        log.info(
-            "Incremental tree update skipped for project=%s (%s); running full rebuild",
+        log.warning(
+            "Incremental tree update failed for project=%s (%s: %s); falling back to full rebuild",
             project_id,
             type(exc).__name__,
+            exc,
+            exc_info=True,
         )
         return None
 
