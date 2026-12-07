@@ -33,9 +33,9 @@ export function SourceMcpCard({ sourceId }: { sourceId: string }) {
     {
       mcpServers: {
         [serverKey]: {
-          command: desc.stdio.command,
-          args: desc.stdio.args,
-          env: desc.stdio.env,
+          command: desc.stdio.command ?? "disabled",
+          args: desc.stdio.args ?? [],
+          env: desc.stdio.env ?? {},
         },
       },
     },
@@ -53,6 +53,14 @@ export function SourceMcpCard({ sourceId }: { sourceId: string }) {
         {t("description")}
       </p>
       <McpToolList tools={desc.tool_details} />
+      {desc.underlying_tool_details?.length ? (
+        <div className="flex flex-col gap-1.5">
+          <span className="text-xs font-medium text-muted-foreground">
+            {t("underlyingCapabilities", { count: desc.underlying_tool_details.length })}
+          </span>
+          <McpToolList tools={desc.underlying_tool_details} />
+        </div>
+      ) : null}
 
       <div className="flex flex-col gap-1.5">
         <div className="flex items-center justify-between">

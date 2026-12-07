@@ -401,7 +401,7 @@ async def test_v3_miss_06_mcp_read_decodes_non_utf8_plain_text_via_read_text_fil
         session.add_all([src, mapping, doc_gbk, doc_fr, doc_corrupt])
         await session.commit()
 
-        mcp = build_source_mcp()
+        mcp = build_source_mcp(mode="legacy")
         with use_scope(SimpleNamespace(), [src], principal):
             gbk_res = await mcp._tool_manager.call_tool("read", {"document_id": "doc-gbk"})
             gbk_out = "".join(getattr(p, "text", str(p)) for p in gbk_res)

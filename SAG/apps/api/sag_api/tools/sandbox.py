@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import re
 import sys
 import time
 from collections.abc import Callable, Mapping
@@ -33,16 +35,83 @@ _MONTY_SYNTAX_ERROR = getattr(_monty, "MontySyntaxError", None)
 _MONTY_RUNTIME_ERROR = getattr(_monty, "MontyRuntimeError", None)
 
 
-def _redact_value(value: Any) -> Any:
+_SENSITIVE_KEY_RE = re.compile(
+    r"(?i)^(?:authorization|cookie|cookies|set-cookie|x[-_]?csrf[-_]?token|x[-_]?sag[-_]?principal[-_]?assertion|x[-_]?api[-_]?key|x[-_]?auth[-_]?token|api[_-]?keys?|secret[_-]?keys?|access[_-]?tokens?|refresh[_-]?tokens?|token|secret|secrets|password|passwords|passphrase|credential|credentials|client[_-]?secrets?)$"
+)
+
+
+def _redact_all_leaves(
+    value: Any,
+    *,
+    _seen: set[int] | None = None,
+    depth: int = 0,
+) -> Any:
+    if depth > 32:
+        return "[REDACTED]"
+    if value is None or value == "" or value == []:
+        return value
+    if isinstance(value, (bool, int, float, str)):
+        return "[REDACTED]"
+
+    seen = _seen if _seen is not None else set()
+    obj_id = id(value)
+    if obj_id in seen:
+        return "[CIRCULAR]"
+    seen.add(obj_id)
+    try:
+        if isinstance(value, (list, tuple, set, frozenset)):
+            items = sorted(value, key=repr) if isinstance(value, (set, frozenset)) else value
+            return [_redact_all_leaves(item, _seen=seen, depth=depth + 1) for item in items]
+        if isinstance(value, Mapping):
+            return {
+                redact_secrets(str(k)): _redact_all_leaves(v, _seen=seen, depth=depth + 1)
+                for k, v in value.items()
+            }
+        return "[REDACTED]"
+    finally:
+        seen.discard(obj_id)
+
+
+def _redact_value(value: Any, *, _seen: set[int] | None = None, _depth: int = 0) -> Any:
+    if _depth > 32:
+        return "[TRUNCATED_DEPTH]"
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
     if isinstance(value, str):
         return redact_secrets(value)
-    if isinstance(value, list):
-        return [_redact_value(item) for item in value]
-    if isinstance(value, tuple):
-        return [_redact_value(item) for item in value]
-    if isinstance(value, dict):
-        return {str(k): _redact_value(v) for k, v in value.items()}
-    return value
+    if value is None or isinstance(value, (bool, int)):
+        return value
+
+    seen = _seen if _seen is not None else set()
+    obj_id = id(value)
+    if obj_id in seen:
+        return "[CIRCULAR]"
+    seen.add(obj_id)
+    try:
+        if isinstance(value, list):
+            return [_redact_value(item, _seen=seen, _depth=_depth + 1) for item in value]
+        if isinstance(value, tuple):
+            return [_redact_value(item, _seen=seen, _depth=_depth + 1) for item in value]
+        if isinstance(value, (set, frozenset)):
+            return [
+                _redact_value(item, _seen=seen, _depth=_depth + 1)
+                for item in sorted(value, key=repr)
+            ]
+        if isinstance(value, Mapping):
+            cleaned: dict[str, Any] = {}
+            for k, v in value.items():
+                key_str = redact_secrets(str(k))
+                is_sensitive = bool(_SENSITIVE_KEY_RE.match(key_str)) or (
+                    key_str.lower() == "headers" and isinstance(v, Mapping)
+                )
+                if is_sensitive and v not in (None, "", []):
+                    cleaned[key_str] = _redact_all_leaves(v, _seen=seen, depth=_depth + 1)
+                else:
+                    cleaned[key_str] = _redact_value(v, _seen=seen, _depth=_depth + 1)
+            return cleaned
+        return redact_secrets(str(value))
+    finally:
+        seen.discard(obj_id)
 
 
 def _default_execution_clock() -> Literal["cpu", "wall"]:
@@ -228,7 +297,9 @@ class SandboxRunner:
 
         try:
             serialized_out = (
-                json.dumps(redacted_output, ensure_ascii=False, default=str).encode("utf-8")
+                json.dumps(redacted_output, ensure_ascii=False, default=str, allow_nan=False).encode(
+                    "utf-8"
+                )
                 if redacted_output is not None
                 else b""
             )

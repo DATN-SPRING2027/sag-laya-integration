@@ -77,6 +77,7 @@ async def lifespan(app: FastAPI):
 
     knowledge_worker = KnowledgeWorker(SessionLocal, settings)
     sandbox_runner: SandboxRunner | None = None
+    mcp_sandbox_runner: SandboxRunner | None = None
     operational_ipc: OperationalIpcClient | None = None
 
     if settings.operational_plane_enabled:
@@ -86,10 +87,24 @@ async def lifespan(app: FastAPI):
         set_operational_ipc_client(operational_ipc)
         set_operational_catalog_cache(OperationalCatalogCache(operational_ipc))
 
+    from sag_api.mcp.codemode import set_mcp_sandbox_runner
+    from sag_api.mcp.mount import mcp_lifespan
+
+    if settings.mcp_codemode_enabled:
+        mcp_sandbox_runner = SandboxRunner(
+            max_memory_mb=settings.mcp_codemode_max_memory_mb,
+            max_output_bytes=settings.mcp_codemode_max_output_bytes,
+            max_feed_seconds=min(float(settings.mcp_codemode_timeout_seconds), 5.0),
+            request_timeout_seconds=settings.mcp_codemode_timeout_seconds,
+        )
+        set_mcp_sandbox_runner(mcp_sandbox_runner, loop=asyncio.get_running_loop())
+
     try:
-        async with principal_assertion_lifespan():
+        async with principal_assertion_lifespan(), mcp_lifespan(app):
             if sandbox_runner is not None:
                 await sandbox_runner.start()
+            if mcp_sandbox_runner is not None:
+                await mcp_sandbox_runner.start()
             await runtime.start(app)
             knowledge_worker.job_queue = app.state.job_queue
             knowledge_worker.engine_manager = getattr(app.state, "engine_manager", None)
@@ -128,6 +143,8 @@ async def lifespan(app: FastAPI):
             cleanups.append(operational_ipc.close)
         if sandbox_runner is not None:
             cleanups.append(sandbox_runner.close)
+        if mcp_sandbox_runner is not None:
+            cleanups.append(mcp_sandbox_runner.close)
         for cleanup in cleanups:
             try:
                 await cleanup()
@@ -136,6 +153,7 @@ async def lifespan(app: FastAPI):
         set_operational_catalog_cache(None)
         set_operational_ipc_client(None)
         set_sandbox_runner(None)
+        set_mcp_sandbox_runner(None)
         if failures:
             raise BaseExceptionGroup("application shutdown failed", failures)
 
