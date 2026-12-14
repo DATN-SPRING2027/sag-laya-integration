@@ -447,7 +447,7 @@ async def test_search_unit_retrieval_hydrate_siblings_propagates_key_error(monke
     from sag_api.sag import RetrievedSection
     from sag_api.services import search_unit_retrieval_service as surs
 
-    versions = {"v-1": SimpleNamespace(partition_id="public")}
+    versions = {"v-1": SimpleNamespace(partition_id="public", knowledge_eligible=True)}
     sec = RetrievedSection(
         chunk_id="su-1",
         search_unit_id="su-1",

@@ -311,6 +311,7 @@ async def branch_env(monkeypatch: pytest.MonkeyPatch):
                 document_id="doc_1",
                 version_no=1,
                 file_hash="hash_spec_1",
+                knowledge_eligible=True,
                 status="READY",
                 search_status="READY",
                 knowledge_status="READY",
@@ -334,6 +335,9 @@ async def branch_env(monkeypatch: pytest.MonkeyPatch):
 
     await runtime.stop()
     SESSION_INDEX_CACHE.clear()
+    from sag_api.services.revocation_guard import reset_local_revocation_state_for_tests
+
+    reset_local_revocation_state_for_tests()
     await engine.dispose()
 
 

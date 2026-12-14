@@ -223,7 +223,11 @@ async def test_tracks_actual_provider_context_and_final_citation_without_changin
         return [
             (
                 event.type,
-                {key: value for key, value in event.data["payload"].items() if key not in {"duration_ms", "steps"}},
+                {
+                    key: value
+                    for key, value in event.data["payload"].items()
+                    if key not in {"duration_ms", "steps", "timings"}
+                },
             )
             for event in events
             if event.type in {EventType.TOOL_COMPLETED, EventType.RUN_COMPLETED}
