@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import os
+import random
 import re
 import uuid
 from collections.abc import Mapping, Sequence
@@ -48,6 +50,7 @@ from sag_api.db.models.routing_rag import (
     SourceSnapshot,
     StageRun,
     UploadIdempotencyKey,
+    derive_knowledge_eligible,
 )
 from sag_api.enums import (
     ConnectorKind,
@@ -85,6 +88,165 @@ def _as_utc_dt(value: datetime | None) -> datetime | None:
     if value is None:
         return None
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+_DEADLOCK_MAX_RETRIES = 3
+
+
+def is_pg_deadlock_error(exc: BaseException) -> bool:
+    """Return True iff *exc* (or its wrapped DBAPI/asyncpg cause) is PostgreSQL SQLSTATE 40P01."""
+    visited: set[int] = set()
+    stack: list[BaseException | None] = [exc]
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in visited:
+            continue
+        visited.add(id(cur))
+        sqlstate = getattr(cur, "sqlstate", None) or getattr(cur, "pgcode", None)
+        if sqlstate == "40P01":
+            return True
+        if "DeadlockDetected" in type(cur).__name__:
+            return True
+        msg = str(cur).lower()
+        if "deadlock detected" in msg:
+            return True
+        orig = getattr(cur, "orig", None)
+        if isinstance(orig, BaseException):
+            stack.append(orig)
+        if cur.__cause__ is not None:
+            stack.append(cur.__cause__)
+        if cur.__context__ is not None:
+            stack.append(cur.__context__)
+    return False
+
+
+def deadlock_retry_backoff_seconds(attempt: int) -> float:
+    """Bounded jittered retry delay (50-200ms base, scaled by attempt) for transient 40P01."""
+    step = max(1, int(attempt) + 1)
+    return min(0.5, random.uniform(0.05, 0.20) * step)
+
+
+async def lock_sources_for_update(
+    session: AsyncSession,
+    source_ids: Sequence[str | None],
+) -> None:
+    """Acquire canonical Stage-1 PostgreSQL row locks on Source rows sorted ascending by id.
+
+    Enforces the global lock hierarchy ``Source -> Document -> DocumentVersion ->
+    KnowledgeConflictResolution`` so concurrent document uploads, promotions, revocations,
+    and deletions never upgrade ``FOR KEY SHARE`` -> ``FOR UPDATE`` in conflicting orders.
+    """
+    unique_ids = sorted(
+        {sid.strip() for sid in source_ids if isinstance(sid, str) and sid.strip()}
+    )
+    if not unique_ids:
+        return
+    await session.execute(
+        select(Source.id)
+        .where(Source.id.in_(unique_ids))
+        .order_by(Source.id.asc())
+        .with_for_update()
+    )
+
+
+async def lock_documents_for_update(
+    session: AsyncSession,
+    document_ids: Sequence[str | None],
+    *,
+    key_share: bool = False,
+) -> None:
+    """Acquire canonical Stage-2 row locks on Document rows sorted ascending by id."""
+    unique_ids = sorted(
+        {did.strip() for did in document_ids if isinstance(did, str) and did.strip()}
+    )
+    if not unique_ids:
+        return
+    stmt = (
+        select(Document.id)
+        .where(Document.id.in_(unique_ids))
+        .order_by(Document.id.asc())
+    )
+    stmt = stmt.with_for_update(key_share=True) if key_share else stmt.with_for_update()
+    await session.execute(stmt)
+
+
+async def lock_document_versions_for_update(
+    session: AsyncSession,
+    version_ids: Sequence[str | None],
+    *,
+    key_share: bool = False,
+) -> None:
+    """Acquire canonical Stage-3 row locks on DocumentVersion rows sorted ascending by id."""
+    unique_ids = sorted(
+        {vid.strip() for vid in version_ids if isinstance(vid, str) and vid.strip()}
+    )
+    if not unique_ids:
+        return
+    stmt = (
+        select(DocumentVersion.id)
+        .where(DocumentVersion.id.in_(unique_ids))
+        .order_by(DocumentVersion.id.asc())
+    )
+    stmt = stmt.with_for_update(key_share=True) if key_share else stmt.with_for_update()
+    await session.execute(stmt)
+
+
+def _validate_knowledge_eligible_input(
+    value: bool | None,
+    *,
+    allow_none: bool = True,
+) -> bool | None:
+    if value is None:
+        if allow_none:
+            return None
+        raise ValidationError(
+            "knowledge_eligible must be a boolean",
+            layer=ErrorLayer.CLIENT,
+            stage=ErrorStage.UPLOAD,
+        )
+    if not isinstance(value, bool):
+        raise ValidationError(
+            "knowledge_eligible must be a boolean",
+            layer=ErrorLayer.CLIENT,
+            stage=ErrorStage.UPLOAD,
+        )
+    return value
+
+
+async def _notify_revocation_epoch(
+    *,
+    project_id: str | None,
+    version_ids: Sequence[str] = (),
+    document_id: str | None = None,
+    reason: str = "revoked",
+) -> None:
+    """Notify distributed revocation-epoch guard (W35-02) when available."""
+    if not project_id:
+        return
+    try:
+        from sag_api.services import revocation_guard
+    except ImportError:
+        return
+    bump = getattr(revocation_guard, "bump_revocation_epoch", None)
+    if not callable(bump):
+        return
+    try:
+        result = bump(
+            project_id=project_id,
+            version_ids=[str(v) for v in version_ids if v],
+            document_id=document_id,
+            reason=reason,
+        )
+        if inspect.isawaitable(result):
+            await result
+    except Exception as exc:  # noqa: BLE001 - revocation DB commit already succeeded
+        log.warning(
+            "Revocation epoch notification degraded project=%s doc=%s reason=%s: %s",
+            project_id,
+            document_id,
+            reason,
+            sanitize_error_message(exc),
+        )
 
 
 def _normalize_timestamp_input(
@@ -183,11 +345,12 @@ async def _recompute_document_temporal_intervals(
                     DocumentVersion.search_status.in_(("SEARCH_READY", "READY")),
                     DocumentVersion.status.notin_(("REVOKED", "FAILED")),
                 )
-                .order_by(DocumentVersion.version_no.asc())
+                .order_by(DocumentVersion.id.asc())
                 .with_for_update()
             )
         ).all()
     )
+    ready_versions.sort(key=lambda v: v.version_no)
     if all(v.id != target_ver.id for v in ready_versions):
         ready_versions.append(target_ver)
 
@@ -317,7 +480,7 @@ async def _sync_temporal_payloads_with_reconcile(
         }
         session.add(target_ver)
         reconcile_job = Job(
-            id=str(uuid.uuid4()),
+            id=new_id(),
             type=JobType.RECONCILE_SEARCH_INDEX,
             status=JobStatus.QUEUED,
             source_id=doc.source_id,
@@ -439,6 +602,9 @@ async def create_document_from_upload(
 
     await asyncio.to_thread(_write_upload_file, dest_dir, storage_path, data)
 
+    # Canonical lock order (W35-05): Source (id ASC) before inserting Document & updating Source.
+    await lock_sources_for_update(session, [source.id])
+
     document = Document(
         id=doc_id,
         source_id=source.id,
@@ -492,6 +658,7 @@ async def ingest_content(
     authority_tier: int | str | None = None,
     effective_from: datetime | None = None,
     scope_tags: list[str] | None = None,
+    knowledge_eligible: bool | None = None,
     job_queue: JobQueue | None = None,
     engine_manager: Any | None = None,
     qdrant_client: Any | None = None,
@@ -525,6 +692,7 @@ async def ingest_content(
         authority_tier=authority_tier,
         effective_from=effective_from,
         scope_tags=scope_tags,
+        knowledge_eligible=knowledge_eligible,
         job_queue=job_queue,
         source_id=source.id,
         engine_manager=engine_manager,
@@ -652,6 +820,9 @@ async def reprocess_document(
             fallback_from=None,
             fallback_reason=None,
         )
+    if restart_from_scratch:
+        # Canonical lock order (W35-05): Source (id ASC) before Document UPDATE + Source count refresh.
+        await lock_sources_for_update(session, [source.id])
     claimed = await session.execute(
         update(Document)
         .where(Document.id == document.id, Document.status == original_status)
@@ -919,6 +1090,11 @@ async def pause_document(session: AsyncSession, source: Source, document_id: str
             expected_job_status=JobStatus.QUEUED,
             job_values={"status": JobStatus.PAUSED},
         ):
+            await _notify_revocation_epoch(
+                project_id=document.project_id,
+                document_id=document.id,
+                reason="document_paused",
+            )
             return job
         await _raise_document_control_conflict(
             session,
@@ -938,6 +1114,11 @@ async def pause_document(session: AsyncSession, source: Source, document_id: str
         expected_job_status=JobStatus.RUNNING,
         job_values={"status": JobStatus.PAUSED},
     ):
+        await _notify_revocation_epoch(
+            project_id=document.project_id,
+            document_id=document.id,
+            reason="document_paused",
+        )
         return job
     await _raise_document_control_conflict(
         session,
@@ -1168,6 +1349,8 @@ async def delete_document(
                     target_document_id,
                     job_queue=job_queue,
                 )
+        # Canonical lock order (W35-05): Source (id ASC) before Document/KCR mutations & count refresh.
+        await lock_sources_for_update(session, [source.id])
         claimed = await session.execute(
             update(Document)
             .where(
@@ -1299,6 +1482,11 @@ async def delete_document(
         await _refresh_source_counts(session, source)
         await session.commit()
         await session.refresh(existing)
+        await _notify_revocation_epoch(
+            project_id=document.project_id,
+            document_id=document.id,
+            reason="document_deleting",
+        )
         if job_queue is not None:
             job_queue.begin_source_maintenance(source.id, existing.id)
             await _enqueue_persisted_job(job_queue, existing.id)
@@ -1322,6 +1510,11 @@ async def delete_document(
     await touch_source_revision(session, source.id)
     await session.commit()
     await session.refresh(delete_job)
+    await _notify_revocation_epoch(
+        project_id=document.project_id,
+        document_id=document.id,
+        reason="document_deleting",
+    )
     if job_queue is not None:
         job_queue.begin_source_maintenance(source.id, delete_job.id)
         await _enqueue_persisted_job(job_queue, delete_job.id)
@@ -1632,6 +1825,7 @@ async def handle_document_upload(
     authority_tier: int | str | None = None,
     effective_from: datetime | None = None,
     scope_tags: list[str] | None = None,
+    knowledge_eligible: bool | None = None,
     typed_links: Sequence[Mapping[str, Any]] | None = None,
     research_task_id: str | None = None,
     job_queue: JobQueue | None = None,
@@ -1651,6 +1845,9 @@ async def handle_document_upload(
         raise ValidationError("Idempotency-Key header is required for upload")
 
     _check_upload_file(original_filename, file_bytes)
+    norm_knowledge_eligible = _validate_knowledge_eligible_input(
+        knowledge_eligible, allow_none=True
+    )
     norm_authority_tier, norm_effective_from, norm_scope_tags, norm_source_published_at = (
         _validate_version_metadata(
             authority_tier=authority_tier,
@@ -1663,6 +1860,16 @@ async def handle_document_upload(
     payload_hash = compute_payload_hash(file_bytes)
     idempotency_key = normalize_idempotency_key(client_token)
     logical_id = compact_logical_source_id(logical_source_id or original_filename)
+    resolved_knowledge_eligible = derive_knowledge_eligible(
+        requested=norm_knowledge_eligible,
+        authority_tier=norm_authority_tier,
+        scope_tags=norm_scope_tags,
+        status="RECEIVED",
+        search_status="PENDING",
+        is_active=True,
+        logical_source_id=logical_id,
+        fail_closed_when_unknown=True,
+    )
 
     # Step 1: Pre-allocation lookup by (tenant_id, project_id, idempotency_key)
     existing_run = await _find_upload_run(
@@ -1727,22 +1934,31 @@ async def handle_document_upload(
                 is_duplicate=True,
             )
 
+    explicit_source_id = source_id
     if not source_id:
         proj_source = await get_or_create_project_source(session, tenant_id, project_id)
         source_id = proj_source.id
 
-    # Step 3: Attempt creation in transaction with serialization and retry on race conditions
-    max_retries = 3
+    # Step 3: Attempt creation in transaction with canonical lock order (Source -> Document -> Version)
+    # and bounded jittered retry on race conditions / transient PostgreSQL 40P01 deadlocks.
+    max_retries = _DEADLOCK_MAX_RETRIES
     duplicate_response: DocumentUploadResponse | None = None
     duplicate_metadata_updated = False
+    duplicate_eligibility_revoked = False
     duplicate_sync_doc: Document | None = None
     duplicate_sync_ver: DocumentVersion | None = None
     duplicate_versions_to_sync: list[dict[str, Any]] = []
     duplicate_conflict_job_id: str | None = None
     for attempt in range(max_retries):
         try:
+            if not source_id:
+                proj_source = await get_or_create_project_source(session, tenant_id, project_id)
+                source_id = proj_source.id
             async with session.begin_nested():
-                # Check or create logical document with row lock
+                # Canonical Stage-1 lock: Source (id ASC) BEFORE locking/inserting Document or updating Source.
+                if source_id:
+                    await lock_sources_for_update(session, [source_id])
+                # Canonical Stage-2 lock: Check or create logical document with row lock ordered by id.
                 doc_stmt = (
                     select(Document)
                     .where(
@@ -1750,6 +1966,7 @@ async def handle_document_upload(
                         Document.project_id == project_id,
                         Document.logical_source_id == logical_id,
                     )
+                    .order_by(Document.id.asc())
                     .with_for_update()
                 )
                 doc = (await session.execute(doc_stmt)).scalar_one_or_none()
@@ -1830,11 +2047,40 @@ async def handle_document_upload(
                             else None
                         )
                         tags_changed = norm_scope_tags is not None and existing_tags != norm_scope_tags
+                        dup_authority_tier = (
+                            norm_authority_tier if tier_changed else latest_ver.authority_tier
+                        )
+                        dup_scope_tags = norm_scope_tags if tags_changed else existing_tags
+                        dup_requested_eligible = (
+                            norm_knowledge_eligible
+                            if norm_knowledge_eligible is not None
+                            else bool(latest_ver.knowledge_eligible)
+                        )
+                        dup_knowledge_eligible = derive_knowledge_eligible(
+                            requested=dup_requested_eligible,
+                            authority_tier=dup_authority_tier,
+                            scope_tags=dup_scope_tags,
+                            status=latest_ver.status,
+                            search_status=latest_ver.search_status,
+                            is_active=doc.is_active,
+                            logical_source_id=doc.logical_source_id,
+                            fail_closed_when_unknown=True,
+                        )
+                        eligible_changed = dup_knowledge_eligible != bool(
+                            latest_ver.knowledge_eligible
+                        )
 
-                        if tier_changed or eff_changed or pub_changed or tags_changed:
+                        if (
+                            tier_changed
+                            or eff_changed
+                            or pub_changed
+                            or tags_changed
+                            or eligible_changed
+                        ):
                             old_valid_from = _as_utc_dt(latest_ver.valid_from)
                             old_valid_to = _as_utc_dt(latest_ver.valid_to)
                             old_supersedes_id = latest_ver.supersedes_id
+                            old_eligible = bool(latest_ver.knowledge_eligible)
                             if tier_changed:
                                 latest_ver.authority_tier = norm_authority_tier
                             if eff_changed:
@@ -1843,6 +2089,10 @@ async def handle_document_upload(
                                 latest_ver.source_published_at = norm_source_published_at
                             if tags_changed:
                                 latest_ver.scope_tags_json = norm_scope_tags
+                            if eligible_changed:
+                                latest_ver.knowledge_eligible = dup_knowledge_eligible
+                                if old_eligible and not dup_knowledge_eligible:
+                                    duplicate_eligibility_revoked = True
                             session.add(latest_ver)
 
                             is_ready = latest_ver.search_status in ("SEARCH_READY", "READY")
@@ -1881,14 +2131,18 @@ async def handle_document_upload(
                                     temporal_changed=(eff_changed or pub_changed),
                                     authority_changed=tier_changed,
                                 )
-                                if settings.conflict_resolution_job_enabled and (
-                                    dup_reeval["needs_revalidation"] > 0
-                                    or await has_active_cross_document_peer(
-                                        session,
-                                        tenant_id=tenant_id,
-                                        project_id=project_id,
-                                        security_partition_id=security_partition_id,
-                                        exclude_document_id=doc.id,
+                                if (
+                                    settings.conflict_resolution_job_enabled
+                                    and bool(latest_ver.knowledge_eligible)
+                                    and (
+                                        dup_reeval["needs_revalidation"] > 0
+                                        or await has_active_cross_document_peer(
+                                            session,
+                                            tenant_id=tenant_id,
+                                            project_id=project_id,
+                                            security_partition_id=security_partition_id,
+                                            exclude_document_id=doc.id,
+                                        )
                                     )
                                 ):
                                     dup_cjob = await enqueue_conflict_resolution_job(
@@ -1999,6 +2253,13 @@ async def handle_document_upload(
                 if not existing_ver:
                     version_meta: dict[str, Any] = {
                         "security_partition_id": security_partition_id,
+                        "knowledge_eligible_source": (
+                            "explicit_true"
+                            if norm_knowledge_eligible is True
+                            else "explicit_false"
+                            if norm_knowledge_eligible is False
+                            else "derived"
+                        ),
                         "staged_document": {
                             "storage_path": storage_path,
                             "filename": original_filename,
@@ -2021,6 +2282,7 @@ async def handle_document_upload(
                         authority_tier=norm_authority_tier,
                         effective_from=norm_effective_from,
                         scope_tags_json=norm_scope_tags,
+                        knowledge_eligible=resolved_knowledge_eligible,
                         metadata_json=version_meta,
                     )
                     session.add(doc_version)
@@ -2170,6 +2432,23 @@ async def handle_document_upload(
                 )
             if attempt == max_retries - 1:
                 raise
+        except Exception as exc:
+            if not is_pg_deadlock_error(exc) or attempt == max_retries - 1:
+                raise
+            await session.rollback()
+            if not explicit_source_id:
+                source_id = None
+            backoff_s = deadlock_retry_backoff_seconds(attempt)
+            log.warning(
+                "PostgreSQL deadlock (40P01) during handle_document_upload logical_id=%s source=%s "
+                "attempt=%d/%d; retrying in %.3fs",
+                logical_id,
+                source_id or explicit_source_id,
+                attempt + 1,
+                max_retries,
+                backoff_s,
+            )
+            await asyncio.sleep(backoff_s)
 
     await session.commit()
 
@@ -2178,6 +2457,13 @@ async def handle_document_upload(
             from sag_api.api.v1.universe import clear_universe_caches
 
             clear_universe_caches(project_id)
+            if duplicate_eligibility_revoked and duplicate_sync_doc and duplicate_sync_ver:
+                await _notify_revocation_epoch(
+                    project_id=project_id,
+                    version_ids=[str(duplicate_sync_ver.id)],
+                    document_id=duplicate_sync_doc.id,
+                    reason="eligibility_revoked",
+                )
             if duplicate_versions_to_sync and duplicate_sync_doc and duplicate_sync_ver:
                 await _sync_temporal_payloads_with_reconcile(
                     session,
@@ -2935,124 +3221,191 @@ async def revoke_project_document(
     if not logical_id and not doc_id:
         raise ValidationError("Either logical_source_id or document_id is required to revoke a document")
 
-    doc: Document | None = None
+    # Unlocked lookup first to discover (doc.id, doc.source_id) so we can acquire locks in
+    # strict canonical order: Source (id ASC) -> Document (id ASC) -> DocumentVersion (id ASC) -> KCR (pair_key ASC).
+    lookup_row: tuple[str, str | None] | None = None
     if doc_id:
-        doc = (
+        lookup_row = (
             await session.execute(
-                select(Document)
+                select(Document.id, Document.source_id)
                 .where(
                     Document.tenant_id == tenant_id,
                     Document.project_id == project_id,
                     Document.id == doc_id,
                 )
-                .with_for_update()
                 .limit(1)
             )
-        ).scalar_one_or_none()
-    if doc is None and logical_id:
-        doc = (
+        ).first()
+    if lookup_row is None and logical_id:
+        lookup_row = (
             await session.execute(
-                select(Document)
+                select(Document.id, Document.source_id)
                 .where(
                     Document.tenant_id == tenant_id,
                     Document.project_id == project_id,
                     Document.logical_source_id == logical_id,
                 )
-                .with_for_update()
                 .limit(1)
             )
-        ).scalar_one_or_none()
+        ).first()
 
-    if doc is None:
+    if lookup_row is None:
         return DocumentRevokeResponse(status="NOT_FOUND", document_id=None)
 
-    versions = list(
-        (
-            await session.scalars(
-                select(DocumentVersion)
-                .where(DocumentVersion.document_id == doc.id)
-                .order_by(DocumentVersion.version_no.asc())
-                .with_for_update()
-            )
-        ).all()
-    )
+    target_doc_id, target_source_id = str(lookup_row[0]), lookup_row[1]
+    doc: Document | None = None
+    versions: list[DocumentVersion] = []
+    already_revoked = False
 
-    if not doc.is_active and all(v.status == "REVOKED" for v in versions):
+    for revoke_attempt in range(_DEADLOCK_MAX_RETRIES):
+        try:
+            if target_source_id:
+                await lock_sources_for_update(session, [target_source_id])
+
+            doc = (
+                await session.execute(
+                    select(Document)
+                    .where(
+                        Document.tenant_id == tenant_id,
+                        Document.project_id == project_id,
+                        Document.id == target_doc_id,
+                    )
+                    .order_by(Document.id.asc())
+                    .with_for_update()
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if doc is None:
+                return DocumentRevokeResponse(status="NOT_FOUND", document_id=None)
+
+            versions = list(
+                (
+                    await session.scalars(
+                        select(DocumentVersion)
+                        .where(DocumentVersion.document_id == doc.id)
+                        .order_by(DocumentVersion.id.asc())
+                        .with_for_update()
+                    )
+                ).all()
+            )
+            versions.sort(key=lambda v: v.version_no)
+
+            if not doc.is_active and all(v.status == "REVOKED" for v in versions):
+                if any(bool(v.knowledge_eligible) for v in versions):
+                    for ver in versions:
+                        ver.knowledge_eligible = False
+                    await session.commit()
+                already_revoked = True
+                break
+
+            now_utc = datetime.now(UTC)
+            doc.is_active = False
+
+            active_jobs = list(
+                (
+                    await session.scalars(
+                        select(Job).where(
+                            Job.document_id == doc.id,
+                            Job.type.in_(
+                                [
+                                    JobType.PROCESS_DOCUMENT,
+                                    JobType.REPROCESS_DOCUMENT,
+                                    JobType.CONFLICT_RESOLUTION,
+                                ]
+                            ),
+                            Job.status.in_([JobStatus.QUEUED, JobStatus.RUNNING]),
+                        )
+                    )
+                ).all()
+            )
+            for active_job in active_jobs:
+                active_job.payload = {**(active_job.payload or {}), "pause_requested": True}
+                if active_job.status == JobStatus.QUEUED:
+                    active_job.status = JobStatus.PAUSED
+
+            if doc.status in {
+                DocumentStatus.PENDING,
+                DocumentStatus.LOADING,
+                DocumentStatus.EXTRACTING,
+            }:
+                doc.status = DocumentStatus.PAUSED
+
+            for ver in versions:
+                ver.status = "REVOKED"
+                ver.search_status = "REVOKED"
+                ver.knowledge_status = "REVOKED"
+                ver.knowledge_eligible = False
+                ver.search_ready_at = None
+                ver.knowledge_ready_at = None
+                if ver.valid_to is None or ver.valid_to > now_utc:
+                    ver.valid_to = now_utc
+                meta = dict(ver.metadata_json or {})
+                meta["revoked_at"] = now_utc.isoformat()
+                if reason:
+                    meta["revoke_reason"] = reason
+                ver.metadata_json = meta
+
+            from sag_api.services.knowledge_conflict_service import handle_document_revoked_conflicts
+
+            await handle_document_revoked_conflicts(
+                session,
+                document_id=doc.id,
+                reason=reason,
+            )
+
+            if doc.source_id:
+                source = await session.get(Source, doc.source_id)
+                if source is not None:
+                    await _refresh_source_counts(session, source)
+                await touch_source_revision(session, doc.source_id)
+
+            await session.commit()
+            already_revoked = False
+            break
+        except Exception as exc:
+            if not is_pg_deadlock_error(exc) or revoke_attempt == _DEADLOCK_MAX_RETRIES - 1:
+                raise
+            await session.rollback()
+            backoff_s = deadlock_retry_backoff_seconds(revoke_attempt)
+            log.warning(
+                "PostgreSQL deadlock (40P01) during revoke_project_document doc=%s source=%s "
+                "attempt=%d/%d; retrying in %.3fs",
+                target_doc_id,
+                target_source_id,
+                revoke_attempt + 1,
+                _DEADLOCK_MAX_RETRIES,
+                backoff_s,
+            )
+            await asyncio.sleep(backoff_s)
+
+    if already_revoked and doc is not None:
         from sag_api.api.v1.universe import clear_universe_caches
 
         clear_universe_caches(project_id)
+        await _notify_revocation_epoch(
+            project_id=project_id,
+            version_ids=[str(v.id) for v in versions],
+            document_id=doc.id,
+            reason=reason or "document_revoked",
+        )
         await _purge_revoked_project_versions(
             project_id=project_id, versions=versions,
             engine_manager=engine_manager, qdrant_client=qdrant_client,
         )
         return DocumentRevokeResponse(status="ALREADY_REVOKED", document_id=doc.id)
 
-    now_utc = datetime.now(UTC)
-    doc.is_active = False
-
-    active_jobs = list(
-        (
-            await session.scalars(
-                select(Job).where(
-                    Job.document_id == doc.id,
-                    Job.type.in_(
-                        [
-                            JobType.PROCESS_DOCUMENT,
-                            JobType.REPROCESS_DOCUMENT,
-                            JobType.CONFLICT_RESOLUTION,
-                        ]
-                    ),
-                    Job.status.in_([JobStatus.QUEUED, JobStatus.RUNNING]),
-                )
-            )
-        ).all()
-    )
-    for active_job in active_jobs:
-        active_job.payload = {**(active_job.payload or {}), "pause_requested": True}
-        if active_job.status == JobStatus.QUEUED:
-            active_job.status = JobStatus.PAUSED
-
-    if doc.status in {
-        DocumentStatus.PENDING,
-        DocumentStatus.LOADING,
-        DocumentStatus.EXTRACTING,
-    }:
-        doc.status = DocumentStatus.PAUSED
-
-    for ver in versions:
-        ver.status = "REVOKED"
-        ver.search_status = "REVOKED"
-        ver.knowledge_status = "REVOKED"
-        ver.search_ready_at = None
-        ver.knowledge_ready_at = None
-        if ver.valid_to is None or ver.valid_to > now_utc:
-            ver.valid_to = now_utc
-        meta = dict(ver.metadata_json or {})
-        meta["revoked_at"] = now_utc.isoformat()
-        if reason:
-            meta["revoke_reason"] = reason
-        ver.metadata_json = meta
-
-    from sag_api.services.knowledge_conflict_service import handle_document_revoked_conflicts
-
-    await handle_document_revoked_conflicts(
-        session,
-        document_id=doc.id,
-        reason=reason,
-    )
-
-    if doc.source_id:
-        source = await session.get(Source, doc.source_id)
-        if source is not None:
-            await _refresh_source_counts(session, source)
-        await touch_source_revision(session, doc.source_id)
-
-    await session.commit()
+    assert doc is not None
     from sag_api.api.v1.universe import clear_universe_caches
     from sag_api.services.session_context.runtime import bump_project_session_revocation_epoch
 
     clear_universe_caches(project_id)
     bump_project_session_revocation_epoch(project_id)
+    await _notify_revocation_epoch(
+        project_id=project_id,
+        version_ids=[str(v.id) for v in versions],
+        document_id=doc.id,
+        reason=reason or "document_revoked",
+    )
 
     await _purge_revoked_project_versions(
         project_id=project_id, versions=versions,
@@ -3104,6 +3457,7 @@ async def commit_document_version_metadata_patch(
     authority_tier: int | str | None = _UNSET,
     effective_from: datetime | None = _UNSET,
     scope_tags: list[str] | None = _UNSET,
+    knowledge_eligible: bool | None = _UNSET,
 ) -> PreparedMetadataPatchSync:
     """Apply and commit a tri-state metadata PATCH in PostgreSQL with fail-closed partition ACL."""
     fields_to_update = {
@@ -3112,12 +3466,13 @@ async def commit_document_version_metadata_patch(
             ("authority_tier", authority_tier),
             ("effective_from", effective_from),
             ("scope_tags", scope_tags),
+            ("knowledge_eligible", knowledge_eligible),
         )
         if field_value is not _UNSET
     }
     if not fields_to_update:
         raise ValidationError(
-            "At least one metadata field (authority_tier, effective_from, scope_tags) must be provided",
+            "At least one metadata field (authority_tier, effective_from, scope_tags, knowledge_eligible) must be provided",
             layer=ErrorLayer.CLIENT,
             stage=ErrorStage.UPLOAD,
         )
@@ -3125,12 +3480,17 @@ async def commit_document_version_metadata_patch(
     norm_tier: int | None = None
     norm_eff: datetime | None = None
     norm_tags: list[str] | None = None
+    norm_eligible: bool | None = None
     if "authority_tier" in fields_to_update:
         norm_tier, _, _, _ = _validate_version_metadata(authority_tier=authority_tier)
     if "effective_from" in fields_to_update:
         _, norm_eff, _, _ = _validate_version_metadata(effective_from=effective_from)
     if "scope_tags" in fields_to_update:
         _, _, norm_tags, _ = _validate_version_metadata(scope_tags=scope_tags)
+    if "knowledge_eligible" in fields_to_update:
+        norm_eligible = _validate_knowledge_eligible_input(
+            knowledge_eligible, allow_none=False
+        )
 
     doc = (
         await session.execute(
@@ -3207,6 +3567,7 @@ async def commit_document_version_metadata_patch(
         raise NotFoundError(f"Document '{document_id}' not found in project '{project_id}'")
 
     old_authority_tier = target_ver.authority_tier
+    old_knowledge_eligible = bool(target_ver.knowledge_eligible)
     old_scope_tags = (
         list(target_ver.scope_tags_json) if target_ver.scope_tags_json is not None else None
     )
@@ -3221,6 +3582,20 @@ async def commit_document_version_metadata_patch(
         target_ver.effective_from = norm_eff
     if "scope_tags" in fields_to_update:
         target_ver.scope_tags_json = norm_tags
+    target_ver.knowledge_eligible = derive_knowledge_eligible(
+        requested=(
+            norm_eligible
+            if "knowledge_eligible" in fields_to_update
+            else old_knowledge_eligible
+        ),
+        authority_tier=target_ver.authority_tier,
+        scope_tags=target_ver.scope_tags_json,
+        status=target_ver.status,
+        search_status=target_ver.search_status,
+        is_active=doc.is_active,
+        logical_source_id=doc.logical_source_id,
+        fail_closed_when_unknown=True,
+    )
     session.add(target_ver)
 
     is_search_ready = target_ver.search_status in ("SEARCH_READY", "READY")
@@ -3267,14 +3642,18 @@ async def commit_document_version_metadata_patch(
             temporal_changed=effective_from_changed,
             authority_changed=authority_changed,
         )
-        if settings.conflict_resolution_job_enabled and (
-            reeval["needs_revalidation"] > 0
-            or await has_active_cross_document_peer(
-                session,
-                tenant_id=tenant_id,
-                project_id=project_id,
-                security_partition_id=sec_partition,
-                exclude_document_id=doc.id,
+        if (
+            settings.conflict_resolution_job_enabled
+            and bool(target_ver.knowledge_eligible)
+            and (
+                reeval["needs_revalidation"] > 0
+                or await has_active_cross_document_peer(
+                    session,
+                    tenant_id=tenant_id,
+                    project_id=project_id,
+                    security_partition_id=sec_partition,
+                    exclude_document_id=doc.id,
+                )
             )
         ):
             conflict_job = await enqueue_conflict_resolution_job(
@@ -3296,6 +3675,13 @@ async def commit_document_version_metadata_patch(
     from sag_api.api.v1.universe import clear_universe_caches
 
     clear_universe_caches(project_id)
+    if old_knowledge_eligible and not bool(target_ver.knowledge_eligible):
+        await _notify_revocation_epoch(
+            project_id=project_id,
+            version_ids=[str(target_ver.id)],
+            document_id=doc.id,
+            reason="eligibility_revoked",
+        )
     return PreparedMetadataPatchSync(
         project_id=project_id,
         doc=doc,
@@ -3370,6 +3756,7 @@ async def update_document_version_metadata(
     authority_tier: int | str | None = _UNSET,
     effective_from: datetime | None = _UNSET,
     scope_tags: list[str] | None = _UNSET,
+    knowledge_eligible: bool | None = _UNSET,
     qdrant_client: Any | None = None,
     engine_manager: Any | None = None,
     job_queue: JobQueue | None = None,
@@ -3385,6 +3772,7 @@ async def update_document_version_metadata(
         authority_tier=authority_tier,
         effective_from=effective_from,
         scope_tags=scope_tags,
+        knowledge_eligible=knowledge_eligible,
     )
     return await finalize_document_version_metadata_sync(
         session,

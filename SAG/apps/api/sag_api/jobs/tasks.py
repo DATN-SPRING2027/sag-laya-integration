@@ -207,7 +207,12 @@ async def process_document(session: AsyncSession, job: Job, *, engine_manager: E
     document = await session.get(Document, job.document_id) if job.document_id else None
     if document is None:
         raise NotFoundError("Tài liệu không tồn tại")
-    async with acquire_source_processing_lease(SessionLocal, document.source_id, job.id):
+    async with acquire_source_processing_lease(
+        SessionLocal,
+        document.source_id,
+        job.id,
+        admission_timeout_seconds=5.0,
+    ):
         await _process_document_unlocked(
             session,
             job,
@@ -635,14 +640,18 @@ async def _process_document_unlocked(
                             new_version=doc_ver,
                         )
                         conflict_job_id: str | None = None
-                        if settings.conflict_resolution_job_enabled and (
-                            reconcile_summary.needs_revalidation_count > 0
-                            or await has_active_cross_document_peer(
-                                session,
-                                tenant_id=ing_run.tenant_id,
-                                project_id=ing_run.project_id,
-                                security_partition_id=sec_partition,
-                                exclude_document_id=document.id,
+                        if (
+                            settings.conflict_resolution_job_enabled
+                            and bool(getattr(doc_ver, "knowledge_eligible", False))
+                            and (
+                                reconcile_summary.needs_revalidation_count > 0
+                                or await has_active_cross_document_peer(
+                                    session,
+                                    tenant_id=ing_run.tenant_id,
+                                    project_id=ing_run.project_id,
+                                    security_partition_id=sec_partition,
+                                    exclude_document_id=document.id,
+                                )
                             )
                         ):
                             conflict_job = await enqueue_conflict_resolution_job(
@@ -902,96 +911,10 @@ async def _process_document_unlocked(
         document.status = DocumentStatus.PAUSED
         await session.commit()
         raise JobPaused()
-    effective_token_usage = int(outcome.token_usage or 0)
-    if run_id and "doc_ver" in locals() and doc_ver is not None:
-        from sag_api.core.token_usage import TokenLedger, sync_document_token_usage
 
-        if effective_token_usage > 0:
-            legacy_ledger = TokenLedger()
-            legacy_ledger.record_event(
-                component="legacy_event_extraction",
-                model=getattr(settings, "llm_model", None),
-                delta={
-                    "llm_input_tokens": effective_token_usage,
-                    "total_tokens": effective_token_usage,
-                    "llm_calls": 1,
-                },
-            )
-            ver_obj = await session.get(DocumentVersion, doc_ver.id)
-            if ver_obj is not None:
-                ver_obj.metadata_json = {
-                    **(ver_obj.metadata_json or {}),
-                    "legacy_extraction_token_usage": legacy_ledger.to_summary(),
-                }
-                session.add(ver_obj)
-                await session.flush()
-        synced_usage = await sync_document_token_usage(session, doc_ver.id)
-        effective_token_usage = max(effective_token_usage, int(synced_usage["totals"]["total_tokens"]))
-
-    promote_values: dict[str, Any] = {
-        "status": DocumentStatus.READY,
-        "chunk_count": outcome.chunk_count,
-        "event_count": outcome.event_count,
-        "sag_source_id": outcome.source_id,
-        "progress": 100,
-        "token_usage": effective_token_usage,
-        "error": None,
-        "error_layer": None,
-        "error_stage": None,
-    }
-    if run_id and "doc_ver" in locals() and doc_ver is not None:
-        staged = (doc_ver.metadata_json or {}).get("staged_document")
-        if isinstance(staged, dict):
-            if staged.get("storage_path"):
-                promote_values["storage_path"] = str(staged["storage_path"])
-            if staged.get("filename"):
-                promote_values["filename"] = str(staged["filename"])
-            if "content_type" in staged:
-                promote_values["content_type"] = staged["content_type"]
-            if isinstance(staged.get("size_bytes"), int):
-                promote_values["size_bytes"] = staged["size_bytes"]
-    completed = await session.execute(
-        update(Document)
-        .where(
-            Document.id == document.id,
-            Document.status.in_(
-                [
-                    DocumentStatus.PENDING,
-                    DocumentStatus.LOADING,
-                    DocumentStatus.EXTRACTING,
-                    DocumentStatus.READY,
-                ]
-            ),
-        )
-        .values(**promote_values)
-        .execution_options(synchronize_session=False)
-    )
-    if completed.rowcount != 1:
-        await _yield_after_document_transition_lost(session, document)
-    # Serialize totals for concurrent document promotions in the same source.
-    await session.execute(select(Source.id).where(Source.id == source.id).with_for_update())
-    totals_row = (
-        await session.execute(
-            select(
-                func.coalesce(func.sum(Document.chunk_count), 0),
-                func.coalesce(func.sum(Document.event_count), 0),
-            ).where(
-                Document.source_id == source.id,
-                Document.is_active.is_(True),
-                Document.status.notin_(
-                    [DocumentStatus.DELETING, DocumentStatus.DELETE_FAILED]
-                ),
-            )
-        )
-    ).one()
-    await session.execute(
-        update(Source)
-        .where(Source.id == source.id)
-        .values(
-            chunk_count=int(totals_row[0] or 0),
-            event_count=int(totals_row[1] or 0),
-        )
-    )
+    # Resolve vector identity BEFORE acquiring PostgreSQL row locks so Source FOR UPDATE
+    # never spans async engine_manager calls.
+    vec_identity: Any = None
     if outcome.source_id:
         from sag_api.sag.octx_vector_protocol import configured_embedding_identity, embedding_identity
 
@@ -1002,33 +925,173 @@ async def _process_document_unlocked(
             except Exception:  # noqa: BLE001
                 emb_client = None
         vec_identity = embedding_identity(emb_client) or configured_embedding_identity(settings)
-        if vec_identity is not None:
-            src_row = await session.get(Source, source.id)
-            if src_row is not None:
-                src_row.config = {**(src_row.config or {}), "octx_vector_identity": vec_identity}
-                session.add(src_row)
-    await touch_source_revision(session, source.id)
-    if run_id:
-        ingestion_run = await session.get(IngestionRun, run_id)
-        if ingestion_run:
-            ingestion_run.status = "SUCCEEDED"
-            ingestion_run.current_stage = "COMPLETE"
-            ingestion_run.completed_at = datetime.now(UTC)
-            ver = await session.get(DocumentVersion, ingestion_run.document_version_id)
-            if ver:
-                # Chỉ công nhận SEARCH_READY khi Phase 2C đã xác minh manifest nhất quán, tuyệt đối không dùng chunk_count
-                if ver.search_status == "SEARCH_READY":
-                    ver.status = "SEARCH_READY"
-                    if not ver.search_ready_at:
-                        ver.search_ready_at = datetime.now(UTC)
-                else:
-                    ver.status = "FAILED"
-                    if ver.search_status != "INDEX_FAILED":
-                        ver.search_status = "FAILED"
-                    ver.search_ready_at = None
-                # knowledge_status duy trì độc lập theo hợp đồng Phase 0 (chỉ chuyển khi tree/graph hoàn tất)
-                # The independent producer owns knowledge_status, including DATA_READY/QUEUED.
-    await session.commit()
+
+    doc_ver_id: str | None = (
+        str(doc_ver.id)
+        if (run_id and "doc_ver" in locals() and doc_ver is not None)
+        else None
+    )
+    staged_snapshot: dict[str, Any] | None = None
+    if doc_ver_id is not None:
+        raw_staged = (doc_ver.metadata_json or {}).get("staged_document")
+        if isinstance(raw_staged, dict):
+            staged_snapshot = dict(raw_staged)
+
+    from sag_api.services.document_service import (
+        deadlock_retry_backoff_seconds,
+        is_pg_deadlock_error,
+        lock_document_versions_for_update,
+        lock_documents_for_update,
+        lock_sources_for_update,
+    )
+
+    # Canonical lock hierarchy (W35-05):
+    #   Source (id ASC) -> Document (id ASC) -> DocumentVersion (id ASC)
+    # Acquiring Source FOR UPDATE BEFORE any Document/DocumentVersion mutation eliminates
+    # PostgreSQL FOR KEY SHARE -> FOR UPDATE lock-upgrade deadlocks (SQLSTATE 40P01) under
+    # concurrent document promotions and uploads in the same Source.
+    max_promo_attempts = 3
+    for promo_attempt in range(max_promo_attempts):
+        try:
+            await lock_sources_for_update(session, [source.id])
+            await lock_documents_for_update(session, [document.id])
+            if doc_ver_id is not None:
+                await lock_document_versions_for_update(session, [doc_ver_id])
+
+            effective_token_usage = int(outcome.token_usage or 0)
+            if run_id and doc_ver_id is not None:
+                from sag_api.core.token_usage import TokenLedger, sync_document_token_usage
+
+                if effective_token_usage > 0:
+                    legacy_ledger = TokenLedger()
+                    legacy_ledger.record_event(
+                        component="legacy_event_extraction",
+                        model=getattr(settings, "llm_model", None),
+                        delta={
+                            "llm_input_tokens": effective_token_usage,
+                            "total_tokens": effective_token_usage,
+                            "llm_calls": 1,
+                        },
+                    )
+                    ver_obj = await session.get(DocumentVersion, doc_ver_id)
+                    if ver_obj is not None:
+                        ver_obj.metadata_json = {
+                            **(ver_obj.metadata_json or {}),
+                            "legacy_extraction_token_usage": legacy_ledger.to_summary(),
+                        }
+                        session.add(ver_obj)
+                        await session.flush()
+                synced_usage = await sync_document_token_usage(session, doc_ver_id)
+                effective_token_usage = max(
+                    effective_token_usage, int(synced_usage["totals"]["total_tokens"])
+                )
+
+            promote_values: dict[str, Any] = {
+                "status": DocumentStatus.READY,
+                "chunk_count": outcome.chunk_count,
+                "event_count": outcome.event_count,
+                "sag_source_id": outcome.source_id,
+                "progress": 100,
+                "token_usage": effective_token_usage,
+                "error": None,
+                "error_layer": None,
+                "error_stage": None,
+            }
+            if staged_snapshot is not None:
+                if staged_snapshot.get("storage_path"):
+                    promote_values["storage_path"] = str(staged_snapshot["storage_path"])
+                if staged_snapshot.get("filename"):
+                    promote_values["filename"] = str(staged_snapshot["filename"])
+                if "content_type" in staged_snapshot:
+                    promote_values["content_type"] = staged_snapshot["content_type"]
+                if isinstance(staged_snapshot.get("size_bytes"), int):
+                    promote_values["size_bytes"] = staged_snapshot["size_bytes"]
+            completed = await session.execute(
+                update(Document)
+                .where(
+                    Document.id == document.id,
+                    Document.status.in_(
+                        [
+                            DocumentStatus.PENDING,
+                            DocumentStatus.LOADING,
+                            DocumentStatus.EXTRACTING,
+                            DocumentStatus.READY,
+                        ]
+                    ),
+                )
+                .values(**promote_values)
+                .execution_options(synchronize_session=False)
+            )
+            if completed.rowcount != 1:
+                await _yield_after_document_transition_lost(session, document)
+
+            totals_row = (
+                await session.execute(
+                    select(
+                        func.coalesce(func.sum(Document.chunk_count), 0),
+                        func.coalesce(func.sum(Document.event_count), 0),
+                    ).where(
+                        Document.source_id == source.id,
+                        Document.is_active.is_(True),
+                        Document.status.notin_(
+                            [DocumentStatus.DELETING, DocumentStatus.DELETE_FAILED]
+                        ),
+                    )
+                )
+            ).one()
+            await session.execute(
+                update(Source)
+                .where(Source.id == source.id)
+                .values(
+                    chunk_count=int(totals_row[0] or 0),
+                    event_count=int(totals_row[1] or 0),
+                )
+            )
+            if vec_identity is not None:
+                src_row = await session.get(Source, source.id)
+                if src_row is not None:
+                    src_row.config = {**(src_row.config or {}), "octx_vector_identity": vec_identity}
+                    session.add(src_row)
+            await touch_source_revision(session, source.id)
+            if run_id:
+                ingestion_run = await session.get(IngestionRun, run_id)
+                if ingestion_run:
+                    ingestion_run.status = "SUCCEEDED"
+                    ingestion_run.current_stage = "COMPLETE"
+                    ingestion_run.completed_at = datetime.now(UTC)
+                    ver = await session.get(DocumentVersion, ingestion_run.document_version_id)
+                    if ver:
+                        # Chỉ công nhận SEARCH_READY khi Phase 2C đã xác minh manifest nhất quán, tuyệt đối không dùng chunk_count
+                        if ver.search_status == "SEARCH_READY":
+                            ver.status = "SEARCH_READY"
+                            if not ver.search_ready_at:
+                                ver.search_ready_at = datetime.now(UTC)
+                        else:
+                            ver.status = "FAILED"
+                            if ver.search_status != "INDEX_FAILED":
+                                ver.search_status = "FAILED"
+                            ver.search_ready_at = None
+                        # knowledge_status duy trì độc lập theo hợp đồng Phase 0 (chỉ chuyển khi tree/graph hoàn tất)
+                        # The independent producer owns knowledge_status, including DATA_READY/QUEUED.
+            await session.commit()
+            break
+        except (JobPaused, JobYielded):
+            raise
+        except Exception as promo_err:
+            if not is_pg_deadlock_error(promo_err) or promo_attempt == max_promo_attempts - 1:
+                raise
+            await session.rollback()
+            backoff_s = deadlock_retry_backoff_seconds(promo_attempt)
+            log.warning(
+                "PostgreSQL deadlock (40P01) during document promotion doc=%s source=%s "
+                "attempt=%d/%d; retrying in %.3fs",
+                document.id,
+                source.id,
+                promo_attempt + 1,
+                max_promo_attempts,
+                backoff_s,
+            )
+            await asyncio.sleep(backoff_s)
     await session.refresh(document)
     await _finalize_research_task_for_run(session, run_id)
 
@@ -1205,6 +1268,16 @@ async def _delete_document_task_unlocked(
             log.error("Failed to delete Qdrant points on document deletion %s: %s", document.id, qdel_err)
             raise RuntimeError(f"Qdrant cleanup failed during document deletion: {qdel_err}") from qdel_err
 
+    # Canonical lock order (W35-05): Source (id ASC) -> Document (id ASC) before KCR/Document deletion.
+    from sag_api.services.document_service import (
+        _refresh_source_counts,
+        lock_documents_for_update,
+        lock_sources_for_update,
+    )
+
+    await lock_sources_for_update(session, [source.id])
+    await lock_documents_for_update(session, [document.id])
+
     path = document.storage_path
     job.payload = {**(job.payload or {}), "target_document_id": document.id}
     job.document_id = None
@@ -1244,7 +1317,6 @@ async def _delete_document_task_unlocked(
             or 0
         )
         remaining_path_refs = doc_refs + snap_refs
-    from sag_api.services.document_service import _refresh_source_counts
 
     await _refresh_source_counts(session, source)
     tree_job = None

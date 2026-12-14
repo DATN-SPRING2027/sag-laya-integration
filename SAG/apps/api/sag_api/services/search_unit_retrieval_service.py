@@ -63,9 +63,12 @@ from sag_api.services.propagation_engine import (
     PropagationKU,
     ScopePropagationGraph,
     TypedEdgeRecord,
+    _get_setting_float,
+    _get_setting_int,
     assess_coverage_gap,
     build_scope_propagation_graph,
     fuse_propagated_channels,
+    resolve_channel_weights,
     resolve_negative_authority_propagation,
     run_bm25_residual_propagation,
     run_directed_typed_propagation,
@@ -78,6 +81,9 @@ from sag_api.services.query_routing_service import (
     scope_fingerprint,
 )
 from sag_api.services.query_strategy_planner import QueryStrategyPlan, plan_query, promote_multi_hop
+from sag_api.services.revocation_guard import (
+    capture_revocation_epoch_snapshot,
+)
 from sag_api.services.search_index_service import (
     QWEN3_QUERY_INSTRUCT,
     format_query_for_embedding,
@@ -163,6 +169,28 @@ def _resolve_public_document_id(logical_source_id: object) -> str | None:
     return public_id
 
 
+_INELIGIBLE_VERSION_STATUSES = (
+    "REVOKED",
+    "DRAFT",
+    "PENDING_REVIEW",
+    "CHANGES_REQUESTED",
+    "REJECTED",
+    "ARCHIVED",
+)
+
+
+def _principal_cache_scope(principal: VerifiedPrincipal | None) -> tuple[Any, ...] | None:
+    if principal is None:
+        return None
+    return (
+        str(principal.tenant_id or ""),
+        str(principal.organization_id or ""),
+        str(principal.subject or ""),
+        tuple(sorted(principal.allowed_project_ids)),
+        tuple(sorted(principal.allowed_partition_ids)),
+    )
+
+
 def _verify_selection_scope(
     version_ids,
     previous,
@@ -173,9 +201,15 @@ def _verify_selection_scope(
 ):
     fields = ("source_id", "project_id", "tenant_id", "partition_id", "acl_mapping_version",
               "ingestion_run_id", "index_stage_run_id", "search_manifest_checksum")
-    if any(vid not in previous or vid not in refreshed or any(
-        getattr(previous[vid], key) != getattr(refreshed[vid], key) for key in fields
-    ) for vid in version_ids):
+    if any(
+        vid not in previous
+        or vid not in refreshed
+        or any(getattr(previous[vid], key) != getattr(refreshed[vid], key) for key in fields)
+        or getattr(previous[vid], "knowledge_eligible", True)
+        != getattr(refreshed[vid], "knowledge_eligible", True)
+        or getattr(refreshed[vid], "knowledge_eligible", True) is not True
+        for vid in version_ids
+    ):
         raise ServiceUnavailableError("Search scope changed during evidence selection")
     if superseded_unit_ids and any(uid in superseded_unit_ids for uid in selected_unit_ids):
         raise ServiceUnavailableError("Search scope changed during evidence selection")
@@ -208,6 +242,7 @@ class _ReadyVersion:
     logical_source_id: str | None = None
     supersedes_id: str | None = None
     filename: str = ""
+    knowledge_eligible: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -426,6 +461,7 @@ async def _load_current_ready_versions(
     version_ids: set[str] | list[str] | tuple[str, ...] | None = None,
     include_superseded: bool = False,
     reference_time: datetime | None = None,
+    include_ineligible: bool = False,
 ) -> dict[str, _ReadyVersion]:
     try:
         return await _load_current_ready_versions_checked(
@@ -435,6 +471,7 @@ async def _load_current_ready_versions(
             version_ids=version_ids,
             include_superseded=include_superseded,
             reference_time=reference_time,
+            include_ineligible=include_ineligible,
         )
     except SQLAlchemyError as error:
         log.warning("canonical scope lookup unavailable error_type=%s", type(error).__name__)
@@ -546,8 +583,9 @@ async def _load_current_ready_versions_checked(
     version_ids: set[str] | list[str] | tuple[str, ...] | None = None,
     include_superseded: bool = False,
     reference_time: datetime | None = None,
+    include_ineligible: bool = False,
 ) -> dict[str, _ReadyVersion]:
-    """Recheck mappings and collect only versions from each version's latest verified attempt."""
+    """Recheck mappings and collect only eligible versions from each version's latest verified attempt."""
     if not sources or not principal.tenant_id or not principal.allowed_partition_ids:
         return {}
     if version_ids is not None and not version_ids:
@@ -557,6 +595,7 @@ async def _load_current_ready_versions_checked(
     source_ids = sorted(source_by_id)
     partition_ids = sorted(principal.allowed_partition_ids)
     partition_expression = DocumentVersion.metadata_json["security_partition_id"].as_string()
+    eligible_col = getattr(DocumentVersion, "knowledge_eligible", None)
     eval_time = _as_utc(reference_time) if reference_time is not None else datetime.now(UTC)
     assert eval_time is not None
     wall_now = datetime.now(UTC)
@@ -571,53 +610,63 @@ async def _load_current_ready_versions_checked(
         )
         .exists()
     )
+    select_columns: list[Any] = [
+        DocumentVersion.id.label("document_version_id"),
+        DocumentVersion.document_id.label("document_id"),
+        DocumentVersion.valid_to.label("valid_to"),
+        DocumentVersion.authority_tier.label("authority_tier"),
+        DocumentVersion.effective_from.label("effective_from"),
+        DocumentVersion.scope_tags_json.label("scope_tags_json"),
+        DocumentVersion.supersedes_id.label("supersedes_id"),
+        Document.logical_source_id.label("logical_source_id"),
+        Document.filename.label("filename"),
+        Document.source_id,
+        Document.project_id,
+        Document.tenant_id,
+        partition_expression.label("security_partition_id"),
+        SourceProjectMapping.mapping_version,
+    ]
+    if eligible_col is not None:
+        select_columns.append(eligible_col.label("knowledge_eligible"))
+
+    where_predicates: list[Any] = [
+        DocumentVersion.id.in_(sorted(version_ids)) if version_ids is not None else True,
+        Document.source_id.in_(source_ids),
+        Document.project_id.in_(principal.allowed_project_ids),
+        Document.project_id == SourceProjectMapping.project_id,
+        Document.tenant_id == principal.tenant_id,
+        SourceProjectMapping.organization_id == principal.organization_id,
+        SourceProjectMapping.state == "CONFIRMED",
+        Document.is_active.is_(True),
+        Document.status.notin_(
+            [
+                DocumentStatus.DELETING,
+                DocumentStatus.DELETE_FAILED,
+                DocumentStatus.PAUSING,
+                DocumentStatus.PAUSED,
+                DocumentStatus.FAILED,
+            ]
+        ),
+        Document.id.notin_(hidden_document_ids) if hidden_document_ids else True,
+        DocumentVersion.status != "REVOKED",
+        DocumentVersion.search_status.in_(("READY", "SEARCH_READY")),
+        DocumentVersion.valid_from <= eval_time,
+        DocumentVersion.search_ready_at.is_not(None),
+        True if include_superseded else (DocumentVersion.valid_to > eval_time),
+        partition_expression.in_(partition_ids),
+        unit_exists_clause,
+    ]
+    if not include_ineligible:
+        where_predicates.append(DocumentVersion.status.notin_(_INELIGIBLE_VERSION_STATUSES))
+        if eligible_col is not None:
+            where_predicates.append(eligible_col.is_(True))
+
     scoped_rows = (
         await session.execute(
-            select(
-                DocumentVersion.id.label("document_version_id"),
-                DocumentVersion.document_id.label("document_id"),
-                DocumentVersion.valid_to.label("valid_to"),
-                DocumentVersion.authority_tier.label("authority_tier"),
-                DocumentVersion.effective_from.label("effective_from"),
-                DocumentVersion.scope_tags_json.label("scope_tags_json"),
-                DocumentVersion.supersedes_id.label("supersedes_id"),
-                Document.logical_source_id.label("logical_source_id"),
-                Document.filename.label("filename"),
-                Document.source_id,
-                Document.project_id,
-                Document.tenant_id,
-                partition_expression.label("security_partition_id"),
-                SourceProjectMapping.mapping_version,
-            )
+            select(*select_columns)
             .join(Document, Document.id == DocumentVersion.document_id)
             .join(SourceProjectMapping, SourceProjectMapping.source_id == Document.source_id)
-            .where(
-                DocumentVersion.id.in_(sorted(version_ids)) if version_ids is not None else True,
-                Document.source_id.in_(source_ids),
-                Document.project_id.in_(principal.allowed_project_ids),
-                Document.project_id == SourceProjectMapping.project_id,
-                Document.tenant_id == principal.tenant_id,
-                SourceProjectMapping.organization_id == principal.organization_id,
-                SourceProjectMapping.state == "CONFIRMED",
-                Document.is_active.is_(True),
-                Document.status.notin_(
-                    [
-                        DocumentStatus.DELETING,
-                        DocumentStatus.DELETE_FAILED,
-                        DocumentStatus.PAUSING,
-                        DocumentStatus.PAUSED,
-                        DocumentStatus.FAILED,
-                    ]
-                ),
-                Document.id.notin_(hidden_document_ids) if hidden_document_ids else True,
-                DocumentVersion.status != "REVOKED",
-                DocumentVersion.search_status.in_(("READY", "SEARCH_READY")),
-                DocumentVersion.valid_from <= eval_time,
-                DocumentVersion.search_ready_at.is_not(None),
-                True if include_superseded else (DocumentVersion.valid_to > eval_time),
-                partition_expression.in_(partition_ids),
-                unit_exists_clause,
-            )
+            .where(*where_predicates)
         )
     ).all()
     if not scoped_rows:
@@ -717,6 +766,10 @@ async def _load_current_ready_versions_checked(
                     version_id,
                 )
                 norm_tags = ()
+        raw_eligible = getattr(row, "knowledge_eligible", True if eligible_col is None else False)
+        is_eligible = raw_eligible is True
+        if not include_ineligible and not is_eligible:
+            continue
         versions[version_id] = _ReadyVersion(
             document_version_id=version_id,
             document_id=str(getattr(row, "document_id", "") or ""),
@@ -737,6 +790,7 @@ async def _load_current_ready_versions_checked(
             logical_source_id=(str(getattr(row, "logical_source_id", "") or "").strip() or None),
             supersedes_id=(str(getattr(row, "supersedes_id", "") or "").strip() or None),
             filename=str(getattr(row, "filename", "") or ""),
+            knowledge_eligible=is_eligible,
         )
     return versions
 
@@ -1480,6 +1534,32 @@ _HYDRATED_VERSION_SU_CACHE: OrderedDict[tuple[Any, ...], tuple[tuple[RetrievedSe
 _HYDRATED_VERSION_SU_CACHE_MAX = 256
 
 
+def invalidate_retrieval_caches(*, project_id: str | None = None) -> None:
+    """Evict process-local retrieval, graph, and hydrated SearchUnit caches on revocation."""
+    proj = (project_id or "").strip()
+    if not proj:
+        _SCOPE_KNOWLEDGE_INDEX_CACHE.clear()
+        _SCOPE_KNOWLEDGE_EPOCH_CACHE.clear()
+        _HYDRATED_VERSION_SU_CACHE.clear()
+        return
+    # Bounded small caches (16 / 32 / 256): evict affected project entries and index cache.
+    _SCOPE_KNOWLEDGE_INDEX_CACHE.clear()
+    stale_epoch_keys = [
+        key
+        for key in list(_SCOPE_KNOWLEDGE_EPOCH_CACHE)
+        if not key or proj in repr(key)
+    ]
+    for key in stale_epoch_keys:
+        _SCOPE_KNOWLEDGE_EPOCH_CACHE.pop(key, None)
+    stale_su_keys = [
+        key
+        for key in list(_HYDRATED_VERSION_SU_CACHE)
+        if len(key) < 5 or key[4] == proj
+    ]
+    for key in stale_su_keys:
+        _HYDRATED_VERSION_SU_CACHE.pop(key, None)
+
+
 def _scope_knowledge_digest(current_versions: dict[str, _ReadyVersion]) -> str:
     payload = [
         (
@@ -1495,6 +1575,7 @@ def _scope_knowledge_digest(current_versions: dict[str, _ReadyVersion]) -> str:
             v.scope_tags,
             v.logical_source_id,
             v.supersedes_id,
+            bool(v.knowledge_eligible),
         )
         for v in sorted(current_versions.values(), key=lambda item: item.document_version_id)
     ]
@@ -1509,9 +1590,29 @@ async def _get_or_build_scope_knowledge_index(
     overlay_fingerprint: str = "",
     reference_time: datetime | None = None,
     organization_id: str | None = None,
+    principal: VerifiedPrincipal | None = None,
+    include_ineligible: bool = False,
 ) -> _ScopeKnowledgeIndex:
+    if not include_ineligible:
+        current_versions = {
+            vid: ver
+            for vid, ver in current_versions.items()
+            if ver.knowledge_eligible is True
+        }
     version_ids = sorted(current_versions)
     norm_partitions = sorted(set(allowed_partitions))
+    if not version_ids or not norm_partitions:
+        return _ScopeKnowledgeIndex(
+            ku_by_version={},
+            ku_by_id={},
+            edges_by_ku={},
+            ent_exact_versions={},
+            hydrated_su_by_version={},
+            lineage_by_version_ordinal={},
+            propagation_graph=None,
+            is_hydration_only=False,
+        )
+    eligible_col = getattr(DocumentVersion, "knowledge_eligible", None)
     effective_overlay_fp = overlay_fingerprint
     if not effective_overlay_fp and current_versions and norm_partitions:
         scoped_tenants = sorted({v.tenant_id for v in current_versions.values() if v.tenant_id})
@@ -1536,16 +1637,25 @@ async def _get_or_build_scope_knowledge_index(
     projects = sorted({v.project_id for v in current_versions.values() if v.project_id})
     scope_versions_digest = _scope_knowledge_digest(current_versions)
     prop_v2_enabled = bool(settings.search_propagation_v2_enabled)
+    principal_scope = _principal_cache_scope(principal)
+    revocation_epochs = tuple(sorted((await capture_revocation_epoch_snapshot(projects)).items()))
     # O(1) warm epoch cache key using ProjectSearchState + indexed count/max scalars (zero TOAST or 3-way edge joins).
     fast_cache_key: tuple[Any, ...] | None = None
     if version_ids and norm_partitions and projects:
+        ku_count_preds: list[Any] = [
+            KnowledgeUnit.document_version_id.in_(version_ids),
+            KnowledgeUnit.is_current.is_(True),
+            KnowledgeUnit.security_partition_id.in_(norm_partitions),
+            DocumentVersion.status != "REVOKED",
+        ]
+        if not include_ineligible:
+            ku_count_preds.append(DocumentVersion.status.notin_(_INELIGIBLE_VERSION_STATUSES))
+            if eligible_col is not None:
+                ku_count_preds.append(eligible_col.is_(True))
         ku_count_sq = (
             select(func.count(KnowledgeUnit.id))
-            .where(
-                KnowledgeUnit.document_version_id.in_(version_ids),
-                KnowledgeUnit.is_current.is_(True),
-                KnowledgeUnit.security_partition_id.in_(norm_partitions),
-            )
+            .join(DocumentVersion, DocumentVersion.id == KnowledgeUnit.document_version_id)
+            .where(*ku_count_preds)
             .scalar_subquery()
         )
         gb_count_sq = (
@@ -1634,6 +1744,9 @@ async def _get_or_build_scope_knowledge_index(
                 agg_sig,
                 effective_overlay_fp,
                 prop_v2_enabled,
+                principal_scope,
+                bool(include_ineligible),
+                revocation_epochs,
             )
             epoch_hit = _SCOPE_KNOWLEDGE_EPOCH_CACHE.get(fast_cache_key)
             if epoch_hit is not None:
@@ -1643,12 +1756,23 @@ async def _get_or_build_scope_knowledge_index(
                     return hit_index
                 _SCOPE_KNOWLEDGE_EPOCH_CACHE.pop(fast_cache_key, None)
 
-    checksum_rows = (await session.execute(
-        select(KnowledgeUnit.id, KnowledgeUnit.checksum, KnowledgeUnit.project_id).where(
-            KnowledgeUnit.document_version_id.in_(version_ids), KnowledgeUnit.is_current.is_(True),
-            KnowledgeUnit.security_partition_id.in_(norm_partitions),
+    ku_scope_preds: list[Any] = [
+        KnowledgeUnit.document_version_id.in_(version_ids),
+        KnowledgeUnit.is_current.is_(True),
+        KnowledgeUnit.security_partition_id.in_(norm_partitions),
+        DocumentVersion.status != "REVOKED",
+    ]
+    if not include_ineligible:
+        ku_scope_preds.append(DocumentVersion.status.notin_(_INELIGIBLE_VERSION_STATUSES))
+        if eligible_col is not None:
+            ku_scope_preds.append(eligible_col.is_(True))
+    checksum_rows = (
+        await session.execute(
+            select(KnowledgeUnit.id, KnowledgeUnit.checksum, KnowledgeUnit.project_id)
+            .join(DocumentVersion, DocumentVersion.id == KnowledgeUnit.document_version_id)
+            .where(*ku_scope_preds)
         )
-    )).all()
+    ).all()
     checksums = {uid: value for uid, value, _project in checksum_rows}
     projects_set = set(projects)
     active_rows = (await session.execute(select(
@@ -1680,6 +1804,32 @@ async def _get_or_build_scope_knowledge_index(
     if projects_set and norm_partitions and version_ids:
         edge_src_su = aliased(SearchUnit)
         edge_tgt_su = aliased(SearchUnit)
+        edge_src_dv = aliased(DocumentVersion)
+        edge_tgt_dv = aliased(DocumentVersion)
+        kg_edge_preds: list[Any] = [
+            KnowledgeGraphEdge.project_id.in_(projects_set),
+            KnowledgeGraphEdge.edge_type.in_(("CONTRADICTS", "SUPERSEDES")),
+            edge_src_su.document_version_id.in_(version_ids),
+            edge_tgt_su.document_version_id.in_(version_ids),
+            edge_src_su.security_partition_id.in_(norm_partitions),
+            edge_tgt_su.security_partition_id.in_(norm_partitions),
+            edge_src_dv.status != "REVOKED",
+            edge_tgt_dv.status != "REVOKED",
+        ]
+        if not include_ineligible:
+            kg_edge_preds.extend(
+                [
+                    edge_src_dv.status.notin_(_INELIGIBLE_VERSION_STATUSES),
+                    edge_tgt_dv.status.notin_(_INELIGIBLE_VERSION_STATUSES),
+                ]
+            )
+            if eligible_col is not None:
+                kg_edge_preds.extend(
+                    [
+                        edge_src_dv.knowledge_eligible.is_(True),
+                        edge_tgt_dv.knowledge_eligible.is_(True),
+                    ]
+                )
         kg_edge_ids = sorted(
             str(eid)
             for (eid,) in (
@@ -1687,14 +1837,9 @@ async def _get_or_build_scope_knowledge_index(
                     select(KnowledgeGraphEdge.id)
                     .join(edge_src_su, edge_src_su.id == KnowledgeGraphEdge.source_unit_id)
                     .join(edge_tgt_su, edge_tgt_su.id == KnowledgeGraphEdge.target_unit_id)
-                    .where(
-                        KnowledgeGraphEdge.project_id.in_(projects_set),
-                        KnowledgeGraphEdge.edge_type.in_(("CONTRADICTS", "SUPERSEDES")),
-                        edge_src_su.document_version_id.in_(version_ids),
-                        edge_tgt_su.document_version_id.in_(version_ids),
-                        edge_src_su.security_partition_id.in_(norm_partitions),
-                        edge_tgt_su.security_partition_id.in_(norm_partitions),
-                    )
+                    .join(edge_src_dv, edge_src_dv.id == edge_src_su.document_version_id)
+                    .join(edge_tgt_dv, edge_tgt_dv.id == edge_tgt_su.document_version_id)
+                    .where(*kg_edge_preds)
                 )
             ).all()
         )
@@ -1721,6 +1866,9 @@ async def _get_or_build_scope_knowledge_index(
         typed_link_ids,
         effective_overlay_fp,
         prop_v2_enabled,
+        principal_scope,
+        bool(include_ineligible),
+        revocation_epochs,
     )).encode()).hexdigest()
     cached = _SCOPE_KNOWLEDGE_INDEX_CACHE.get(digest)
     if cached is not None:
@@ -1745,11 +1893,9 @@ async def _get_or_build_scope_knowledge_index(
                 KnowledgeUnit.entity_index_json,
                 KnowledgeUnit.sparse_index_json,
                 KnowledgeUnit.text,
-            ).where(
-                KnowledgeUnit.document_version_id.in_(version_ids),
-                KnowledgeUnit.is_current.is_(True),
-                KnowledgeUnit.security_partition_id.in_(allowed_partitions),
             )
+            .join(DocumentVersion, DocumentVersion.id == KnowledgeUnit.document_version_id)
+            .where(*ku_scope_preds)
         )
     ).all()
 
@@ -1866,6 +2012,11 @@ async def _get_or_build_scope_knowledge_index(
         for e_norm in norm_ents:
             ent_exact_versions[e_norm].add(ver_id_str)
         if prop_v2_enabled:
+            resolved_auth_tier = (
+                int(ver.authority_tier)
+                if isinstance(ver.authority_tier, int) and not isinstance(ver.authority_tier, bool)
+                else 2
+            )
             prop_kus.append(
                 PropagationKU(
                     id=compact.id,
@@ -1877,7 +2028,7 @@ async def _get_or_build_scope_knowledge_index(
                     entities=raw_ents,
                     sparse_terms=tuple(sparse_pairs),
                     text_for_sparse=(str(ku_text or "") if not sparse_pairs else ""),
-                    authority_tier=int(ver.authority_tier or 4),
+                    authority_tier=resolved_auth_tier,
                     logical_source_id=str(ver.logical_source_id or ""),
                 )
             )
@@ -1913,11 +2064,17 @@ async def _get_or_build_scope_knowledge_index(
             edges_by_ku[k_id].sort(key=lambda item: (-item[1], item[0]))
 
     lineage_by_version_ordinal: dict[tuple[str, int], list[tuple[str, int, int, float, str]]] = defaultdict(list)
+    ver_meta_preds: list[Any] = [
+        DocumentVersion.id.in_(version_ids),
+        DocumentVersion.status != "REVOKED",
+    ]
+    if not include_ineligible:
+        ver_meta_preds.append(DocumentVersion.status.notin_(_INELIGIBLE_VERSION_STATUSES))
+        if eligible_col is not None:
+            ver_meta_preds.append(eligible_col.is_(True))
     ver_meta_rows = (
         await session.execute(
-            select(DocumentVersion.id, DocumentVersion.metadata_json).where(
-                DocumentVersion.id.in_(version_ids)
-            )
+            select(DocumentVersion.id, DocumentVersion.metadata_json).where(*ver_meta_preds)
         )
     ).all()
     raw_block_cands: list[tuple[str, str, str, str, str]] = []
@@ -2234,24 +2391,40 @@ async def _hydrate_versions_cached(
     version_ids: Sequence[str],
     current_versions: dict[str, _ReadyVersion],
     sources: list[SearchableSource],
+    *,
+    principal: VerifiedPrincipal | None = None,
+    include_ineligible: bool = False,
 ) -> dict[str, list[tuple[RetrievedSection, int, int]]]:
     """Hydrate SearchUnits for specific versions using bounded LRU cache — NEVER loads full scope graph."""
     bind_key = id(session.bind) if getattr(session, "bind", None) is not None else 0
     allowed_source_ids = tuple(sorted({str(source.id) for source in sources if getattr(source, "id", None)}))
+    principal_scope = _principal_cache_scope(principal)
+    project_ids = {
+        v.project_id
+        for v_id in version_ids
+        if (v := current_versions.get(v_id)) is not None and v.project_id
+    }
+    revocation_epochs = await capture_revocation_epoch_snapshot(project_ids)
     result: dict[str, list[tuple[RetrievedSection, int, int]]] = {}
     cache_miss_ids: list[str] = []
     cache_keys_by_vid: dict[str, tuple[Any, ...]] = {}
 
     for v_id in dict.fromkeys(version_ids):
         ver = current_versions.get(v_id)
-        if ver is None:
+        if ver is None or (not include_ineligible and ver.knowledge_eligible is not True):
             continue
         c_key = (
             bind_key,
             v_id,
             str(ver.search_manifest_checksum or ""),
+            ver.tenant_id,
+            ver.project_id,
             ver.source_id,
             ver.partition_id,
+            bool(ver.knowledge_eligible),
+            bool(include_ineligible),
+            revocation_epochs.get(ver.project_id, 0),
+            principal_scope,
             allowed_source_ids,
         )
         cache_keys_by_vid[v_id] = c_key
@@ -2265,8 +2438,21 @@ async def _hydrate_versions_cached(
     if not cache_miss_ids:
         return result
 
+    eligible_col = getattr(DocumentVersion, "knowledge_eligible", None)
     start_block = aliased(CanonicalBlock)
     end_block = aliased(CanonicalBlock)
+    su_where_preds: list[Any] = [
+        SearchUnit.document_version_id.in_(cache_miss_ids),
+        start_block.document_version_id == SearchUnit.document_version_id,
+        end_block.document_version_id == SearchUnit.document_version_id,
+        Document.source_id.in_(list(allowed_source_ids)),
+        Document.is_active.is_(True),
+        DocumentVersion.status != "REVOKED",
+    ]
+    if not include_ineligible:
+        su_where_preds.append(DocumentVersion.status.notin_(_INELIGIBLE_VERSION_STATUSES))
+        if eligible_col is not None:
+            su_where_preds.append(eligible_col.is_(True))
     su_rows = (
         await session.execute(
             select(
@@ -2284,13 +2470,7 @@ async def _hydrate_versions_cached(
             .join(Document, Document.id == DocumentVersion.document_id)
             .join(start_block, start_block.id == SearchUnit.block_from_id)
             .join(end_block, end_block.id == SearchUnit.block_to_id)
-            .where(
-                SearchUnit.document_version_id.in_(cache_miss_ids),
-                start_block.document_version_id == SearchUnit.document_version_id,
-                end_block.document_version_id == SearchUnit.document_version_id,
-                Document.source_id.in_(list(allowed_source_ids)),
-                Document.is_active.is_(True),
-            )
+            .where(*su_where_preds)
             .order_by(start_block.ordinal.asc(), end_block.ordinal.asc(), SearchUnit.id.asc())
         )
     ).all()
@@ -2394,9 +2574,15 @@ async def _ensure_versions_hydrated(
     version_ids: list[str],
     current_versions: dict[str, _ReadyVersion],
     sources: list[SearchableSource],
+    *,
+    principal: VerifiedPrincipal | None = None,
 ) -> None:
     unhydrated_version_ids = [
-        v_id for v_id in version_ids if v_id in current_versions and v_id not in k_index.hydrated_su_by_version
+        v_id
+        for v_id in version_ids
+        if v_id in current_versions
+        and current_versions[v_id].knowledge_eligible is True
+        and v_id not in k_index.hydrated_su_by_version
     ]
     if not unhydrated_version_ids:
         return
@@ -2405,6 +2591,7 @@ async def _ensure_versions_hydrated(
         unhydrated_version_ids,
         current_versions,
         sources,
+        principal=principal,
     )
     for v_id in unhydrated_version_ids:
         k_index.hydrated_su_by_version[v_id] = hydrated.get(v_id, [])
@@ -2424,6 +2611,7 @@ async def _hydrate_sibling_sections_for_top_versions(
     allowed_partitions: list[str] | None = None,
     reference_time: datetime | None = None,
     organization_id: str | None = None,
+    principal: VerifiedPrincipal | None = None,
 ) -> list[RetrievedSection]:
     """Hydrate sibling SearchUnits of top admitted documents directly without loading full scope graph."""
     if not sections or not current_versions:
@@ -2431,7 +2619,8 @@ async def _hydrate_sibling_sections_for_top_versions(
     top_version_scores: dict[str, float] = {}
     for sec in sections:
         v_id = str(sec.document_version_id or "")
-        if not v_id or v_id not in current_versions:
+        ver = current_versions.get(v_id)
+        if not v_id or ver is None or ver.knowledge_eligible is not True:
             continue
         if v_id not in top_version_scores:
             if len(top_version_scores) >= limit:
@@ -2450,6 +2639,7 @@ async def _hydrate_sibling_sections_for_top_versions(
                 list(top_version_scores),
                 current_versions,
                 sources,
+                principal=principal,
             )
             if index_holder is not None:
                 index_holder.append(
@@ -2535,9 +2725,17 @@ async def _expand_multi_hop_sections(
     temporal_mode: str = "current_effective",
     suppressed_stage1_losers: Sequence[Any] = (),
     force_v2_channels: bool = False,
+    explicit_multi_hop: bool | None = None,
+    query_entity_count: int = 0,
     propagation_trace_out: dict[str, Any] | None = None,
+    principal: VerifiedPrincipal | None = None,
 ) -> list[RetrievedSection]:
-    """Multi-Data Propagation Engine v2 (or v1 fallback) over ACL-scoped graphs, BM25 residual, and active supersessions."""
+    """Multi-Data Propagation Engine v2 (or v1 fallback) over ACL-scoped eligible graphs, BM25 residual, and active supersessions."""
+    current_versions = {
+        vid: ver
+        for vid, ver in current_versions.items()
+        if ver.knowledge_eligible is True
+    }
     if (not seed_sections and not suppressed_stage1_losers) or not current_versions:
         return []
     if (
@@ -2630,6 +2828,7 @@ async def _expand_multi_hop_sections(
                     overlay_fingerprint=overlay_fingerprint,
                     reference_time=reference_time,
                     organization_id=organization_id,
+                    principal=principal,
                 )
             for v_id, items in prior_hydrated.items():
                 if v_id not in k_index.hydrated_su_by_version:
@@ -2695,17 +2894,26 @@ async def _expand_multi_hop_sections(
                                 )
             seed_ku_ids = sorted(seed_ku_scores, key=lambda uid: (-seed_ku_scores[uid], uid))
             distinct_seed_docs = len({current_versions[v].document_id for v in seed_version_ids if v in current_versions})
+            eff_explicit_multi_hop = force_v2_channels if explicit_multi_hop is None else bool(explicit_multi_hop)
             gap = assess_coverage_gap(
                 query=query,
                 seed_texts=[s.content for s in ordered_seeds[:3]],
                 distinct_seed_docs=distinct_seed_docs,
                 requested_limit=limit,
                 bm25_index=prop_graph.bm25_index,
-                explicit_multi_hop=force_v2_channels,
+                explicit_multi_hop=eff_explicit_multi_hop,
                 coverage_gap_threshold=float(settings.search_propagation_coverage_gap_threshold),
+                temporal_mode=temporal_mode,
+                query_entity_count=query_entity_count,
             )
             eff_part_set = set(eff_partitions)
             channel_results: dict[str, list[PropagatedCandidate]] = {}
+            resolved_channel_weights = resolve_channel_weights()
+            soft_bipartite_min_gap = max(
+                0.0,
+                min(1.0, _get_setting_float("search_propagation_soft_bipartite_min_gap_ratio", 0.0)),
+            )
+            soft_bipartite_skipped_by_gap = False
 
             if seed_ku_ids and (gap.should_propagate or force_v2_channels):
                 # Channel 1 & 2: Directed Typed Graph (TypedEntityLink + Lineage)
@@ -2736,19 +2944,30 @@ async def _expand_multi_hop_sections(
                         channel_results["directed_typed"] = typed_cands
 
                 # Channel 5: Soft-Linked Bipartite CSR Forward Local Push PPR + PathRAG 2-Hop Flow
-                bp_cands = run_soft_bipartite_propagation(
-                    prop_graph,
-                    seed_ku_ids=seed_ku_ids,
-                    seed_version_ids=seed_version_ids,
-                    query=query,
-                    allowed_partitions=eff_part_set,
-                    alpha=float(settings.search_propagation_ppr_alpha),
-                    epsilon=float(settings.search_propagation_ppr_epsilon),
-                    limit=max(limit, 10),
-                    seed_scores=seed_ku_scores,
+                should_run_soft_bipartite = (
+                    resolved_channel_weights.get("soft_bipartite", 0.0) > 0.0
+                    and (
+                        soft_bipartite_min_gap <= 0.0
+                        or gap.uncovered_idf_ratio >= soft_bipartite_min_gap
+                        or bool(gap.propagation_intents)
+                    )
                 )
-                if bp_cands:
-                    channel_results["soft_bipartite"] = bp_cands
+                if should_run_soft_bipartite:
+                    bp_cands = run_soft_bipartite_propagation(
+                        prop_graph,
+                        seed_ku_ids=seed_ku_ids,
+                        seed_version_ids=seed_version_ids,
+                        query=query,
+                        allowed_partitions=eff_part_set,
+                        alpha=float(settings.search_propagation_ppr_alpha),
+                        epsilon=float(settings.search_propagation_ppr_epsilon),
+                        limit=max(limit, 10),
+                        seed_scores=seed_ku_scores,
+                    )
+                    if bp_cands:
+                        channel_results["soft_bipartite"] = bp_cands
+                elif resolved_channel_weights.get("soft_bipartite", 0.0) > 0.0:
+                    soft_bipartite_skipped_by_gap = True
 
                 # Channel 6A: Zero-API In-Memory BM25 Residual Bridge (with strict OOD / Abstention floor)
                 bm25_cands = run_bm25_residual_propagation(
@@ -2770,13 +2989,19 @@ async def _expand_multi_hop_sections(
                 hop1_max_df = max(1, int(settings.search_propagation_artifact_hop1_max_df))
                 hop2_max_df = max(1, int(settings.search_propagation_artifact_hop2_max_df))
                 for art_code, a_score in seed_artifact_codes.items():
-                    target_vers = k_index.ent_exact_versions.get(art_code, set()) - seed_version_ids
+                    target_vers = {
+                        vid
+                        for vid in (k_index.ent_exact_versions.get(art_code, set()) - seed_version_ids)
+                        if vid in current_versions and current_versions[vid].knowledge_eligible is True
+                    }
                     if 1 <= len(target_vers) <= hop1_max_df:
                         hop1_art_versions.update(target_vers)
                         for v_id in target_vers:
+                            ver_meta = current_versions.get(v_id)
+                            if ver_meta is None or ver_meta.knowledge_eligible is not True:
+                                continue
                             for ku in k_index.ku_by_version.get(v_id, ()):
                                 if art_code in ku.entities_norm or art_code in ku.sec_path_norm:
-                                    ver_meta = current_versions.get(v_id)
                                     art_cands.append(
                                         PropagatedCandidate(
                                             ku_id=ku.id,
@@ -2793,15 +3018,28 @@ async def _expand_multi_hop_sections(
                 # 2nd hop from hop-1 artifact docs
                 if hop1_art_versions:
                     for v_id in hop1_art_versions:
+                        if v_id not in current_versions or current_versions[v_id].knowledge_eligible is not True:
+                            continue
                         for ku in k_index.ku_by_version.get(v_id, ()):
                             for ent_norm in ku.entities_norm:
                                 if _ARTIFACT_CODE_RE.fullmatch(ent_norm) and ent_norm not in seed_artifact_codes:
-                                    t2_vers = k_index.ent_exact_versions.get(ent_norm, set()) - seed_version_ids - {v_id}
+                                    t2_vers = {
+                                        vid
+                                        for vid in (
+                                            k_index.ent_exact_versions.get(ent_norm, set())
+                                            - seed_version_ids
+                                            - {v_id}
+                                        )
+                                        if vid in current_versions
+                                        and current_versions[vid].knowledge_eligible is True
+                                    }
                                     if 1 <= len(t2_vers) <= hop2_max_df:
                                         for v2 in t2_vers:
+                                            ver2 = current_versions.get(v2)
+                                            if ver2 is None or ver2.knowledge_eligible is not True:
+                                                continue
                                             for ku2 in k_index.ku_by_version.get(v2, ()):
                                                 if ent_norm in ku2.entities_norm or ent_norm in ku2.sec_path_norm:
-                                                    ver2 = current_versions.get(v2)
                                                     art_cands.append(
                                                         PropagatedCandidate(
                                                             ku_id=ku2.id,
@@ -2821,14 +3059,24 @@ async def _expand_multi_hop_sections(
             fused_v2 = fuse_propagated_channels(
                 channel_results,
                 seed_version_ids=seed_version_ids,
+                channel_weights=resolved_channel_weights,
                 limit=max(limit * 2, 12),
             )
+            anchor_cap = max(
+                0.50,
+                min(0.95, _get_setting_float("search_propagation_soft_bipartite_anchor_cap", 0.76)),
+            )
+            soft_floor = min(anchor_cap, max(0.50, float(settings.search_multihop_admission_ratio)))
+            standalone_soft_capped_count = 0
             for cand in fused_v2:
-                calibrated = (
-                    top_anchor_score * (0.82 + 0.12 * cand.score)
-                    if (cand.is_strong_bridge or cand.score >= 0.70)
-                    else top_anchor_score * (0.74 + 0.08 * cand.score)
-                )
+                is_standalone_soft = cand.channel == "soft_bipartite" and not cand.is_strong_bridge
+                if is_standalone_soft:
+                    calibrated = top_anchor_score * (soft_floor + (anchor_cap - soft_floor) * cand.score)
+                    standalone_soft_capped_count += 1
+                elif cand.is_strong_bridge or cand.score >= 0.70:
+                    calibrated = top_anchor_score * (0.82 + 0.12 * cand.score)
+                else:
+                    calibrated = top_anchor_score * (0.74 + 0.08 * cand.score)
                 valid_neighbors[cand.document_version_id].append((cand.ordinal, calibrated))
                 meta_by_ver_ord[(cand.document_version_id, cand.ordinal)] = (
                     cand.evidence_role,
@@ -2839,9 +3087,16 @@ async def _expand_multi_hop_sections(
                 propagation_trace_out.update(
                     {
                         "engine": "v2",
+                        "retrieval_path": gap.retrieval_path,
                         "triggered_reason": gap.trigger_reason,
                         "coverage_gap_ratio": gap.uncovered_idf_ratio,
+                        "coverage_ratio": gap.coverage_ratio,
+                        "complexity_signals": list(gap.complexity_signals),
                         "intents": sorted(gap.propagation_intents),
+                        "channel_weights": resolved_channel_weights,
+                        "soft_bipartite_anchor_cap": anchor_cap,
+                        "soft_bipartite_skipped_by_gap": soft_bipartite_skipped_by_gap,
+                        "standalone_soft_capped_count": standalone_soft_capped_count,
                         "channels_used": sorted(channel_results),
                         "candidates_by_channel": {k: len(v) for k, v in channel_results.items()},
                         "fused_candidates": len(fused_v2),
@@ -3109,7 +3364,11 @@ async def _expand_multi_hop_sections(
         if not valid_neighbors and not promoted_winner_specs:
             return []
 
-        neighbor_version_ids = sorted(set(valid_neighbors) | set(promoted_winner_specs))
+        neighbor_version_ids = sorted(
+            vid
+            for vid in (set(valid_neighbors) | set(promoted_winner_specs))
+            if vid in current_versions and current_versions[vid].knowledge_eligible is True
+        )
         if any(v not in k_index.hydrated_su_by_version for v in neighbor_version_ids):
             async with SessionLocal() as session:
                 await _ensure_versions_hydrated(
@@ -3118,6 +3377,7 @@ async def _expand_multi_hop_sections(
                     neighbor_version_ids,
                     current_versions,
                     sources,
+                    principal=principal,
                 )
 
         from sag_api.services.retrieval_service import _is_superseded_section
@@ -3808,6 +4068,10 @@ async def _retrieve_search_unit_sections(
                     or hit.payload.get("tenant_id") != group.tenant_id
                     or hit.payload.get("security_partition_id") != group.partition_id
                     or hit.payload.get("document_version_id") not in group.versions
+                    or (
+                        "knowledge_eligible" in hit.payload
+                        and hit.payload.get("knowledge_eligible") is not True
+                    )
                 ):
                     continue
                 key = (group.project_id, group.source.id, group.tenant_id, group.partition_id, unit_id)
@@ -3935,6 +4199,17 @@ async def _retrieve_search_unit_sections(
                 )
                 start_block = aliased(CanonicalBlock)
                 end_block = aliased(CanonicalBlock)
+                eligible_col = getattr(DocumentVersion, "knowledge_eligible", None)
+                hydrate_preds: list[Any] = [
+                    SearchUnit.id.in_(candidate_unit_ids),
+                    start_block.document_version_id == SearchUnit.document_version_id,
+                    end_block.document_version_id == SearchUnit.document_version_id,
+                    Document.source_id.in_([source.id for source in sources]),
+                    Document.is_active.is_(True),
+                    DocumentVersion.status.notin_(_INELIGIBLE_VERSION_STATUSES),
+                ]
+                if eligible_col is not None:
+                    hydrate_preds.append(eligible_col.is_(True))
                 rows = (
                     await session.execute(
                         select(
@@ -3952,13 +4227,7 @@ async def _retrieve_search_unit_sections(
                         .join(Document, Document.id == DocumentVersion.document_id)
                         .join(start_block, start_block.id == SearchUnit.block_from_id)
                         .join(end_block, end_block.id == SearchUnit.block_to_id)
-                        .where(
-                            SearchUnit.id.in_(candidate_unit_ids),
-                            start_block.document_version_id == SearchUnit.document_version_id,
-                            end_block.document_version_id == SearchUnit.document_version_id,
-                            Document.source_id.in_([source.id for source in sources]),
-                            Document.is_active.is_(True),
-                        )
+                        .where(*hydrate_preds)
                     )
                 ).all()
     except SQLAlchemyError as error:
@@ -4075,6 +4344,10 @@ async def _retrieve_search_unit_sections(
             or payload.get("tenant_id") != locator["tenant_id"]
             or payload.get("security_partition_id") != locator["security_partition_id"]
             or payload.get("content_hash") != unit.content_hash
+            or (
+                "knowledge_eligible" in payload
+                and payload.get("knowledge_eligible") is not True
+            )
         ):
             continue
         content = payload.get("content")
@@ -4099,6 +4372,10 @@ async def _retrieve_search_unit_sections(
                 and variant_payload.get("tenant_id") == locator["tenant_id"]
                 and variant_payload.get("security_partition_id") == locator["security_partition_id"]
                 and variant_payload.get("content_hash") == unit.content_hash
+                and not (
+                    "knowledge_eligible" in variant_payload
+                    and variant_payload.get("knowledge_eligible") is not True
+                )
                 and isinstance(variant_content, str)
                 and hashlib.sha256(variant_content.encode("utf-8")).hexdigest() == unit.content_hash
             ):
@@ -4326,6 +4603,7 @@ async def _retrieve_search_unit_sections(
                 allowed_partitions=principal_partitions,
                 reference_time=reference_time,
                 organization_id=principal.organization_id,
+                principal=principal,
             )
             if not is_multi_hop_query and requested_limit > 1 and fused.sections and per_doc_limit != 1
             else []
@@ -4449,13 +4727,18 @@ async def _retrieve_search_unit_sections(
                     requested_limit=requested_limit,
                     explicit_multi_hop=False,
                     coverage_gap_threshold=float(settings.search_propagation_coverage_gap_threshold),
+                    temporal_mode=effective_temporal_mode,
+                    query_entity_count=len(strategy_plan.retrieval_plan.entities),
                 )
                 adaptive_v2_trigger = quick_gap.should_propagate
                 if not adaptive_v2_trigger:
                     propagation_v2_trace = {
                         "engine": "v2",
-                        "triggered_reason": "coverage_sufficient",
+                        "retrieval_path": quick_gap.retrieval_path,
+                        "triggered_reason": quick_gap.trigger_reason if quick_gap.trigger_reason != "none" else "coverage_sufficient",
                         "coverage_gap_ratio": quick_gap.uncovered_idf_ratio,
+                        "coverage_ratio": quick_gap.coverage_ratio,
+                        "complexity_signals": list(quick_gap.complexity_signals),
                         "winner_promotions": 0,
                     }
             else:
@@ -4532,7 +4815,10 @@ async def _retrieve_search_unit_sections(
                 temporal_mode=effective_temporal_mode,
                 suppressed_stage1_losers=suppressed_stage1_losers if not include_unit_superseded else (),
                 force_v2_channels=run_v2_full,
+                explicit_multi_hop=is_multi_hop_mode,
+                query_entity_count=len(effective_plan.retrieval_plan.entities),
                 propagation_trace_out=propagation_v2_trace,
+                principal=principal,
             )
             t_graph_expansion_ms = round((time.perf_counter() - t_graph_start) * 1000, 2)
             if expanded_sections:
@@ -4597,6 +4883,20 @@ async def _retrieve_search_unit_sections(
                 # Protect strong Stage-1 verified docs (>= seed_dense_floor) from eviction by speculative bridges.
                 if settings.search_propagation_v2_enabled and len(strong_stage1_scores) >= 2:
                     unconfirmed_cap = min(unconfirmed_cap, max(0.05, strong_stage1_scores[1] - 0.005))
+                soft_anchor_cap_cfg = max(
+                    0.50,
+                    min(0.95, _get_setting_float("search_propagation_soft_bipartite_anchor_cap", 0.76)),
+                )
+                soft_protect_top_n = max(
+                    1,
+                    min(5, _get_setting_int("search_propagation_soft_bipartite_protect_top_n", 2)),
+                )
+                soft_unconfirmed_cap = unconfirmed_cap
+                if settings.search_propagation_v2_enabled and len(strong_stage1_scores) >= soft_protect_top_n:
+                    soft_unconfirmed_cap = min(
+                        soft_unconfirmed_cap,
+                        max(0.05, strong_stage1_scores[soft_protect_top_n - 1] - 0.005),
+                    )
                 min_admit_ratio = (
                     float(settings.search_multihop_admission_ratio)
                     if settings.search_propagation_v2_enabled
@@ -4608,13 +4908,30 @@ async def _retrieve_search_unit_sections(
                     s_id = str(s.search_unit_id or s.chunk_id or "")
                     if s_id in seen_exp_ids:
                         continue
+                    s_score = float(s.score or 0.0)
                     if s.evidence_role == "AUTHORITY_OVERRIDE":
                         authority_expanded.append(
-                            s.model_copy(update={"score": round(max(unconfirmed_cap, float(s.score or 0.0)), 6)})
+                            s.model_copy(update={"score": round(max(unconfirmed_cap, s_score), 6)})
                         )
-                    elif float(s.score or 0.0) >= min_admit_ratio * top_seed_score:
+                    elif s_score >= min_admit_ratio * top_seed_score:
+                        # Apply tighter top-N anchor protection to standalone capped soft_bipartite bridges
+                        # without demoting high-precision artifact_2hop/directed_typed bridges.
+                        is_capped_soft = (
+                            settings.search_propagation_v2_enabled
+                            and s.evidence_role == "ENTITY_BRIDGE"
+                            and s_score <= (soft_anchor_cap_cfg + 1e-4) * top_seed_score
+                            and not any(
+                                str(tr).startswith(("artifact_code:", "artifact_2hop:"))
+                                for tr in (s.propagation_trace or ())
+                            )
+                        )
+                        eff_cap = (
+                            max(min_admit_ratio * top_seed_score, min(soft_unconfirmed_cap, soft_anchor_cap_cfg * top_seed_score))
+                            if is_capped_soft
+                            else unconfirmed_cap
+                        )
                         bridge_expanded.append(
-                            s.model_copy(update={"score": round(min(unconfirmed_cap, float(s.score or 0.0)), 6)})
+                            s.model_copy(update={"score": round(min(eff_cap, s_score), 6)})
                         )
                 if settings.search_propagation_v2_enabled:
                     max_bridges_cfg = max(1, int(settings.search_propagation_max_new_bridges))
@@ -4738,6 +5055,7 @@ async def _retrieve_search_unit_sections(
                             missing_vids,
                             current_versions,
                             sources,
+                            principal=principal,
                         )
                     qdrant_client = await engine_manager.get_search_unit_qdrant_client()
                     verify_store = SearchUnitQdrantStore(qdrant_client)
@@ -4782,6 +5100,10 @@ async def _retrieve_search_unit_sections(
                                 or p_load.get("tenant_id") != ver.tenant_id
                                 or p_load.get("security_partition_id") != ver.partition_id
                                 or p_load.get("content_hash") != candidate_section.content_hash
+                                or (
+                                    "knowledge_eligible" in p_load
+                                    and p_load.get("knowledge_eligible") is not True
+                                )
                             ):
                                 continue
                             chosen_section = candidate_section
@@ -4958,6 +5280,27 @@ async def _get_search_unit_citation_checked(
     start_block = aliased(CanonicalBlock)
     end_block = aliased(CanonicalBlock)
     partition_expression = DocumentVersion.metadata_json["security_partition_id"].as_string()
+    eligible_col = getattr(DocumentVersion, "knowledge_eligible", None)
+    citation_preds: list[Any] = [
+        SearchUnit.id == search_unit_id,
+        Document.source_id == source.id,
+        Document.project_id.in_(principal.allowed_project_ids),
+        Document.tenant_id == principal.tenant_id,
+        SourceProjectMapping.project_id == Document.project_id,
+        SourceProjectMapping.organization_id == principal.organization_id,
+        SourceProjectMapping.state == "CONFIRMED",
+        Document.is_active.is_(True),
+        Document.status.notin_([DocumentStatus.DELETING, DocumentStatus.DELETE_FAILED]),
+        DocumentVersion.status.notin_(_INELIGIBLE_VERSION_STATUSES),
+        DocumentVersion.search_status.in_(("READY", "SEARCH_READY")),
+        DocumentVersion.search_ready_at.is_not(None),
+        SearchUnit.security_partition_id.in_(principal.allowed_partition_ids),
+        SearchUnit.security_partition_id == partition_expression,
+        start_block.document_version_id == SearchUnit.document_version_id,
+        end_block.document_version_id == SearchUnit.document_version_id,
+    ]
+    if eligible_col is not None:
+        citation_preds.append(eligible_col.is_(True))
     row = (
         await session.execute(
             select(
@@ -4980,23 +5323,7 @@ async def _get_search_unit_citation_checked(
             .join(start_block, start_block.id == SearchUnit.block_from_id)
             .join(end_block, end_block.id == SearchUnit.block_to_id)
             .join(SourceProjectMapping, SourceProjectMapping.source_id == Document.source_id)
-            .where(
-                SearchUnit.id == search_unit_id,
-                Document.source_id == source.id,
-                Document.project_id.in_(principal.allowed_project_ids),
-                Document.tenant_id == principal.tenant_id,
-                SourceProjectMapping.project_id == Document.project_id,
-                SourceProjectMapping.organization_id == principal.organization_id,
-                SourceProjectMapping.state == "CONFIRMED",
-                Document.is_active.is_(True),
-                Document.status.notin_([DocumentStatus.DELETING, DocumentStatus.DELETE_FAILED]),
-                DocumentVersion.search_status.in_(("READY", "SEARCH_READY")),
-                DocumentVersion.search_ready_at.is_not(None),
-                SearchUnit.security_partition_id.in_(principal.allowed_partition_ids),
-                SearchUnit.security_partition_id == partition_expression,
-                start_block.document_version_id == SearchUnit.document_version_id,
-                end_block.document_version_id == SearchUnit.document_version_id,
-            )
+            .where(*citation_preds)
             .limit(1)
         )
     ).first()
@@ -5082,6 +5409,10 @@ async def _get_search_unit_citation_checked(
         or payload.get("tenant_id") != tenant_id
         or payload.get("security_partition_id") != unit.security_partition_id
         or payload.get("content_hash") != unit.content_hash
+        or (
+            "knowledge_eligible" in payload
+            and payload.get("knowledge_eligible") is not True
+        )
         or not isinstance(content, str)
         or not content.strip()
         or hashlib.sha256(content.encode("utf-8")).hexdigest() != unit.content_hash
