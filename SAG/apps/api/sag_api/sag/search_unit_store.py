@@ -97,19 +97,27 @@ def build_search_filter(
     tree_version: str | None = None,
     routing_slot: str | None = None,
     membership_node_ids: list[str] | None = None,
+    include_ineligible: bool = False,
 ) -> dict[str, Any]:
-    """Build exact ACL filters plus an optional version-pinned tree membership."""
+    """Build exact ACL + knowledge-eligibility filters plus optional version-pinned tree membership.
+
+    By default (``include_ineligible=False``), injects a mandatory Pre-ANN Qdrant ``must``
+    predicate ``{"key": "knowledge_eligible", "match": {"value": True}}`` which fails closed
+    on both ``knowledge_eligible=False`` and legacy points missing the ``knowledge_eligible``
+    payload key. Never expose ``include_ineligible`` to untrusted query parameters.
+    """
     versions = sorted(set(document_version_ids))
     if not project_id.strip() or not tenant_id.strip() or not partition_id.strip() or not versions:
         raise ValueError("A complete authorized SearchUnit scope is required")
-    filter_body: dict[str, Any] = {
-        "must": [
-            {"key": "project_id", "match": {"value": project_id}},
-            {"key": "tenant_id", "match": {"value": tenant_id}},
-            {"key": "security_partition_id", "match": {"value": partition_id}},
-            {"key": "document_version_id", "match": {"any": versions}},
-        ]
-    }
+    must_clauses: list[dict[str, Any]] = [
+        {"key": "project_id", "match": {"value": project_id}},
+        {"key": "tenant_id", "match": {"value": tenant_id}},
+        {"key": "security_partition_id", "match": {"value": partition_id}},
+        {"key": "document_version_id", "match": {"any": versions}},
+    ]
+    if not include_ineligible:
+        must_clauses.append({"key": "knowledge_eligible", "match": {"value": True}})
+    filter_body: dict[str, Any] = {"must": must_clauses}
     has_tree_scope = tree_version is not None or routing_slot is not None or membership_node_ids is not None
     if has_tree_scope:
         nodes = sorted({node.strip() for node in membership_node_ids or [] if node.strip()})

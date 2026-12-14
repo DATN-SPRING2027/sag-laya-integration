@@ -19,6 +19,7 @@ from fastapi import (
     UploadFile,
     status,
 )
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sag_api.core.config import settings
@@ -41,7 +42,7 @@ from sag_api.core.principal_assertion import (
     require_project_read_principal,
 )
 from sag_api.core.text_utils import normalize_text
-from sag_api.db.models import Document, User
+from sag_api.db.models import Document, DocumentVersion, User
 from sag_api.enums import DocumentStatus, normalize_authority_tier, normalize_scope_tags
 from sag_api.jobs import JobQueue
 from sag_api.parsing.text import (
@@ -83,6 +84,7 @@ from sag_api.services.document_service import (
     resume_document,
     revoke_project_document,
 )
+from sag_api.services.revocation_guard import bump_revocation_epoch
 from sag_api.services.source_operation_service import source_document_mutation
 from sag_api.services.source_service import (
     get_authorized_source,
@@ -308,6 +310,52 @@ def _parse_scope_tags_form(raw: str | None) -> list[str] | None:
     return normalized or None
 
 
+def _parse_knowledge_eligible_form(raw: str | None) -> bool | None:
+    """Strict fail-closed parser for optional multipart ``knowledge_eligible`` flag."""
+    if raw is None:
+        return None
+    stripped = raw.strip().casefold()
+    if not stripped:
+        return None
+    if stripped in {"true", "1", "yes"}:
+        return True
+    if stripped in {"false", "0", "no"}:
+        return False
+    raise ValidationError(
+        "knowledge_eligible must be a boolean ('true' or 'false')",
+        layer=ErrorLayer.CLIENT,
+        stage=ErrorStage.UPLOAD,
+    )
+
+
+async def _load_doc_revocation_scope(
+    session: AsyncSession,
+    *,
+    document_id: str | None,
+    fallback_project_id: str | None = None,
+) -> tuple[str | None, list[str]]:
+    """Best-effort lookup of (project_id, version_ids) for distributed revocation epoch bumps."""
+    doc_id = (document_id or "").strip()
+    project_id = (fallback_project_id or "").strip() or None
+    if not doc_id:
+        return project_id, []
+    try:
+        if not project_id:
+            doc_proj = await session.scalar(
+                select(Document.project_id).where(Document.id == doc_id).limit(1)
+            )
+            project_id = str(doc_proj).strip() if doc_proj else None
+        ver_rows = (
+            await session.scalars(
+                select(DocumentVersion.id).where(DocumentVersion.document_id == doc_id)
+            )
+        ).all()
+        version_ids = [str(v) for v in ver_rows if v]
+        return project_id, version_ids
+    except Exception:  # noqa: BLE001 - never block mutation response on lookup helper
+        return project_id, []
+
+
 def _patch_metadata_kwargs(payload: DocumentMetadataPatchRequest) -> dict[str, object]:
     kwargs: dict[str, object] = {}
     if "authority_tier" in payload.model_fields_set:
@@ -316,6 +364,8 @@ def _patch_metadata_kwargs(payload: DocumentMetadataPatchRequest) -> dict[str, o
         kwargs["effective_from"] = payload.effective_from
     if "scope_tags" in payload.model_fields_set:
         kwargs["scope_tags"] = payload.scope_tags
+    if "knowledge_eligible" in payload.model_fields_set:
+        kwargs["knowledge_eligible"] = payload.knowledge_eligible
     return kwargs
 
 
@@ -506,6 +556,7 @@ async def upload(
     authority_tier: str | None = Form(None),
     effective_from: str | None = Form(None),
     scope_tags: str | None = Form(None),
+    knowledge_eligible: str | None = Form(None),
     idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
     x_continuum_security_partition: str | None = Header(None, alias="X-Continuum-Security-Partition"),
     _user: User = Depends(get_current_user_or_connector),
@@ -517,6 +568,7 @@ async def upload(
     parsed_authority_tier = _parse_authority_tier_form(authority_tier)
     parsed_effective_from = _parse_effective_from_form(effective_from)
     parsed_scope_tags = _parse_scope_tags_form(scope_tags)
+    parsed_knowledge_eligible = _parse_knowledge_eligible_form(knowledge_eligible)
     folder_import_header = request.headers.get("X-SAG-Folder-Import-Id") if request else None
     filename = _upload_filename(file.filename)
     request_id = getattr(request.state, "request_id", None) if request else None
@@ -580,6 +632,7 @@ async def upload(
                 authority_tier=parsed_authority_tier,
                 effective_from=parsed_effective_from,
                 scope_tags=parsed_scope_tags,
+                knowledge_eligible=parsed_knowledge_eligible,
                 job_queue=job_queue,
                 source_id=source.id,
                 engine_manager=engine_manager,
@@ -707,12 +760,20 @@ async def patch_source_document_metadata(
             version_no=payload.version_no,
             **_patch_metadata_kwargs(payload),
         )
-    return await finalize_document_version_metadata_sync(
+    result = await finalize_document_version_metadata_sync(
         session,
         prepared,
         engine_manager=engine_manager,
         job_queue=job_queue,
     )
+    if getattr(prepared.target_ver, "knowledge_eligible", True) is False:
+        await bump_revocation_epoch(
+            project_id,
+            version_ids=[str(prepared.target_ver.id)],
+            document_id=doc.id,
+            reason="document_metadata_ineligible",
+        )
+    return result
 
 
 @router.get("/{document_id}", response_model=DocumentOut)
@@ -885,7 +946,17 @@ async def pause(
     # source lease. Requiring a second lease here would make cooperative pause
     # impossible; the worker observes this flag before its next chunk.
     source = await get_source(session, source_id)
+    doc_project_id, doc_version_ids = await _load_doc_revocation_scope(
+        session, document_id=document_id
+    )
     job = await pause_document(session, source, document_id)
+    if doc_project_id:
+        await bump_revocation_epoch(
+            doc_project_id,
+            version_ids=doc_version_ids,
+            document_id=document_id,
+            reason="document_paused",
+        )
     return JobOut.model_validate(job)
 
 
@@ -913,11 +984,21 @@ async def delete_(
 ) -> Ok:
     async with source_document_mutation(SessionLocal, source_id, "document-delete"):
         source = await get_source(session, source_id)
+        doc_project_id, doc_version_ids = await _load_doc_revocation_scope(
+            session, document_id=document_id
+        )
         await delete_document(
             session,
             source,
             document_id,
             job_queue=job_queue,
+        )
+    if doc_project_id:
+        await bump_revocation_epoch(
+            doc_project_id,
+            version_ids=doc_version_ids,
+            document_id=document_id,
+            reason="document_deleted",
         )
     return Ok(detail="Document deleted")
 
@@ -964,6 +1045,7 @@ async def upload_document_version(
     authority_tier: str | None = Form(None),
     effective_from: str | None = Form(None),
     scope_tags: str | None = Form(None),
+    knowledge_eligible: str | None = Form(None),
     typed_links: str | None = Form(None),
     idempotency_key: str = Header(..., alias="Idempotency-Key"),
     x_continuum_user_id: str | None = Header(None, alias="X-Continuum-User-Id"),
@@ -1008,6 +1090,7 @@ async def upload_document_version(
     parsed_authority_tier = _parse_authority_tier_form(authority_tier)
     parsed_effective_from = _parse_effective_from_form(effective_from)
     parsed_scope_tags = _parse_scope_tags_form(scope_tags)
+    parsed_knowledge_eligible = _parse_knowledge_eligible_form(knowledge_eligible)
     parsed_typed_links = (
         _parse_typed_links_form(typed_links)
         if typed_links is not None and typed_links.strip()
@@ -1040,6 +1123,7 @@ async def upload_document_version(
         authority_tier=parsed_authority_tier,
         effective_from=parsed_effective_from,
         scope_tags=parsed_scope_tags,
+        knowledge_eligible=parsed_knowledge_eligible,
         typed_links=parsed_typed_links,
         job_queue=job_queue,
         engine_manager=engine_manager,
@@ -1157,6 +1241,17 @@ async def revoke_project_document_endpoint(
                 )
         except NotFoundError:
             pass
+    _, revoked_version_ids = await _load_doc_revocation_scope(
+        session,
+        document_id=revoke_result.document_id or payload.document_id,
+        fallback_project_id=project_id,
+    )
+    await bump_revocation_epoch(
+        project_id,
+        version_ids=revoked_version_ids,
+        document_id=revoke_result.document_id or payload.document_id,
+        reason=payload.reason or "document_revoked",
+    )
     return revoke_result
 
 
@@ -1209,7 +1304,16 @@ async def pause_project_document_endpoint(
     doc, source = await _resolve_project_document_with_source(
         session, principal=principal, project_id=project_id, document_id=document_id
     )
+    _, doc_version_ids = await _load_doc_revocation_scope(
+        session, document_id=doc.id, fallback_project_id=project_id
+    )
     job = await pause_document(session, source, doc.id)
+    await bump_revocation_epoch(
+        project_id,
+        version_ids=doc_version_ids,
+        document_id=doc.id,
+        reason="document_paused",
+    )
     return JobOut.model_validate(job)
 
 
@@ -1331,9 +1435,17 @@ async def patch_project_document_metadata(
             version_no=payload.version_no,
             **_patch_metadata_kwargs(payload),
         )
-    return await finalize_document_version_metadata_sync(
+    result = await finalize_document_version_metadata_sync(
         session,
         prepared,
         engine_manager=engine_manager,
         job_queue=job_queue,
     )
+    if getattr(prepared.target_ver, "knowledge_eligible", True) is False:
+        await bump_revocation_epoch(
+            project_id,
+            version_ids=[str(prepared.target_ver.id)],
+            document_id=doc.id,
+            reason="document_metadata_ineligible",
+        )
+    return result

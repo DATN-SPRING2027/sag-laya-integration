@@ -184,6 +184,7 @@ class SearchResponse(BaseModel):
         "context_budget",
         "insufficient_evidence",
         "unsupported_claim",
+        "source_revoked_in_flight",
     ] | None = None
     degraded: bool = False
     degraded_reason: str | None = None

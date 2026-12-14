@@ -280,6 +280,14 @@ class Settings(BaseSettings):
         "buffered_with_progress", "progressive_then_verify"
     ] = "progressive_then_verify"
     cognitive_deterministic_audit_gate_enabled: bool = True
+    # W35-06: Windowed sentence-aligned deterministic Fast-Pass parameters
+    # (instant rollback via SAG_COGNITIVE_DETERMINISTIC_AUDIT_GATE_ENABLED=false).
+    claim_fast_pass_max_citations_per_clause: int = Field(default=3, ge=1, le=5)
+    claim_fast_pass_min_overlap: float = Field(default=0.48, ge=0.20, le=0.95)
+    claim_fast_pass_min_predicate_tail_overlap: float = Field(default=0.35, ge=0.10, le=0.95)
+    # W35-07: Search deterministic span-overlap citation attachment & prompt version rollback flags.
+    search_citation_repair_enabled: bool = True
+    search_synthesis_prompt_version: Literal["v1", "v2"] = "v2"
 
     # ── Operational CodeMode Plane (pydantic-monty + local MsgPack IPC) ────
     operational_plane_enabled: bool = False
@@ -373,6 +381,20 @@ class Settings(BaseSettings):
     search_propagation_artifact_hop2_max_df: int = Field(default=6, ge=1, le=200)
     search_propagation_max_new_bridges: int = Field(default=5, ge=1, le=20)
     search_propagation_hub_min_df: int = Field(default=8, ge=2, le=200)
+    # W35-04 MDP v2 channel weights, authority damping, standalone soft_bipartite cap & adaptive fast-path toggle
+    search_propagation_directed_typed_weight: float = Field(default=1.20, ge=0.0, le=5.0)
+    search_propagation_soft_bipartite_weight: float = Field(default=0.40, ge=0.0, le=5.0)
+    search_propagation_bm25_residual_weight: float = Field(default=0.85, ge=0.0, le=5.0)
+    search_propagation_artifact_2hop_weight: float = Field(default=1.15, ge=0.0, le=5.0)
+    search_propagation_soft_bipartite_tier3_damping: float = Field(default=0.90, ge=0.05, le=1.0)
+    search_propagation_soft_bipartite_tier4_damping: float = Field(default=0.55, ge=0.05, le=1.0)
+    search_propagation_soft_bipartite_strict_strong_bridge: bool = True
+    search_propagation_soft_bipartite_strong_bridge_max_df: int = Field(default=4, ge=1, le=50)
+    search_propagation_soft_bipartite_strong_bridge_min_distinct: int = Field(default=2, ge=1, le=10)
+    search_propagation_soft_bipartite_anchor_cap: float = Field(default=0.76, ge=0.50, le=0.95)
+    search_propagation_soft_bipartite_protect_top_n: int = Field(default=2, ge=1, le=5)
+    search_propagation_soft_bipartite_min_gap_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+    search_propagation_adaptive_fast_path_enabled: bool = False
     # Semantic DP chunking cosine cohesion floors (S06-014)
     search_dp_tau: float = Field(default=0.62, ge=0.0, le=1.0)
     search_dp_min_adj: float = Field(default=0.52, ge=0.0, le=1.0)
@@ -407,9 +429,15 @@ class Settings(BaseSettings):
     conflict_scoped_exception_min_cosine: float | None = Field(default=None, ge=0.0, le=1.0)
     conflict_auto_supersede_min_confidence: float = Field(default=0.85, ge=0.5, le=1.0)
     conflict_max_pairs_per_version: int = Field(default=50, ge=1, le=500)
-    conflict_classifier_batch_size: int = Field(default=8, ge=1, le=20)
-    conflict_classifier_timeout_seconds: float = Field(default=20.0, ge=2.0, le=120.0)
-    conflict_classifier_max_text_chars: int = Field(default=1500, ge=200, le=10_000)
+    # W35-05: Smaller prompt batches (3 pairs × 900 chars) + 45s timeout + single-pair split retry
+    # eliminate live LLM classifier timeout floods without disabling conflict resolution.
+    conflict_classifier_batch_size: int = Field(default=3, ge=1, le=20)
+    conflict_classifier_timeout_seconds: float = Field(default=45.0, ge=2.0, le=180.0)
+    conflict_classifier_max_text_chars: int = Field(default=900, ge=200, le=10_000)
+    conflict_classifier_max_concurrency: int = Field(default=2, ge=1, le=8)
+    conflict_classifier_split_retry_backoff_seconds: float = Field(default=0.25, ge=0.0, le=10.0)
+    conflict_prescreen_min_lexical_overlap: float = Field(default=0.12, ge=0.0, le=1.0)
+    conflict_prescreen_high_cosine_bypass: float = Field(default=0.86, ge=0.5, le=1.0)
     dedup_semantic_min_cosine: float = Field(default=0.90, ge=0.0, le=1.0)
     knowledge_gap_question_max_tokens: int = Field(default=320, ge=32, le=2048)
 
@@ -494,8 +522,15 @@ class Settings(BaseSettings):
     siliconflow_api_key: str | None = None
     # Post-generation entailment verifier timeout (defaults to derived from llm_timeout_ms when None).
     entailment_verifier_timeout_seconds: float | None = Field(default=None, ge=1.0, le=300.0)
-    # Stream assistant tokens progressively instead of buffering until post-gen verification finishes.
+    # W35-08 / DEC-W35-004: Safe default buffers protected answer text until full verification +
+    # live authorization pass while emitting non-sensitive progress events immediately.
+    # Opt-in streaming_progressive_enabled=True releases ONLY deterministically verified complete
+    # sentences after pre-stream ACL + eligibility + version + live revocation checks.
     streaming_progressive_enabled: bool = False
+    streaming_progress_events_enabled: bool = True
+    # Preserves legacy frozen BFF SSE event set {result, summary.delta, completed, error} on
+    # /search/stream by default; enable to also emit non-sensitive `event: progress` frames there.
+    search_stream_progress_events_enabled: bool = False
     # ── Web Search (configurable gateway/provider; defaults preserve 302.AI compatibility) ─
     web_search_base_url: str | None = None
     web_search_allowed_hosts: Annotated[list[str], NoDecode] = Field(

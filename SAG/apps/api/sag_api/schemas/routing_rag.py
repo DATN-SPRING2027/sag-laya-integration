@@ -132,6 +132,7 @@ class DocumentMetadataPatchRequest(BaseModel):
     authority_tier: int | None = Field(default=None, ge=1, le=4)
     effective_from: datetime | None = None
     scope_tags: list[str] | None = Field(default=None, max_length=16)
+    knowledge_eligible: bool | None = None
 
     @field_validator("version_no", mode="before")
     @classmethod
@@ -180,11 +181,20 @@ class DocumentMetadataPatchRequest(BaseModel):
         normalized = normalize_scope_tags(value)
         return normalized or None
 
+    @field_validator("knowledge_eligible", mode="before")
+    @classmethod
+    def _validate_knowledge_eligible(cls, value: object) -> bool | None:
+        if value is None:
+            return None
+        if not isinstance(value, bool):
+            raise ValueError("knowledge_eligible must be a boolean")
+        return value
+
     @model_validator(mode="after")
     def _require_metadata_field(self) -> DocumentMetadataPatchRequest:
         if not (self.model_fields_set - {"version_no"}):
             raise ValueError(
-                "At least one metadata field (authority_tier, effective_from, scope_tags) must be provided"
+                "At least one metadata field (authority_tier, effective_from, scope_tags, knowledge_eligible) must be provided"
             )
         return self
 

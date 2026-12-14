@@ -273,8 +273,11 @@ async def _hidden_control_document_ids(session: AsyncSession, source_ids: list[s
 
 
 def _is_version_revoked(ver: DocumentVersion) -> bool:
+    from sag_api.services.revocation_guard import BLOCKED_VERSION_STATUSES
+
+    norm_status = str(ver.status or "").strip().upper()
     if (
-        ver.status == "REVOKED"
+        norm_status in BLOCKED_VERSION_STATUSES
         or ver.search_status == "REVOKED"
         or ver.knowledge_status == "REVOKED"
     ):
@@ -389,7 +392,7 @@ async def _load_project_scope_snapshot(
                 continue
             usable: list[DocumentVersion] = []
             for v in all_vers:
-                if _is_version_revoked(v):
+                if _is_version_revoked(v) or getattr(v, "knowledge_eligible", False) is not True:
                     continue
                 v_from = _as_utc(v.valid_from)
                 v_to = _as_utc(v.valid_to)
