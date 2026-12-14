@@ -1097,7 +1097,7 @@ async def _process_document_unlocked(
                 backoff_s,
             )
             await asyncio.sleep(backoff_s)
-    reloaded_after_promo = await session.get(Document, promo_doc_id)
+    reloaded_after_promo = await session.get(Document, promo_doc_id, populate_existing=True)
     if reloaded_after_promo is not None:
         document = reloaded_after_promo
     else:
