@@ -950,11 +950,15 @@ async def _process_document_unlocked(
     # Acquiring Source FOR UPDATE BEFORE any Document/DocumentVersion mutation eliminates
     # PostgreSQL FOR KEY SHARE -> FOR UPDATE lock-upgrade deadlocks (SQLSTATE 40P01) under
     # concurrent document promotions and uploads in the same Source.
+    # Capture primitive IDs before the retry loop so session.rollback() never triggers
+    # async lazy-load MissingGreenlet when logging or reacquiring locks (SAG-01).
+    promo_doc_id = str(document.id)
+    promo_source_id = str(source.id)
     max_promo_attempts = 3
     for promo_attempt in range(max_promo_attempts):
         try:
-            await lock_sources_for_update(session, [source.id])
-            await lock_documents_for_update(session, [document.id])
+            await lock_sources_for_update(session, [promo_source_id])
+            await lock_documents_for_update(session, [promo_doc_id])
             if doc_ver_id is not None:
                 await lock_document_versions_for_update(session, [doc_ver_id])
 
@@ -1009,7 +1013,7 @@ async def _process_document_unlocked(
             completed = await session.execute(
                 update(Document)
                 .where(
-                    Document.id == document.id,
+                    Document.id == promo_doc_id,
                     Document.status.in_(
                         [
                             DocumentStatus.PENDING,
@@ -1023,7 +1027,8 @@ async def _process_document_unlocked(
                 .execution_options(synchronize_session=False)
             )
             if completed.rowcount != 1:
-                await _yield_after_document_transition_lost(session, document)
+                reloaded_doc = await session.get(Document, promo_doc_id)
+                await _yield_after_document_transition_lost(session, reloaded_doc or document)
 
             totals_row = (
                 await session.execute(
@@ -1031,7 +1036,7 @@ async def _process_document_unlocked(
                         func.coalesce(func.sum(Document.chunk_count), 0),
                         func.coalesce(func.sum(Document.event_count), 0),
                     ).where(
-                        Document.source_id == source.id,
+                        Document.source_id == promo_source_id,
                         Document.is_active.is_(True),
                         Document.status.notin_(
                             [DocumentStatus.DELETING, DocumentStatus.DELETE_FAILED]
@@ -1041,18 +1046,18 @@ async def _process_document_unlocked(
             ).one()
             await session.execute(
                 update(Source)
-                .where(Source.id == source.id)
+                .where(Source.id == promo_source_id)
                 .values(
                     chunk_count=int(totals_row[0] or 0),
                     event_count=int(totals_row[1] or 0),
                 )
             )
             if vec_identity is not None:
-                src_row = await session.get(Source, source.id)
+                src_row = await session.get(Source, promo_source_id)
                 if src_row is not None:
                     src_row.config = {**(src_row.config or {}), "octx_vector_identity": vec_identity}
                     session.add(src_row)
-            await touch_source_revision(session, source.id)
+            await touch_source_revision(session, promo_source_id)
             if run_id:
                 ingestion_run = await session.get(IngestionRun, run_id)
                 if ingestion_run:
@@ -1085,19 +1090,23 @@ async def _process_document_unlocked(
             log.warning(
                 "PostgreSQL deadlock (40P01) during document promotion doc=%s source=%s "
                 "attempt=%d/%d; retrying in %.3fs",
-                document.id,
-                source.id,
+                promo_doc_id,
+                promo_source_id,
                 promo_attempt + 1,
                 max_promo_attempts,
                 backoff_s,
             )
             await asyncio.sleep(backoff_s)
-    await session.refresh(document)
+    reloaded_after_promo = await session.get(Document, promo_doc_id)
+    if reloaded_after_promo is not None:
+        document = reloaded_after_promo
+    else:
+        await session.refresh(document)
     await _finalize_research_task_for_run(session, run_id)
 
     log.info(
         "Xử lý tài liệu hoàn thành doc=%s parser=%s cached=%s chunks=%d events=%d tokens=%d",
-        document.id,
+        promo_doc_id,
         prepared.provider if prepared is not None else "checkpoint",
         prepared.cached if prepared is not None else True,
         outcome.chunk_count,

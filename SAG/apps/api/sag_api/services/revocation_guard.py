@@ -316,6 +316,104 @@ def revocation_pubsub_channel(prefix: str | None = None) -> str:
     return f"{eff_prefix}revocation:events"
 
 
+def _clear_local_revocation_markers(
+    project_id: str,
+    *,
+    version_ids: Sequence[str] = (),
+    document_id: str | None = None,
+    min_epoch: int | None = None,
+) -> int:
+    """Clear stale version/document revocation markers upon explicit re-approval while bumping epoch.
+
+    Bumping the project epoch guarantees any older in-flight turn that started BEFORE
+    re-approval still observes an epoch change and aborts/revalidates, while brand-new turns
+    starting AFTER re-approval are no longer blocked by the 24h revocation blocklist.
+    """
+    proj = (project_id or "").strip()
+    with _LOCAL_LOCK:
+        current = _LOCAL_PROJECT_EPOCHS.get(proj, 0)
+        next_epoch = max(current + 1, int(min_epoch or 0)) if proj else 0
+        if proj:
+            _LOCAL_PROJECT_EPOCHS[proj] = next_epoch
+        for vid in version_ids:
+            cleaned = str(vid or "").strip()
+            if cleaned:
+                _LOCAL_REVOKED_VERSIONS.pop(cleaned, None)
+        doc_clean = str(document_id or "").strip()
+        if doc_clean:
+            _LOCAL_REVOKED_DOCUMENTS.pop(doc_clean, None)
+        return next_epoch
+
+
+async def clear_version_revocation_marker(
+    project_id: str,
+    *,
+    version_id: str | None = None,
+    version_ids: Sequence[str] = (),
+    document_id: str | None = None,
+    reason: str | None = None,
+) -> int:
+    """Clear stale revocation markers after explicit re-approval (SAG-04) across local+Redis."""
+    proj = (project_id or "").strip()
+    norm_vids = sorted(
+        {
+            str(v).strip()
+            for v in ([version_id] if version_id else []) + list(version_ids)
+            if str(v or "").strip()
+        }
+    )
+    doc_clean = (document_id or "").strip() or None
+    local_epoch = _clear_local_revocation_markers(
+        proj,
+        version_ids=norm_vids,
+        document_id=doc_clean,
+    )
+    _evict_in_process_caches(proj)
+
+    redis_url, prefix = _redis_config()
+    if not redis_url or not proj:
+        return local_epoch
+
+    epoch_key = _project_epoch_redis_key(prefix, proj)
+    del_keys = [_version_revoked_redis_key(prefix, vid) for vid in norm_vids]
+    if doc_clean:
+        del_keys.append(_document_revoked_redis_key(prefix, doc_clean))
+    commands: list[tuple[str | bytes | int, ...]] = [("INCR", epoch_key)]
+    if del_keys:
+        commands.append(("DEL", *del_keys))
+
+    try:
+        results = await _exec_redis_commands(redis_url, commands)
+        redis_epoch = int(results[0]) if results else local_epoch
+        effective_epoch = max(local_epoch, redis_epoch)
+        with _LOCAL_LOCK:
+            _LOCAL_PROJECT_EPOCHS[proj] = max(_LOCAL_PROJECT_EPOCHS.get(proj, 0), effective_epoch)
+        event_payload = json.dumps(
+            {
+                "action": "reapproved",
+                "project_id": proj,
+                "document_id": doc_clean,
+                "version_ids": norm_vids,
+                "epoch": effective_epoch,
+                "reason": (reason or "eligibility_reapproved").strip()[:120],
+                "ts": datetime.now(UTC).isoformat(),
+            },
+            separators=(",", ":"),
+            ensure_ascii=True,
+        )
+        await _exec_redis_commands(
+            redis_url,
+            [("PUBLISH", revocation_pubsub_channel(prefix), event_payload)],
+        )
+        return effective_epoch
+    except Exception as exc:  # noqa: BLE001
+        log.warning(
+            "Redis revocation marker clear unavailable; local markers cleared error_type=%s",
+            type(exc).__name__,
+        )
+        return local_epoch
+
+
 async def bump_revocation_epoch(
     project_id: str,
     *,
@@ -586,12 +684,20 @@ async def wait_for_revocation_event(
                             d_id = parsed.get("document_id")
                             ep = parsed.get("epoch")
                             if p_id:
-                                _record_local_revocation(
-                                    p_id,
-                                    version_ids=[str(v) for v in v_ids if v],
-                                    document_id=str(d_id) if d_id else None,
-                                    min_epoch=int(ep) if isinstance(ep, int) else None,
-                                )
+                                if str(parsed.get("action") or "").strip().lower() == "reapproved":
+                                    _clear_local_revocation_markers(
+                                        p_id,
+                                        version_ids=[str(v) for v in v_ids if v],
+                                        document_id=str(d_id) if d_id else None,
+                                        min_epoch=int(ep) if isinstance(ep, int) else None,
+                                    )
+                                else:
+                                    _record_local_revocation(
+                                        p_id,
+                                        version_ids=[str(v) for v in v_ids if v],
+                                        document_id=str(d_id) if d_id else None,
+                                        min_epoch=int(ep) if isinstance(ep, int) else None,
+                                    )
                                 _evict_in_process_caches(p_id)
                             return parsed
         finally:

@@ -213,6 +213,42 @@ def _validate_knowledge_eligible_input(
     return value
 
 
+async def _notify_revocation_reapproved(
+    *,
+    project_id: str | None,
+    version_ids: Sequence[str] = (),
+    document_id: str | None = None,
+    reason: str = "eligibility_reapproved",
+) -> None:
+    """Clear stale version revocation markers on explicit re-approval (SAG-04) while bumping epoch."""
+    if not project_id:
+        return
+    try:
+        from sag_api.services import revocation_guard
+    except ImportError:
+        return
+    clear_fn = getattr(revocation_guard, "clear_version_revocation_marker", None)
+    if not callable(clear_fn):
+        return
+    try:
+        result = clear_fn(
+            project_id=project_id,
+            version_ids=[str(v) for v in version_ids if v],
+            document_id=document_id,
+            reason=reason,
+        )
+        if inspect.isawaitable(result):
+            await result
+    except Exception as exc:  # noqa: BLE001 - DB commit already succeeded
+        log.warning(
+            "Revocation reapproval notification degraded project=%s doc=%s reason=%s: %s",
+            project_id,
+            document_id,
+            reason,
+            exc,
+        )
+
+
 async def _notify_revocation_epoch(
     *,
     project_id: str | None,
@@ -1945,6 +1981,7 @@ async def handle_document_upload(
     duplicate_response: DocumentUploadResponse | None = None
     duplicate_metadata_updated = False
     duplicate_eligibility_revoked = False
+    duplicate_eligibility_reapproved = False
     duplicate_sync_doc: Document | None = None
     duplicate_sync_ver: DocumentVersion | None = None
     duplicate_versions_to_sync: list[dict[str, Any]] = []
@@ -2069,6 +2106,18 @@ async def handle_document_upload(
                         eligible_changed = dup_knowledge_eligible != bool(
                             latest_ver.knowledge_eligible
                         )
+                        desired_dup_provenance = (
+                            ("explicit_true" if dup_knowledge_eligible else "explicit_false")
+                            if norm_knowledge_eligible is not None
+                            else None
+                        )
+                        current_dup_provenance = str(
+                            (latest_ver.metadata_json or {}).get("knowledge_eligible_source") or ""
+                        ).strip().lower()
+                        provenance_changed = (
+                            desired_dup_provenance is not None
+                            and desired_dup_provenance != current_dup_provenance
+                        )
 
                         if (
                             tier_changed
@@ -2076,6 +2125,7 @@ async def handle_document_upload(
                             or pub_changed
                             or tags_changed
                             or eligible_changed
+                            or provenance_changed
                         ):
                             old_valid_from = _as_utc_dt(latest_ver.valid_from)
                             old_valid_to = _as_utc_dt(latest_ver.valid_to)
@@ -2093,6 +2143,13 @@ async def handle_document_upload(
                                 latest_ver.knowledge_eligible = dup_knowledge_eligible
                                 if old_eligible and not dup_knowledge_eligible:
                                     duplicate_eligibility_revoked = True
+                                elif not old_eligible and dup_knowledge_eligible:
+                                    duplicate_eligibility_reapproved = True
+                            if desired_dup_provenance is not None:
+                                latest_ver.metadata_json = {
+                                    **(latest_ver.metadata_json or {}),
+                                    "knowledge_eligible_source": desired_dup_provenance,
+                                }
                             session.add(latest_ver)
 
                             is_ready = latest_ver.search_status in ("SEARCH_READY", "READY")
@@ -2463,6 +2520,13 @@ async def handle_document_upload(
                     version_ids=[str(duplicate_sync_ver.id)],
                     document_id=duplicate_sync_doc.id,
                     reason="eligibility_revoked",
+                )
+            elif duplicate_eligibility_reapproved and duplicate_sync_doc and duplicate_sync_ver:
+                await _notify_revocation_reapproved(
+                    project_id=project_id,
+                    version_ids=[str(duplicate_sync_ver.id)],
+                    document_id=duplicate_sync_doc.id,
+                    reason="eligibility_reapproved",
                 )
             if duplicate_versions_to_sync and duplicate_sync_doc and duplicate_sync_ver:
                 await _sync_temporal_payloads_with_reconcile(
@@ -3596,6 +3660,15 @@ async def commit_document_version_metadata_patch(
         logical_source_id=doc.logical_source_id,
         fail_closed_when_unknown=True,
     )
+    if "knowledge_eligible" in fields_to_update:
+        # Synchronize authoritative provenance in the same DB transaction (SAG-06)
+        # even for explicit no-op requests so catch-up backfill preserves latest decision.
+        target_ver.metadata_json = {
+            **(target_ver.metadata_json or {}),
+            "knowledge_eligible_source": (
+                "explicit_true" if bool(target_ver.knowledge_eligible) else "explicit_false"
+            ),
+        }
     session.add(target_ver)
 
     is_search_ready = target_ver.search_status in ("SEARCH_READY", "READY")
@@ -3610,6 +3683,9 @@ async def commit_document_version_metadata_patch(
         list(target_ver.scope_tags_json) if target_ver.scope_tags_json is not None else None
     )
     scope_tags_changed = "scope_tags" in fields_to_update and new_scope_tags != old_scope_tags
+    eligibility_turned_true = (
+        not old_knowledge_eligible and bool(target_ver.knowledge_eligible)
+    )
 
     temporal_recomputed = False
     versions_to_sync: list[dict[str, Any]] = []
@@ -3629,7 +3705,12 @@ async def commit_document_version_metadata_patch(
         versions_to_sync = build_mutated_version_entries([target_ver])
 
     conflict_job_id: str | None = None
-    if is_search_ready and (authority_changed or effective_from_changed or scope_tags_changed):
+    if is_search_ready and (
+        authority_changed
+        or effective_from_changed
+        or scope_tags_changed
+        or eligibility_turned_true
+    ):
         from sag_api.services.knowledge_conflict_service import (
             enqueue_conflict_resolution_job,
             has_active_cross_document_peer,
@@ -3681,6 +3762,13 @@ async def commit_document_version_metadata_patch(
             version_ids=[str(target_ver.id)],
             document_id=doc.id,
             reason="eligibility_revoked",
+        )
+    elif not old_knowledge_eligible and bool(target_ver.knowledge_eligible):
+        await _notify_revocation_reapproved(
+            project_id=project_id,
+            version_ids=[str(target_ver.id)],
+            document_id=doc.id,
+            reason="eligibility_reapproved",
         )
     return PreparedMetadataPatchSync(
         project_id=project_id,

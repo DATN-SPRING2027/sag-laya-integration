@@ -251,6 +251,10 @@ async def branch_env(monkeypatch: pytest.MonkeyPatch):
             content={"error": {"code": "VALIDATION_ERROR", "message": str(exc.errors()[:1])}},
         )
 
+    from sag_api.services.revocation_guard import reset_local_revocation_state_for_tests
+
+    # Isolate process-local revocation markers before AND after each fresh DB fixture (SAG-02)
+    reset_local_revocation_state_for_tests()
     app.include_router(api_router)
 
     async def _override_session():

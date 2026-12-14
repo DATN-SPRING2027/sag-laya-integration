@@ -1234,3 +1234,243 @@ async def test_postgres_and_qdrant_w35_01_payload_index_stamping_backfill_and_dr
             await cleanup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         finally:
             await cleanup_conn.close()
+
+
+@pytest.mark.asyncio
+async def test_review_remediations_sag04_to_sag08(
+    sqlite_session_factory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression suite for independent review findings SAG-04, SAG-05, SAG-06, SAG-07, and SAG-08."""
+    import importlib.util
+    from unittest.mock import AsyncMock
+
+    from sag_api.db.models.routing_rag import SearchUnit
+    from sag_api.services import revocation_guard as rg
+
+    script_path = _API_ROOT / "scripts" / "backfill_knowledge_eligible.py"
+    spec = importlib.util.spec_from_file_location("backfill_knowledge_eligible", script_path)
+    assert spec is not None and spec.loader is not None
+    backfill_mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = backfill_mod
+    spec.loader.exec_module(backfill_mod)
+
+    factory, _eng = sqlite_session_factory
+    monkeypatch.setattr(document_service.settings, "upload_dir", str(tmp_path / "uploads_rev"))
+    rg.reset_local_revocation_state_for_tests()
+
+    reapproved_events: list[dict[str, Any]] = []
+    orig_reapprove = document_service._notify_revocation_reapproved
+
+    async def spy_reapprove(**kwargs: Any) -> None:
+        reapproved_events.append(kwargs)
+        await orig_reapprove(**kwargs)
+
+    monkeypatch.setattr(document_service, "_notify_revocation_reapproved", spy_reapprove)
+
+    async with factory() as session:
+        # Upload Tier-2 doc with explicit knowledge_eligible=False -> must record explicit_false provenance (SAG-06)
+        r_doc = await document_service.handle_document_upload(
+            session,
+            tenant_id="tenant-rev",
+            project_id="proj-rev",
+            owner_id="user-1",
+            security_partition_id="proj-rev:default",
+            client_token="tok-rev-1",
+            file_bytes=b"# Policy Draft\n\nInitial version.\n",
+            original_filename="policy.md",
+            content_type="text/markdown",
+            logical_source_id="continuum:project_document:rev-1",
+            authority_tier=2,
+            scope_tags=["project_document"],
+            knowledge_eligible=False,
+        )
+        ver = await session.get(DocumentVersion, r_doc.version_id)
+        assert ver is not None
+        assert ver.knowledge_eligible is False
+        assert (ver.metadata_json or {}).get("knowledge_eligible_source") == "explicit_false"
+
+        # Simulate stale revocation marker for this version (SAG-04), then PATCH False -> True (SAG-04, SAG-05, SAG-06)
+        epoch_before = await rg.get_revocation_epoch("proj-rev")
+        await rg.bump_revocation_epoch(
+            project_id="proj-rev",
+            version_id=ver.id,
+            document_id=r_doc.document_id,
+            reason="eligibility_revoked",
+        )
+        rev_before = await rg.is_version_or_project_revoked(
+            project_id="proj-rev",
+            version_ids=[ver.id],
+            document_id=r_doc.document_id,
+        )
+        assert rev_before is True
+
+        # Seed an active eligible peer doc in the same partition so cross-document conflict resolution triggers (SAG-05)
+        monkeypatch.setattr(document_service.settings, "conflict_resolution_job_enabled", True)
+        r_peer = await document_service.handle_document_upload(
+            session,
+            tenant_id="tenant-rev",
+            project_id="proj-rev",
+            owner_id="user-1",
+            security_partition_id="proj-rev:default",
+            client_token="tok-rev-peer",
+            file_bytes=b"# Existing Approved Policy\n\nSLA is 99.9%.\n",
+            original_filename="peer_policy.md",
+            content_type="text/markdown",
+            logical_source_id="continuum:project_document:rev-peer",
+            authority_tier=2,
+            scope_tags=["project_document"],
+            knowledge_eligible=True,
+        )
+        ver_peer = await session.get(DocumentVersion, r_peer.version_id)
+        assert ver_peer is not None
+        ver_peer.status = "READY"
+        ver_peer.search_status = "SEARCH_READY"
+
+        # Make version SEARCH_READY so PATCH False -> True triggers conflict scheduling (SAG-05)
+        ver.status = "READY"
+        ver.search_status = "SEARCH_READY"
+        await session.commit()
+
+        patch_reapprove = await document_service.commit_document_version_metadata_patch(
+            session,
+            tenant_id="tenant-rev",
+            project_id="proj-rev",
+            document_id=r_doc.document_id,
+            allowed_partition_ids=frozenset({"proj-rev:default"}),
+            knowledge_eligible=True,
+        )
+        await session.refresh(ver)
+        assert ver.knowledge_eligible is True
+        assert (ver.metadata_json or {}).get("knowledge_eligible_source") == "explicit_true"
+        rev_after = await rg.is_version_or_project_revoked(
+            project_id="proj-rev",
+            version_ids=[ver.id],
+            document_id=r_doc.document_id,
+        )
+        assert rev_after is False, "SAG-04: re-approval must clear stale revocation marker"
+        epoch_after = await rg.get_revocation_epoch("proj-rev")
+        assert epoch_after > epoch_before, "SAG-04: re-approval must bump project epoch"
+        assert any(ver.id in (e.get("version_ids") or ()) for e in reapproved_events)
+
+        # SAG-05: PATCH False -> True schedules a conflict resolution job
+        assert patch_reapprove.conflict_job_id is not None, (
+            "SAG-05: PATCH False->True with active peer must enqueue conflict resolution job"
+        )
+
+        # SAG-06: Subsequent PATCH True -> False MUST persist explicit_false so backfill never flips it back to True!
+        await document_service.commit_document_version_metadata_patch(
+            session,
+            tenant_id="tenant-rev",
+            project_id="proj-rev",
+            document_id=r_doc.document_id,
+            allowed_partition_ids=frozenset({"proj-rev:default"}),
+            knowledge_eligible=False,
+        )
+        await session.refresh(ver)
+        assert ver.knowledge_eligible is False
+        assert (ver.metadata_json or {}).get("knowledge_eligible_source") == "explicit_false"
+
+        bf_summary = await backfill_mod.backfill_pg_knowledge_eligible(
+            session, dry_run=False, project_ids=["proj-rev"]
+        )
+        assert bf_summary.rows_updated == 0
+        await session.refresh(ver)
+        assert ver.knowledge_eligible is False, "SAG-06: backfill must honor explicit_false written by PATCH"
+
+        # SAG-08: Seed one expected SearchUnit for active SEARCH_READY version; 404 collection MUST report in_sync=False!
+        su = SearchUnit(
+            id=new_id(),
+            document_version_id=ver.id,
+            security_partition_id="proj-rev:default",
+            block_from_id="b1",
+            block_to_id="b1",
+            token_count=10,
+            section_path="S1",
+            page_from=1,
+            page_to=1,
+            content_hash="c" * 64,
+        )
+        session.add(su)
+        await session.commit()
+
+        def qdrant_404(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(404, json={"status": {"error": "Not found: Collection doesn't exist"}})
+
+        async with httpx.AsyncClient(
+            base_url="https://qdrant.sag08.test",
+            transport=httpx.MockTransport(qdrant_404),
+        ) as qclient_404:
+            reports_404 = await backfill_mod.check_pg_qdrant_eligibility_drift(
+                session, qclient_404, project_ids=["proj-rev"]
+            )
+            assert len(reports_404) == 1
+            assert reports_404[0].in_sync is False, "SAG-08: missing collection with active units must NOT report in_sync=True"
+            assert reports_404[0].expected_unit_count == 1
+            assert reports_404[0].missing_expected_points == 1
+
+        # SAG-08: Present collection with mismatched authority_tier and missing knowledge_eligible index -> in_sync=False
+        def qdrant_tier_mismatch(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET" and "/collections/" in request.url.path:
+                return httpx.Response(200, json={"result": {"payload_schema": {}}})
+            if request.url.path.endswith("/points/scroll"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "result": {
+                            "points": [
+                                {
+                                    "id": "pt-1",
+                                    "payload": {
+                                        "search_unit_id": su.id,
+                                        "document_version_id": ver.id,
+                                        "knowledge_eligible": False,
+                                        "authority_tier": 4,
+                                    },
+                                }
+                            ],
+                            "next_page_offset": None,
+                        }
+                    },
+                )
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(
+            base_url="https://qdrant.sag08.test",
+            transport=httpx.MockTransport(qdrant_tier_mismatch),
+        ) as qclient_mm:
+            reports_mm = await backfill_mod.check_pg_qdrant_eligibility_drift(
+                session, qclient_mm, project_ids=["proj-rev"]
+            )
+            assert reports_mm[0].in_sync is False
+            assert reports_mm[0].mismatched_authority_tier_points == 1
+            assert reports_mm[0].qdrant_index_verified is False
+
+    # SAG-07: CLI --fail-on-drift WITHOUT --check-drift MUST still run drift check and exit 2 on drift!
+    fake_drift = [
+        backfill_mod.ProjectDriftSummary(
+            project_id="proj-rev",
+            collection_name="col_proj_rev",
+            collection_exists=True,
+            expected_unit_count=1,
+            total_points=1,
+            missing_expected_points=0,
+            missing_eligibility_points=1,
+            mismatched_eligibility_points=0,
+            orphan_version_points=0,
+            in_sync=False,
+            sample_drifted_version_ids=["v1"],
+        )
+    ]
+    monkeypatch.setattr(backfill_mod, "create_async_engine", lambda *a, **kw: _eng)
+    monkeypatch.setattr(backfill_mod, "async_sessionmaker", lambda *a, **kw: factory)
+    monkeypatch.setattr(
+        backfill_mod,
+        "check_pg_qdrant_eligibility_drift",
+        AsyncMock(return_value=fake_drift),
+    )
+    cli_args = backfill_mod._build_arg_parser().parse_args(
+        ["--dry-run", "--fail-on-drift", "--project-id", "proj-rev", "--database-url", "sqlite+aiosqlite:///:memory:"]
+    )
+    exit_code = await backfill_mod._run_cli(cli_args)
+    assert exit_code == 2, "SAG-07: --fail-on-drift alone must imply --check-drift and exit 2 on drift"
+    rg.reset_local_revocation_state_for_tests()

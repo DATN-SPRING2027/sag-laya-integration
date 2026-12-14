@@ -35,6 +35,7 @@ if str(_API_ROOT) not in sys.path:
 from sag_api.db.models.document import Document  # noqa: E402
 from sag_api.db.models.routing_rag import (  # noqa: E402
     DocumentVersion,
+    SearchUnit,
     derive_knowledge_eligible,
 )
 from sag_api.services.search_index_service import (  # noqa: E402
@@ -73,11 +74,14 @@ class ProjectDriftSummary:
     project_id: str
     collection_name: str
     collection_exists: bool
+    expected_unit_count: int = 0
     total_points: int = 0
+    missing_expected_points: int = 0
     missing_eligibility_points: int = 0
     mismatched_eligibility_points: int = 0
     orphan_version_points: int = 0
     mismatched_authority_tier_points: int = 0
+    qdrant_index_verified: bool = True
     in_sync: bool = True
     sample_drifted_version_ids: list[str] = field(default_factory=list)
 
@@ -88,11 +92,22 @@ def compute_backfill_target_eligibility(
     *,
     preserve_explicit_false: bool = True,
 ) -> bool:
-    """Compute canonical backfill eligibility without overriding explicit BFF denials."""
+    """Compute canonical backfill eligibility while preserving latest explicit decisions (SAG-06)."""
     meta = version.metadata_json if isinstance(version.metadata_json, dict) else {}
     explicit_source = str(meta.get("knowledge_eligible_source") or "").strip().lower()
     if preserve_explicit_false and explicit_source == "explicit_false":
         return False
+    if explicit_source == "explicit_true":
+        return derive_knowledge_eligible(
+            requested=True,
+            authority_tier=version.authority_tier,
+            scope_tags=version.scope_tags_json,
+            status=version.status,
+            search_status=version.search_status,
+            is_active=bool(document.is_active),
+            logical_source_id=document.logical_source_id,
+            fail_closed_when_unknown=True,
+        )
 
     return derive_knowledge_eligible(
         requested=None,
@@ -134,6 +149,10 @@ async def backfill_pg_knowledge_eligible(
             stmt = stmt.where(Document.project_id.in_(list(project_ids)))
         if tenant_id:
             stmt = stmt.where(Document.tenant_id == tenant_id)
+        if not dry_run:
+            dialect = session.bind.dialect.name if session.bind is not None else ""
+            if dialect == "postgresql":
+                stmt = stmt.with_for_update(of=DocumentVersion)
 
         rows = (await session.execute(stmt)).all()
         if not rows:
@@ -284,24 +303,12 @@ async def check_pg_qdrant_eligibility_drift(
     project_ids: Sequence[str],
     scroll_limit: int = 256,
 ) -> list[ProjectDriftSummary]:
-    """Compare Qdrant point payloads against PostgreSQL DocumentVersion.knowledge_eligible truth."""
+    """Two-way PG-vs-Qdrant eligibility, authority_tier, payload-index, and expected-unit parity check (SAG-08)."""
     reports: list[ProjectDriftSummary] = []
 
     for project_id in sorted(set(str(p) for p in project_ids if p)):
         col_name = f"search_units_{project_id}"
         encoded = quote(col_name, safe="")
-        col_res = await qdrant_client.get(f"/collections/{encoded}")
-        if col_res.status_code == 404:
-            reports.append(
-                ProjectDriftSummary(
-                    project_id=project_id,
-                    collection_name=col_name,
-                    collection_exists=False,
-                    in_sync=True,
-                )
-            )
-            continue
-        col_res.raise_for_status()
 
         pg_rows = (
             await session.execute(
@@ -309,21 +316,68 @@ async def check_pg_qdrant_eligibility_drift(
                     DocumentVersion.id,
                     DocumentVersion.knowledge_eligible,
                     DocumentVersion.authority_tier,
+                    DocumentVersion.search_status,
+                    Document.is_active,
                 )
                 .join(Document, Document.id == DocumentVersion.document_id)
                 .where(Document.project_id == project_id)
             )
         ).all()
         pg_by_ver: dict[str, tuple[bool, int | None]] = {
-            str(vid): (bool(eligible), tier) for vid, eligible, tier in pg_rows
+            str(vid): (bool(eligible), tier) for vid, eligible, tier, _ss, _act in pg_rows
         }
+        ready_ver_ids = [
+            str(vid)
+            for vid, _eligible, _tier, ss, act in pg_rows
+            if bool(act) and str(ss or "").upper() in {"SEARCH_READY", "READY"}
+        ]
+        expected_unit_ids: set[str] = set()
+        if ready_ver_ids:
+            unit_rows = (
+                await session.execute(
+                    select(SearchUnit.id).where(SearchUnit.document_version_id.in_(ready_ver_ids))
+                )
+            ).all()
+            expected_unit_ids = {str(uid) for (uid,) in unit_rows if uid}
+
+        col_res = await qdrant_client.get(f"/collections/{encoded}")
+        if col_res.status_code == 404:
+            reports.append(
+                ProjectDriftSummary(
+                    project_id=project_id,
+                    collection_name=col_name,
+                    collection_exists=False,
+                    expected_unit_count=len(expected_unit_ids),
+                    missing_expected_points=len(expected_unit_ids),
+                    qdrant_index_verified=(len(expected_unit_ids) == 0),
+                    in_sync=(len(expected_unit_ids) == 0),
+                )
+            )
+            continue
+        col_res.raise_for_status()
+
+        col_payload = col_res.json() if hasattr(col_res, "json") else {}
+        payload_schema = (
+            (col_payload.get("result") or {}).get("payload_schema")
+            if isinstance(col_payload, dict)
+            else None
+        )
+        # Verify knowledge_eligible boolean payload index whenever Qdrant returns payload_schema
+        index_ok = True
+        if isinstance(payload_schema, dict) and expected_unit_ids:
+            ke_schema = payload_schema.get("knowledge_eligible")
+            if not isinstance(ke_schema, dict) or str(ke_schema.get("data_type") or "").lower() != "bool":
+                index_ok = False
 
         proj_report = ProjectDriftSummary(
             project_id=project_id,
             collection_name=col_name,
             collection_exists=True,
+            expected_unit_count=len(expected_unit_ids),
+            qdrant_index_verified=index_ok,
         )
         drifted_ver_ids: set[str] = set()
+        seen_unit_ids: set[str] = set()
         next_offset: Any = None
 
         while True:
@@ -331,6 +385,7 @@ async def check_pg_qdrant_eligibility_drift(
                 "limit": max(1, min(int(scroll_limit), 1000)),
                 "with_payload": [
                     "_collection_meta",
+                    "search_unit_id",
                     "document_version_id",
                     "knowledge_eligible",
                     "authority_tier",
@@ -349,6 +404,9 @@ async def check_pg_qdrant_eligibility_drift(
                 if not isinstance(payload, dict) or payload.get("_collection_meta") is True:
                     continue
                 proj_report.total_points += 1
+                su_id = str(payload.get("search_unit_id") or "").strip()
+                if su_id:
+                    seen_unit_ids.add(su_id)
                 vid = str(payload.get("document_version_id") or "").strip()
                 if not vid or vid not in pg_by_ver:
                     proj_report.orphan_version_points += 1
@@ -368,15 +426,20 @@ async def check_pg_qdrant_eligibility_drift(
                 raw_q_tier = payload.get("authority_tier")
                 if raw_q_tier != pg_tier:
                     proj_report.mismatched_authority_tier_points += 1
+                    drifted_ver_ids.add(vid)
 
             next_offset = result.get("next_page_offset")
             if next_offset is None or not points:
                 break
 
+        proj_report.missing_expected_points = len(expected_unit_ids - seen_unit_ids)
         proj_report.in_sync = (
-            proj_report.missing_eligibility_points == 0
+            proj_report.missing_expected_points == 0
+            and proj_report.missing_eligibility_points == 0
             and proj_report.mismatched_eligibility_points == 0
+            and proj_report.mismatched_authority_tier_points == 0
             and proj_report.orphan_version_points == 0
+            and proj_report.qdrant_index_verified
         )
         proj_report.sample_drifted_version_ids = sorted(drifted_ver_ids)[:25]
         reports.append(proj_report)
@@ -471,13 +534,15 @@ async def _run_cli(args: argparse.Namespace) -> int:
             output["pg_backfill"] = asdict(pg_summary)
             target_projects = args.project_ids or pg_summary.project_ids
 
-            if args.sync_qdrant or args.check_drift:
+            effective_check_drift = bool(args.check_drift or args.fail_on_drift)
+            if args.sync_qdrant or effective_check_drift:
                 headers = {"api-key": qdrant_api_key} if qdrant_api_key else {}
                 async with httpx.AsyncClient(
                     base_url=qdrant_url.rstrip("/"),
                     headers=headers,
                     timeout=30.0,
                 ) as qdrant_client:
+                    q_sync_errors: dict[str, str] = {}
                     if args.sync_qdrant:
                         q_summary = await sync_qdrant_knowledge_eligible(
                             session,
@@ -486,15 +551,18 @@ async def _run_cli(args: argparse.Namespace) -> int:
                             dry_run=dry_run,
                             batch_size=args.batch_size,
                         )
+                        q_sync_errors = dict(q_summary.errors)
                         output["qdrant_sync"] = asdict(q_summary)
-                    if args.check_drift:
+                    if effective_check_drift:
                         drift_reports = await check_pg_qdrant_eligibility_drift(
                             session,
                             qdrant_client,
                             project_ids=target_projects,
                         )
                         output["drift_check"] = [asdict(r) for r in drift_reports]
-                        if args.fail_on_drift and any(not r.in_sync for r in drift_reports):
+                        if args.fail_on_drift and (
+                            bool(q_sync_errors) or any(not r.in_sync for r in drift_reports)
+                        ):
                             exit_code = 2
     finally:
         await engine.dispose()
