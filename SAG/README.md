@@ -2,7 +2,12 @@
   <img src="docs/assets/readme/zleap-readme-header.png" alt="Zleap and astronaut" width="294" />
 </p>
 
-<h1 align="center">SAG</h1>
+<h1 align="center">SAG (Continuum AI Extended Fork)</h1>
+
+> **Continuum AI Fork & Attribution Notice (Wave 3.5 — `2026-12-14`):**
+> - **Upstream Foundation:** Built on [`Zleap-AI/SAG`](https://github.com/Zleap-AI/SAG) (`v1.8.7`, MIT License; Wu et al., [`arXiv:2606.15971`](https://arxiv.org/abs/2606.15971)). Upstream paper architecture and HotpotQA/2WikiMultiHopQA/MuSiQue numbers below belong strictly to the upstream paper and are **NOT** Continuum AI software-project benchmark results.
+> - **Continuum AI Extensions (`Python 3.12+` runtime):** Exclusive **PostgreSQL 16 (`sag` schema) + Qdrant v1.14+ (Dense + BM25 Sparse Hybrid) + Redis 7.2** stack (`0` Neo4j, `0` LanceDB, `0` pgvector, `0` MySQL, `0` Elasticsearch), Semantic DP chunking, zero-LLM `FOUNDATION` core indexing, `MDP v2` multi-channel propagation (`W35-04`), selective deadlock-free Conflict Resolution (`W35-05`), authoritative pre-retrieval `knowledge_eligible` + Pre-ANN Application SQL/Qdrant ACL (`W35-01`, no native PG RLS), in-flight revocation cancellation & fail-closed persistence guard (`W35-02`/`W35-08`), and windowed Claim Critic / canonical `answer_disposition` (`W35-06`/`W35-07`).
+> - **Decision Router Default:** `decision_provider` defaults to `"disabled"` (`sag_api/core/config.py`); SiliconFlow `Kev-4b` is strictly opt-in.
 
 <p align="center">
   <strong>English</strong> · <a href="README-CN.md">简体中文</a>
@@ -72,7 +77,7 @@ This project is a complete knowledge base application for individuals and Agents
 
 **sources and documents → structured knowledge → search and source tracing → cited Agent answers → reuse through API or MCP**
 
-Upload a document once. SAG parses it, splits it into chunks, embeds it into PostgreSQL + Qdrant (`SearchUnit`), runs deterministic `E0/E1` `FOUNDATION` knowledge indexing ([`docs/adr-remove-e2-llm-enrichment.md`](docs/adr-remove-e2-llm-enrichment.md)), and keeps every retrieval result connected to the original text (optional legacy per-chunk event extraction is disabled by default via `SAG_DOCUMENT_EVENT_EXTRACTION_ENABLED=false`). You can then search across sources, inspect the event-entity graph, ask questions with citations, or expose the same knowledge to another application.
+Upload a document once. SAG parses it, splits it into chunks, embeds it into PostgreSQL + Qdrant (`SearchUnit`), runs deterministic `E0/E1` `FOUNDATION` knowledge indexing with `0` LLM tokens on the core indexing path ([`docs/adr-remove-e2-llm-enrichment.md`](docs/adr-remove-e2-llm-enrichment.md); optional legacy per-chunk event extraction is disabled by default via `SAG_DOCUMENT_EVENT_EXTRACTION_ENABLED=false`, while post-ready Conflict Resolution on eligible policy candidates is controlled by `SAG_CONFLICT_RESOLUTION_JOB_ENABLED=true`), and keeps every retrieval result connected to the original text. You can then search across sources, inspect the event-entity graph, ask questions with citations, or expose the same knowledge to another application.
 
 | Capability | What it gives you |
 | --- | --- |
@@ -147,7 +152,9 @@ The semantic and structural paths inside SAG are native parts of the SAG pipelin
 
 This makes incremental writes natural: a new chunk adds its own event, entities, and associations without recomputing a global graph.
 
-### A new SOTA for RAG
+### A new SOTA for RAG *(Upstream Paper Reference Only — Wu et al., arXiv:2606.15971)*
+
+> **Attribution Scope:** The HotpotQA / 2WikiMultiHopQA / MuSiQue results below are reproduced strictly from the upstream `Zleap-AI/SAG` paper (`arXiv:2606.15971`) and were **not** re-evaluated in Continuum AI. For Continuum AI's clean, live, zero-leakage software-project retrieval and security evaluations, see `WAVE3_AI_RESEARCH_VALIDATION/` and `WAVE35_SAG_HARDENING/`.
 
 Under the same `BGE-Large-EN-v1.5` embedding and `Qwen3.6-Flash` LLM configuration, SAG achieves the best retrieval and end-to-end QA performance on every benchmark across HotpotQA, 2WikiMultiHopQA, and MuSiQue.
 
@@ -205,7 +212,7 @@ The UI and services still start without model credentials. Embeddings are requir
 
 ### Decision Router
 
-SAG uses Kev-4B through SiliconFlow's System One API (`POST https://api.siliconflow.com/v1/systemone`) via `services/decision_router.py` (replacing the legacy Laya Local Router, which was permanently removed per [`docs/adr-remove-laya-and-r2.md`](docs/adr-remove-laya-and-r2.md)). Set `SAG_SILICONFLOW_API_KEY` or enter the key in **Settings → Models** to enable cloud classification. Query text and supplied decision context are sent to SiliconFlow. If the key is missing or the request fails, SAG keeps retrieval enabled. Set the provider to `disabled` to skip decision classification. Saved model settings in the database remain authoritative over `.env` defaults.
+By default in `sag_api/core/config.py`, `decision_provider` is **`"disabled"`** (skipping external router calls with zero added RTT). To opt in to cloud query intent classification via `services/decision_router.py` (which replaced the permanently removed legacy Laya Local Router per [`docs/adr-remove-laya-and-r2.md`](docs/adr-remove-laya-and-r2.md)), explicitly set `SAG_DECISION_PROVIDER=siliconflow` and configure `SAG_SILICONFLOW_API_KEY` (or **Settings → Models**) to call SiliconFlow `Kev-4B` (`POST https://api.siliconflow.com/v1/systemone`). If the key is missing or the request fails, SAG keeps retrieval enabled. Saved model settings in the database remain authoritative over `.env` defaults.
 
 After changing the API key in `.env`, restart the API container:
 
@@ -564,18 +571,13 @@ The UI exposes only **Fast** and **Precise** retrieval modes. Precise maps to SA
 
 #### Storage backends
 
-| Deployment | Relational storage | Vector storage | Package extra |
-| --- | --- | --- | --- |
-| This application | PostgreSQL | Qdrant | built-in adapter |
-| Single database | PostgreSQL | pgvector | `zleap-sag[postgres]` |
-| Production split | MySQL/PostgreSQL/OceanBase | Elasticsearch | `zleap-sag[mysql]`, `[postgres]`, `[es]` |
-| Single database | OceanBase 4.3.3+ | OceanBase vector | `zleap-sag[mysql]` |
+**Continuum AI Production & Wave 3.5 Deployment Stack (Exclusive):**
+- **Relational metadata & governance:** **PostgreSQL 16** (`sag` schema; SQLite for local unit tests only).
+- **Vector & lexical hybrid search:** **Qdrant v1.14+** (1024-d Dense + BM25 Sparse Hybrid with Pre-ANN ACL & `knowledge_eligible` payload filters).
+- **Revocation epoch & cache bus:** **Redis 7.2**.
+- *Not used in Continuum AI:* Neo4j, LanceDB, pgvector, MySQL, Elasticsearch, OceanBase, or native PostgreSQL RLS.
 
-Changing `EngineConfig` changes the backend without changing ingest/extract/search calls. Current engine connections are process-global, so use one `EngineConfig` per process.
-
-The upstream package table above remains available for other `zleap-sag` integrations.
-
-For the full package configuration, extras, examples, and changelog, see the [`zleap-sag` package page](https://pypi.org/project/zleap-sag/).
+*Note on upstream `zleap-sag` PyPI library:* Other standalone integrations of the upstream [`zleap-sag` PyPI package](https://pypi.org/project/zleap-sag/) provide optional relational/vector adapters beyond this deployment; see the upstream package page for those external extras.
 
 ### Build your own frontend with the SAG backend
 
