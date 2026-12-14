@@ -194,7 +194,15 @@ async def test_sibling_expansion_uses_one_budget_across_documents(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
-    versions = {f"v-{i}": SimpleNamespace(partition_id="partition") for i in range(3)}
+    versions = {
+        f"v-{i}": SimpleNamespace(
+            partition_id="partition",
+            project_id="proj-1",
+            tenant_id="tenant-1",
+            knowledge_eligible=True,
+        )
+        for i in range(3)
+    }
     seeds = [
         section.model_copy(update={"document_version_id": version})
         for section, version in zip(sections(3), versions, strict=True)

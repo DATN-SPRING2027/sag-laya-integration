@@ -149,7 +149,7 @@ async def test_synthesize_search_answer_structured_answerability_insufficient_ev
 
 @pytest.mark.asyncio
 async def test_synthesize_search_answer_rejects_uncited_answered_json_fail_closed(monkeypatch):
-    """S5-03 / S5-04: answerability=answered without valid [n] citations fails closed to no_answer."""
+    """W35-07: grounded uncited Search JSON attaches deterministic [n]; ungrounded uncited still fails closed."""
     sec = _traceable_section()
     src = _source()
     monkeypatch.setattr(
@@ -157,7 +157,8 @@ async def test_synthesize_search_answer_rejects_uncited_answered_json_fail_close
         AsyncMock(return_value=[sec]),
     )
 
-    uncited_llm = SimpleNamespace(
+    # 1) Grounded uncited answer recovers [1] deterministically (W35-07 Search FRR reduction)
+    uncited_grounded_llm = SimpleNamespace(
         configured=True,
         complete=AsyncMock(
             return_value=json.dumps(
@@ -165,8 +166,24 @@ async def test_synthesize_search_answer_rejects_uncited_answered_json_fail_close
             )
         ),
     )
+    res_repaired = await synthesize_search_answer(
+        "What is the token TTL?", [sec], llm=uncited_grounded_llm, sources=[src]
+    )
+    assert res_repaired.status == "answered"
+    assert "[1]" in res_repaired.text
+    assert len(res_repaired.citations) == 1
+
+    # 2) Truly ungrounded / fabricated uncited answer MUST still fail closed to weak_evidence
+    uncited_fabricated_llm = SimpleNamespace(
+        configured=True,
+        complete=AsyncMock(
+            return_value=json.dumps(
+                {"answerability": "answered", "answer": "Token TTL is 999 years."}
+            )
+        ),
+    )
     res_uncited = await synthesize_search_answer(
-        "What is the token TTL?", [sec], llm=uncited_llm, sources=[src]
+        "What is the token TTL?", [sec], llm=uncited_fabricated_llm, sources=[src]
     )
     assert res_uncited.status == "no_answer"
     assert res_uncited.no_answer_reason == "weak_evidence"
