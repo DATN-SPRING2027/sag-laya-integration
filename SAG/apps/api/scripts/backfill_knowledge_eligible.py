@@ -77,6 +77,9 @@ class ProjectDriftSummary:
     expected_unit_count: int = 0
     total_points: int = 0
     missing_expected_points: int = 0
+    unexpected_unit_points: int = 0
+    duplicate_unit_points: int = 0
+    mismatched_unit_version_points: int = 0
     missing_eligibility_points: int = 0
     mismatched_eligibility_points: int = 0
     orphan_version_points: int = 0
@@ -159,7 +162,6 @@ async def backfill_pg_knowledge_eligible(
             break
 
         summary.batches_processed += 1
-        batch_dirty = False
         for ver, doc in rows:
             last_id = str(ver.id)
             summary.total_versions_scanned += 1
@@ -187,9 +189,9 @@ async def backfill_pg_knowledge_eligible(
                     ver.knowledge_eligible = target
                     session.add(ver)
                     summary.rows_updated += 1
-                    batch_dirty = True
 
-        if batch_dirty and not dry_run:
+        # FOR UPDATE locks even unchanged rows. Release each page before scanning the next.
+        if not dry_run:
             await session.commit()
 
     summary.project_ids = sorted(discovered_projects)
@@ -331,14 +333,17 @@ async def check_pg_qdrant_eligibility_drift(
             for vid, _eligible, _tier, ss, act in pg_rows
             if bool(act) and str(ss or "").upper() in {"SEARCH_READY", "READY"}
         ]
-        expected_unit_ids: set[str] = set()
+        expected_versions: dict[str, str] = {}
         if ready_ver_ids:
             unit_rows = (
                 await session.execute(
-                    select(SearchUnit.id).where(SearchUnit.document_version_id.in_(ready_ver_ids))
+                    select(SearchUnit.id, SearchUnit.document_version_id).where(
+                        SearchUnit.document_version_id.in_(ready_ver_ids)
+                    )
                 )
             ).all()
-            expected_unit_ids = {str(uid) for (uid,) in unit_rows if uid}
+            expected_versions = {str(uid): str(vid) for uid, vid in unit_rows}
+        expected_unit_ids = expected_versions.keys()
 
         col_res = await qdrant_client.get(f"/collections/{encoded}")
         if col_res.status_code == 404:
@@ -362,12 +367,10 @@ async def check_pg_qdrant_eligibility_drift(
             if isinstance(col_payload, dict)
             else None
         )
-        # Verify knowledge_eligible boolean payload index whenever Qdrant returns payload_schema
-        index_ok = True
-        if isinstance(payload_schema, dict) and expected_unit_ids:
-            ke_schema = payload_schema.get("knowledge_eligible")
-            if not isinstance(ke_schema, dict) or str(ke_schema.get("data_type") or "").lower() != "bool":
-                index_ok = False
+        ke_schema = payload_schema.get("knowledge_eligible") if isinstance(payload_schema, dict) else None
+        index_ok = not expected_unit_ids or (
+            isinstance(ke_schema, dict) and str(ke_schema.get("data_type") or "").lower() == "bool"
+        )
 
         proj_report = ProjectDriftSummary(
             project_id=project_id,
@@ -401,13 +404,23 @@ async def check_pg_qdrant_eligibility_drift(
 
             for pt in points:
                 payload = pt.get("payload") if isinstance(pt, dict) else None
-                if not isinstance(payload, dict) or payload.get("_collection_meta") is True:
+                if isinstance(payload, dict) and payload.get("_collection_meta") is True:
                     continue
                 proj_report.total_points += 1
+                if not isinstance(payload, dict):
+                    proj_report.unexpected_unit_points += 1
+                    continue
                 su_id = str(payload.get("search_unit_id") or "").strip()
-                if su_id:
-                    seen_unit_ids.add(su_id)
                 vid = str(payload.get("document_version_id") or "").strip()
+                if su_id not in expected_versions:
+                    proj_report.unexpected_unit_points += 1
+                else:
+                    if su_id in seen_unit_ids:
+                        proj_report.duplicate_unit_points += 1
+                    seen_unit_ids.add(su_id)
+                    if expected_versions[su_id] != vid:
+                        proj_report.mismatched_unit_version_points += 1
+                        drifted_ver_ids.add(expected_versions[su_id])
                 if not vid or vid not in pg_by_ver:
                     proj_report.orphan_version_points += 1
                     if vid:
@@ -435,6 +448,9 @@ async def check_pg_qdrant_eligibility_drift(
         proj_report.missing_expected_points = len(expected_unit_ids - seen_unit_ids)
         proj_report.in_sync = (
             proj_report.missing_expected_points == 0
+            and proj_report.unexpected_unit_points == 0
+            and proj_report.duplicate_unit_points == 0
+            and proj_report.mismatched_unit_version_points == 0
             and proj_report.missing_eligibility_points == 0
             and proj_report.mismatched_eligibility_points == 0
             and proj_report.mismatched_authority_tier_points == 0

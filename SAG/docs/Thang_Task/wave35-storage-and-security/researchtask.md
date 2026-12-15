@@ -112,3 +112,7 @@ Wave 3 live PostgreSQL + Qdrant validation (`WAVE3_AI_RESEARCH_VALIDATION/FINAL_
 - **Security Impact:** Authoritative server-side `knowledge_eligible` derivation prevents untrusted spoofing of Tier-4 `task_note`, drafts, rejected/archived/revoked versions, or unknown provenance; Qdrant boolean payload index + fail-closed stamping supports Pre-ANN exclusion (`W35-01`); guarded `revocation_guard.bump_revocation_epoch` notifications close service-level revocation paths (`W35-02`).
 - **Rollback:** Manual rollback SQL (`DROP INDEX IF EXISTS idx_dv_eligible_ready; ALTER TABLE document_versions DROP COLUMN IF EXISTS knowledge_eligible;`) verified live on `sag_wave35_test` with clean re-application.
 - **Remaining Operational Requirement:** Run `0017` and `backfill_knowledge_eligible.py --apply --sync-qdrant --check-drift --fail-on-drift` before enabling strict Qdrant Pre-ANN `knowledge_eligible=True` filtering on any pre-existing Qdrant deployment.
+
+### SAG-08 follow-up · 2026-12-15
+
+Compare each Qdrant search unit with its PostgreSQL version and reject extra, duplicate or missing units. For populated collections require evidence of a boolean eligibility index. End each applied keyset batch even when no values changed, so PostgreSQL row locks do not extend through Qdrant synchronization. This changes the audit and transaction boundaries only. No schema change or automatic point deletion is required.

@@ -40,6 +40,7 @@ from sag_api.db.models.job import Job
 from sag_api.db.models.routing_rag import (
     CanonicalBlock,
     DocumentVersion,
+    SearchUnit,
     derive_knowledge_eligible,
 )
 from sag_api.db.models.source import Source
@@ -1101,25 +1102,31 @@ async def test_postgres_and_qdrant_w35_01_payload_index_stamping_backfill_and_dr
                         metadata_json={"knowledge_eligible_source": "explicit_false"},
                     )
                     s.add_all([ver_el, ver_note, ver_drift, ver_deny])
+                    await s.flush()
+                    # The live parity check needs the same unit inventory in both stores.
+                    units = {}
+                    for uid, version in (
+                        ("su-el", ver_el), ("su-note", ver_note), ("su-drift", ver_drift), ("su-deny", ver_deny)
+                    ):
+                        block = CanonicalBlock(
+                            id=new_id(), document_version_id=version.id, ordinal=0, block_type="paragraph",
+                            page_from=1, page_to=1, section_path="S1", normalized_text=f"content-{uid}",
+                            content_hash="x" * 64,
+                        )
+                        s.add(block)
+                        await s.flush()
+                        units[uid] = SearchUnit(
+                            id=uid, document_version_id=version.id, security_partition_id=f"{project_id}:default",
+                            block_from_id=block.id, block_to_id=block.id, token_count=10, section_path="S1",
+                            page_from=1, page_to=1, content_hash=block.content_hash,
+                        )
+                        s.add(units[uid])
                     await s.commit()
 
-                    # Upsert 3 points into real Qdrant: eligible (True), task_note (False), legacy drift (MISSING key!)
+                    # Stamp the same four units into Qdrant, omitting eligibility on the legacy point.
                     def _pt(su_id: str, ver: DocumentVersion, *, drop_eligible: bool = False) -> dict[str, Any]:
-                        u = SimpleNamespace(
-                            id=su_id,
-                            document_version_id=ver.id,
-                            security_partition_id=f"{project_id}:default",
-                            block_from_id="b1",
-                            block_to_id="b1",
-                            token_count=10,
-                            section_path="S1",
-                            page_from=1,
-                            page_to=1,
-                            content_hash="x" * 64,
-                            _text_content=f"content-{su_id}",
-                        )
                         pl = search_index_service.build_qdrant_payload(
-                            u,
+                            units[su_id],
                             version=ver,
                             tenant_id="tenant-w35",
                             project_id=project_id,
@@ -1244,7 +1251,6 @@ async def test_review_remediations_sag04_to_sag08(
     import importlib.util
     from unittest.mock import AsyncMock
 
-    from sag_api.db.models.routing_rag import SearchUnit
     from sag_api.services import revocation_guard as rg
 
     script_path = _API_ROOT / "scripts" / "backfill_knowledge_eligible.py"
