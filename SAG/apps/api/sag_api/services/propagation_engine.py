@@ -16,6 +16,7 @@ Separates cross-document evidence propagation cleanly from Leiden clustering (`K
 from __future__ import annotations
 
 import math
+import os
 import re
 import unicodedata
 from collections import Counter, defaultdict, deque
@@ -116,16 +117,126 @@ _AUTHORITY_INTENT_RE = re.compile(
     r"\b(?:hiện hành|hiệu lực|quy định mới|chính thức|effective|authoritative|latest policy|approved)\b",
     re.IGNORECASE,
 )
+_CROSS_DOC_RELATIONAL_RE = re.compile(
+    r"\b(?:so sánh|đối chiếu|khác nhau|khác biệt|mâu thuẫn|xung đột|đồng thời|cả hai|liên quan đến|phụ thuộc|kết hợp|"
+    r"compare|comparison|contrast|conflict|contradict|both|across|simultaneously|depend(?:s|ency|encies))\b"
+    r"|\b(?:giữa|between)\s+\S.{1,48}\s+(?:và|and)\s+\S",
+    re.IGNORECASE,
+)
 
 _MIN_TS = -62135596800.0  # 0001-01-01 UTC
 _MAX_TS = 253402300799.0  # 9999-12-31 23:59:59 UTC
 
 _DEFAULT_CHANNEL_WEIGHTS: dict[str, float] = {
     "directed_typed": 1.20,
-    "soft_bipartite": 1.00,
+    "soft_bipartite": 0.40,
     "bm25_residual": 0.85,
-    "artifact_2hop": 0.75,
+    "artifact_2hop": 1.15,
 }
+
+
+def _get_setting_float(name: str, default: float) -> float:
+    val = getattr(settings, name, None)
+    if val is not None:
+        return float(val)
+    raw = os.environ.get(f"SAG_{name.upper()}")
+    if raw is not None and raw.strip():
+        try:
+            return float(raw.strip())
+        except ValueError:
+            pass
+    return float(default)
+
+
+def _get_setting_int(name: str, default: int) -> int:
+    val = getattr(settings, name, None)
+    if val is not None:
+        return int(val)
+    raw = os.environ.get(f"SAG_{name.upper()}")
+    if raw is not None and raw.strip():
+        try:
+            return int(raw.strip())
+        except ValueError:
+            pass
+    return int(default)
+
+
+def _get_setting_bool(name: str, default: bool) -> bool:
+    val = getattr(settings, name, None)
+    if val is not None:
+        return bool(val)
+    raw = os.environ.get(f"SAG_{name.upper()}")
+    if raw is not None and raw.strip():
+        norm = raw.strip().lower()
+        if norm in {"1", "true", "yes", "on"}:
+            return True
+        if norm in {"0", "false", "no", "off"}:
+            return False
+    return bool(default)
+
+
+def resolve_channel_weights(
+    overrides: Mapping[str, float] | None = None,
+) -> dict[str, float]:
+    """Resolve MDP v2 channel fusion weights from config/env defaults with optional overrides."""
+    resolved = {
+        "directed_typed": max(
+            0.0,
+            _get_setting_float(
+                "search_propagation_directed_typed_weight",
+                _DEFAULT_CHANNEL_WEIGHTS["directed_typed"],
+            ),
+        ),
+        "soft_bipartite": max(
+            0.0,
+            _get_setting_float(
+                "search_propagation_soft_bipartite_weight",
+                _DEFAULT_CHANNEL_WEIGHTS["soft_bipartite"],
+            ),
+        ),
+        "bm25_residual": max(
+            0.0,
+            _get_setting_float(
+                "search_propagation_bm25_residual_weight",
+                _DEFAULT_CHANNEL_WEIGHTS["bm25_residual"],
+            ),
+        ),
+        "artifact_2hop": max(
+            0.0,
+            _get_setting_float(
+                "search_propagation_artifact_2hop_weight",
+                _DEFAULT_CHANNEL_WEIGHTS["artifact_2hop"],
+            ),
+        ),
+    }
+    if overrides:
+        for key, weight in overrides.items():
+            resolved[str(key)] = max(0.0, float(weight))
+    return resolved
+
+
+def authority_tier_damping(
+    authority_tier: int | None,
+    *,
+    tier3_damping: float | None = None,
+    tier4_damping: float | None = None,
+) -> float:
+    """Authority-aware multiplier for soft_bipartite target passages (Tier 1-2: 1.0x, Tier 3: 0.90x, Tier 4+: 0.55x)."""
+    if authority_tier is None or authority_tier <= 2:
+        return 1.0
+    if authority_tier == 3:
+        t3 = (
+            _get_setting_float("search_propagation_soft_bipartite_tier3_damping", 0.90)
+            if tier3_damping is None
+            else float(tier3_damping)
+        )
+        return max(0.05, min(1.0, t3))
+    t4 = (
+        _get_setting_float("search_propagation_soft_bipartite_tier4_damping", 0.55)
+        if tier4_damping is None
+        else float(tier4_damping)
+    )
+    return max(0.05, min(1.0, t4))
 
 _ROLE_PRIORITY: dict[str, int] = {
     "AUTHORITY_OVERRIDE": 6,
@@ -179,6 +290,9 @@ class CoverageGapAssessment:
     should_propagate: bool
     propagation_intents: frozenset[str]
     trigger_reason: str = "none"
+    coverage_ratio: float = 1.0
+    retrieval_path: str = "fast"
+    complexity_signals: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -720,8 +834,11 @@ def assess_coverage_gap(
     bm25_index: InMemoryBM25Index | None = None,
     explicit_multi_hop: bool = False,
     coverage_gap_threshold: float = 0.28,
+    temporal_mode: str = "atemporal",
+    query_entity_count: int = 0,
+    adaptive_fast_path_enabled: bool | None = None,
 ) -> CoverageGapAssessment:
-    """Measure IDF-weighted uncovered query terms in Hop-1 seeds to trigger adaptive propagation."""
+    """Measure IDF-weighted uncovered query terms & complexity signals for Fast vs Deep retrieval routing."""
     q_tokens = list(dict.fromkeys(tokenize_content_terms(query, filter_stopwords=True)))
     seed_vocab: set[str] = set()
     for text in seed_texts:
@@ -749,22 +866,75 @@ def assess_coverage_gap(
             uncovered.append(tok)
 
     ratio = (uncovered_idf / total_idf) if total_idf > 0.0 else 0.0
+    coverage_ratio = round(max(0.0, 1.0 - ratio), 4)
     intents = _detect_propagation_intents(query)
+
+    norm_query_for_codes = unicodedata.normalize("NFC", query or "").lower()
+    query_codes = tuple(
+        dict.fromkeys(
+            code
+            for code in _COMPOSITE_CODE_RE.findall(norm_query_for_codes)
+            if any("a" <= ch <= "z" for ch in code) and any(ch.isdigit() for ch in code)
+        )
+    )
+    has_relational_cue = bool(_CROSS_DOC_RELATIONAL_RE.search(query or ""))
+    has_temporal_mode = str(temporal_mode or "").strip().lower() in {"past_point", "change_lineage"}
+    has_coverage_gap = ratio >= coverage_gap_threshold and len(uncovered) >= 1
+
+    signals: list[str] = []
+    if explicit_multi_hop:
+        signals.append("explicit_multi_hop")
+    for intent in sorted(intents):
+        signals.append(f"intent:{intent}")
+    if has_coverage_gap:
+        signals.append("coverage_gap")
+    if has_relational_cue:
+        signals.append("cross_doc_relational")
+    if len(query_codes) >= 2:
+        signals.append("multi_artifact_codes")
+    if int(query_entity_count or 0) >= 2:
+        signals.append("multi_entity")
+    if has_temporal_mode:
+        signals.append("temporal_mode")
+
+    fast_path_on = (
+        _get_setting_bool("search_propagation_adaptive_fast_path_enabled", False)
+        if adaptive_fast_path_enabled is None
+        else bool(adaptive_fast_path_enabled)
+    )
 
     trigger_reason = "none"
     should_propagate = False
+    retrieval_path = "fast"
     if explicit_multi_hop:
         should_propagate = True
         trigger_reason = "explicit_multi_hop"
+        retrieval_path = "deep"
     elif intents:
         should_propagate = True
         trigger_reason = "intent:" + ",".join(sorted(intents))
-    elif ratio >= coverage_gap_threshold and len(uncovered) >= 1:
+        retrieval_path = "deep"
+    elif has_coverage_gap:
         should_propagate = True
         trigger_reason = "coverage_gap"
-    elif distinct_seed_docs < 2 and requested_limit >= 3 and len(q_tokens) >= 3:
+        retrieval_path = "deep"
+    elif fast_path_on and (
+        has_relational_cue or len(query_codes) >= 2 or int(query_entity_count or 0) >= 2 or has_temporal_mode
+    ):
+        should_propagate = True
+        complexity_tag = next(
+            (s for s in signals if s not in {"explicit_multi_hop", "coverage_gap"}),
+            "complex_query",
+        )
+        trigger_reason = f"complexity:{complexity_tag}"
+        retrieval_path = "deep"
+    elif (not fast_path_on) and distinct_seed_docs < 2 and requested_limit >= 3 and len(q_tokens) >= 3:
         should_propagate = True
         trigger_reason = "single_seed_doc_breadth"
+        retrieval_path = "deep"
+    elif fast_path_on:
+        trigger_reason = "fast_path_well_covered"
+        retrieval_path = "fast"
 
     return CoverageGapAssessment(
         uncovered_terms=tuple(uncovered),
@@ -773,6 +943,9 @@ def assess_coverage_gap(
         should_propagate=should_propagate,
         propagation_intents=intents,
         trigger_reason=trigger_reason,
+        coverage_ratio=coverage_ratio,
+        retrieval_path=retrieval_path,
+        complexity_signals=tuple(signals),
     )
 
 
@@ -970,6 +1143,11 @@ def run_soft_bipartite_propagation(
     max_pushes: int = 2500,
     limit: int = 10,
     seed_scores: Mapping[str, float] | None = None,
+    tier3_damping: float | None = None,
+    tier4_damping: float | None = None,
+    strict_strong_bridge: bool | None = None,
+    strong_bridge_max_df: int | None = None,
+    strong_bridge_min_distinct: int | None = None,
 ) -> list[PropagatedCandidate]:
     """Mode 5: CSR Andersen–Chung–Lang Forward Local Push PPR + PathRAG 2-Hop Resource-Allocation Flow."""
     bp = graph.bipartite
@@ -1077,6 +1255,29 @@ def run_soft_bipartite_propagation(
     flow_scores: dict[int, float] = defaultdict(float)
     bridge_traces: dict[int, dict[str, float]] = defaultdict(dict)
     strong_bridge_passages: set[int] = set()
+    low_df_bridge_entities: dict[int, set[int]] = defaultdict(set)
+    query_code_bridge_passages: set[int] = set()
+    use_strict_strong = (
+        _get_setting_bool("search_propagation_soft_bipartite_strict_strong_bridge", True)
+        if strict_strong_bridge is None
+        else bool(strict_strong_bridge)
+    )
+    max_strong_df = max(
+        1,
+        (
+            _get_setting_int("search_propagation_soft_bipartite_strong_bridge_max_df", 4)
+            if strong_bridge_max_df is None
+            else int(strong_bridge_max_df)
+        ),
+    )
+    min_strong_bridges = max(
+        1,
+        (
+            _get_setting_int("search_propagation_soft_bipartite_strong_bridge_min_distinct", 2)
+            if strong_bridge_min_distinct is None
+            else int(strong_bridge_min_distinct)
+        ),
+    )
     doc_df = bp.entity_doc_df
 
     for s_idx, w_s in seed_weights.items():
@@ -1105,6 +1306,8 @@ def run_soft_bipartite_propagation(
                 trace_key = f"entity_bridge: {e_name}"
                 if f_val > bridge_traces[t_idx].get(trace_key, 0.0):
                     bridge_traces[t_idx][trace_key] = f_val
+                if int(doc_df[e_id]) <= max_strong_df and novelty >= 1.4:
+                    low_df_bridge_entities[t_idx].add(e_id)
                 if int(doc_df[e_id]) <= 5 and novelty >= 1.4:
                     strong_bridge_passages.add(t_idx)
 
@@ -1125,6 +1328,8 @@ def run_soft_bipartite_propagation(
                     trace_key = f"entity_alias: {e_name} ≈ {alias_name}"
                     if f_val > bridge_traces[t_idx].get(trace_key, 0.0):
                         bridge_traces[t_idx][trace_key] = f_val
+                    if min(int(doc_df[e_id]), int(doc_df[alias_id])) <= max_strong_df and sim >= 0.85:
+                        low_df_bridge_entities[t_idx].add(e_id)
                     strong_bridge_passages.add(t_idx)
 
     # 3c. Direct query-named alphanumeric composite code anchors (e.g. DOC-NVLEV-DB-002, CR-2026-08)
@@ -1145,6 +1350,7 @@ def run_soft_bipartite_propagation(
             if f_val > bridge_traces[t_idx].get(trace_key, 0.0):
                 bridge_traces[t_idx][trace_key] = f_val
             strong_bridge_passages.add(t_idx)
+            query_code_bridge_passages.add(t_idx)
 
     # 4. Strictly filter SAME-DOCUMENT BEFORE normalization!
     cross_ppr: dict[int, float] = {
@@ -1187,7 +1393,23 @@ def run_soft_bipartite_propagation(
             matched_idf = sum(uncovered_idf[t] for t in uncovered_terms if t in p_vocab)
             residual_mod = 1.0 + 1.5 * (matched_idf / total_uncovered_idf)
 
-        final_score = base_score * residual_mod
+        p_auth = graph.ku_authority[p_idx]
+        auth_damp = authority_tier_damping(
+            p_auth,
+            tier3_damping=tier3_damping,
+            tier4_damping=tier4_damping,
+        )
+        final_score = base_score * residual_mod * auth_damp
+        if use_strict_strong:
+            is_strong = (
+                p_auth <= 3
+                and (
+                    p_idx in query_code_bridge_passages
+                    or len(low_df_bridge_entities.get(p_idx, ())) >= min_strong_bridges
+                )
+            )
+        else:
+            is_strong = p_idx in strong_bridge_passages or final_score >= 0.85
         raw_traces = bridge_traces.get(p_idx)
         if raw_traces:
             ordered_traces = tuple(
@@ -1205,7 +1427,7 @@ def run_soft_bipartite_propagation(
                 channel="soft_bipartite",
                 evidence_role="ENTITY_BRIDGE",
                 propagation_trace=ordered_traces,
-                is_strong_bridge=(p_idx in strong_bridge_passages or final_score >= 0.85),
+                is_strong_bridge=is_strong,
             )
         )
 
@@ -1340,7 +1562,7 @@ def fuse_propagated_channels(
     limit: int = 12,
 ) -> list[PropagatedCandidate]:
     """Weighted Cross-Channel RRF strictly filtering same-doc BEFORE ranking and normalization."""
-    weights = channel_weights or _DEFAULT_CHANNEL_WEIGHTS
+    weights = channel_weights if channel_weights is not None else resolve_channel_weights()
     rrf_scores: dict[str, float] = defaultdict(float)
     best_meta: dict[str, PropagatedCandidate] = {}
     traces_by_ku: dict[str, list[str]] = defaultdict(list)
@@ -1409,10 +1631,12 @@ __all__ = [
     "ScopePropagationGraph",
     "TypedEdgeRecord",
     "assess_coverage_gap",
+    "authority_tier_damping",
     "build_scope_propagation_graph",
     "extract_unconditional_heading_anchors",
     "fuse_propagated_channels",
     "normalize_entity_label",
+    "resolve_channel_weights",
     "resolve_negative_authority_propagation",
     "run_bm25_residual_propagation",
     "run_directed_typed_propagation",

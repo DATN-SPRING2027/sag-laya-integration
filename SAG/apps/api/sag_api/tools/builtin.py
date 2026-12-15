@@ -596,6 +596,8 @@ async def _load_cross_doc_entity_neighbors(
     from sqlalchemy import and_, or_, select
 
     from sag_api.db.models import (
+        Document,
+        DocumentVersion,
         KnowledgeGraphBuild,
         KnowledgeUnit,
         KnowledgeUnitEdge,
@@ -603,19 +605,28 @@ async def _load_cross_doc_entity_neighbors(
         TreeManifest,
         TypedEntityLink,
     )
+    from sag_api.services.revocation_guard import BLOCKED_VERSION_STATUSES
 
     if not seed_version_ids or not allowed_source_ids or not allowed_partitions:
         return []
 
+    now = datetime.now(UTC)
     seed_units = list(
         (
             await db_session.scalars(
                 select(KnowledgeUnit)
+                .join(DocumentVersion, DocumentVersion.id == KnowledgeUnit.document_version_id)
+                .join(Document, Document.id == DocumentVersion.document_id)
                 .where(
                     KnowledgeUnit.source_id.in_(allowed_source_ids),
                     KnowledgeUnit.document_version_id.in_(seed_version_ids),
                     KnowledgeUnit.security_partition_id.in_(allowed_partitions),
                     KnowledgeUnit.is_current.is_(True),
+                    Document.is_active.is_(True),
+                    DocumentVersion.knowledge_eligible.is_(True),
+                    DocumentVersion.status.notin_(BLOCKED_VERSION_STATUSES),
+                    DocumentVersion.valid_from <= now,
+                    DocumentVersion.valid_to > now,
                 )
                 .limit(12)
             )
@@ -709,6 +720,8 @@ async def _load_cross_doc_entity_neighbors(
                         ),
                     ),
                 )
+                .join(DocumentVersion, DocumentVersion.id == KnowledgeUnit.document_version_id)
+                .join(Document, Document.id == DocumentVersion.document_id)
                 .where(
                     KnowledgeUnitEdge.build_id.in_(active_build_ids),
                     KnowledgeUnitEdge.security_partition_id.in_(allowed_partitions),
@@ -716,6 +729,11 @@ async def _load_cross_doc_entity_neighbors(
                     KnowledgeUnit.security_partition_id.in_(allowed_partitions),
                     KnowledgeUnit.document_version_id.notin_(seed_version_ids),
                     KnowledgeUnit.is_current.is_(True),
+                    Document.is_active.is_(True),
+                    DocumentVersion.knowledge_eligible.is_(True),
+                    DocumentVersion.status.notin_(BLOCKED_VERSION_STATUSES),
+                    DocumentVersion.valid_from <= now,
+                    DocumentVersion.valid_to > now,
                 )
                 .order_by(KnowledgeUnitEdge.weight.desc())
                 .limit(limit * 3)
@@ -733,12 +751,20 @@ async def _load_cross_doc_entity_neighbors(
     neighbors = list(
         (
             await db_session.scalars(
-                select(KnowledgeUnit).where(
+                select(KnowledgeUnit)
+                .join(DocumentVersion, DocumentVersion.id == KnowledgeUnit.document_version_id)
+                .join(Document, Document.id == DocumentVersion.document_id)
+                .where(
                     KnowledgeUnit.id.in_(ordered_neighbor_ids[: limit * 2]),
                     KnowledgeUnit.source_id.in_(allowed_source_ids),
                     KnowledgeUnit.security_partition_id.in_(allowed_partitions),
                     KnowledgeUnit.document_version_id.notin_(seed_version_ids),
                     KnowledgeUnit.is_current.is_(True),
+                    Document.is_active.is_(True),
+                    DocumentVersion.knowledge_eligible.is_(True),
+                    DocumentVersion.status.notin_(BLOCKED_VERSION_STATUSES),
+                    DocumentVersion.valid_from <= now,
+                    DocumentVersion.valid_to > now,
                 )
             )
         ).all()

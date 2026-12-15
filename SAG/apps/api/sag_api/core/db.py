@@ -167,6 +167,7 @@ _COLUMN_UPGRADES: dict[str, dict[str, str]] = {
         "authority_tier": "INTEGER",
         "effective_from": "TIMESTAMP WITH TIME ZONE",
         "scope_tags_json": "JSON",
+        "knowledge_eligible": "BOOLEAN NOT NULL DEFAULT FALSE",
     },
     "knowledge_units": {
         "entity_index_json": "JSON",
@@ -212,6 +213,11 @@ _INDEX_UPGRADES = (
     (
         "CREATE INDEX IF NOT EXISTS idx_document_versions_effective_authority "
         "ON document_versions (document_id, effective_from, authority_tier)"
+    ),
+    (
+        "CREATE INDEX IF NOT EXISTS idx_dv_eligible_ready "
+        "ON document_versions (document_id, search_status, valid_to) "
+        "WHERE knowledge_eligible = TRUE AND status != 'REVOKED'"
     ),
     (
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_kcr_project_pair "

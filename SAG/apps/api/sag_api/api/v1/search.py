@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, TypedDict
@@ -47,13 +49,16 @@ from sag_api.services.eval.llm_judge import judge_pairwise
 from sag_api.services.query_analysis import analyze_query
 from sag_api.services.query_strategy_planner import QueryStrategyPlan, plan_query
 from sag_api.services.retrieval_service import (
+    STREAM_PROGRESS_LABELS,
     EventScoreMap,
     SearchAnswer,
+    finalize_stream_timings,
     recall_event_scores,
     retrieve_relevant_sections,
     stream_synthesize_search_answer,
     synthesize_search_answer,
 )
+from sag_api.services.revocation_guard import REVOKED_IN_FLIGHT_REASON
 from sag_api.services.source_service import search_source_candidates, versioned_source_ids
 
 router = APIRouter(prefix="/sources/{source_id}/search", tags=["search"])
@@ -482,15 +487,44 @@ async def _prepare_global_search(
     )
 
 
+def _answer_stats_extras(
+    answer: Any,
+    *,
+    timings: dict[str, float | None] | None = None,
+) -> dict[str, Any]:
+    revoked = bool(
+        getattr(answer, "revoked_by_security_guard", False)
+        or getattr(answer, "no_answer_reason", None) == REVOKED_IN_FLIGHT_REASON
+    )
+    status = str(getattr(answer, "status", "answered") or "answered")
+    disposition = getattr(answer, "answer_disposition", None)
+    if not disposition:
+        disposition = "pure_abstention" if (revoked or status == "no_answer") else "answered"
+    extras: dict[str, Any] = {
+        "answer_disposition": disposition,
+        "revoked_by_security_guard": revoked,
+    }
+    citation_repair = getattr(answer, "citation_repair", None)
+    if citation_repair is not None:
+        extras["citation_repair"] = citation_repair
+    effective_timings = timings if timings is not None else getattr(answer, "timings", None)
+    if effective_timings is not None:
+        extras["timings"] = effective_timings
+    return extras
+
+
 async def _complete_global_search(
     session: AsyncSession,
     user: User,
     body: GlobalSearchRequest,
     prepared: _PreparedGlobalSearch,
     answer: SearchAnswer,
+    *,
+    timings: dict[str, float | None] | None = None,
 ) -> SearchResponse:
+    revoked_in_flight = answer.no_answer_reason == REVOKED_IN_FLIGHT_REASON
     exploration_id = None
-    if body.save_exploration and prepared.sources:
+    if not revoked_in_flight and body.save_exploration and prepared.sources:
         from sag_api.services.universe_service import save_exploration
 
         response = prepared.response
@@ -518,10 +552,36 @@ async def _complete_global_search(
         )
         exploration_id = exploration.id
 
+    merged_stats = {
+        **prepared.response.stats,
+        **_answer_stats_extras(answer, timings=timings),
+    }
     if prepared.answer_skipped:
-        return prepared.response.model_copy(update={"summary": "", "answer_status": "skipped"})
+        return prepared.response.model_copy(
+            update={"summary": "", "answer_status": "skipped", "stats": merged_stats}
+        )
     degraded = bool(prepared.response.degraded or answer.degraded)
     degraded_reason = answer.degraded_reason or prepared.response.degraded_reason
+    if revoked_in_flight:
+        # W35-02 (GAP-SEC-02): Discard pre-revocation retrieved sections/graph/citations and
+        # skip Exploration persistence so revoked evidence never leaks in terminal payloads.
+        return prepared.response.model_copy(
+            update={
+                "sections": [],
+                "events": [],
+                "entities": [],
+                "relations": [],
+                "source_hits": [],
+                "summary": answer.text,
+                "citations": [],
+                "answer_status": "no_answer",
+                "no_answer_reason": REVOKED_IN_FLIGHT_REASON,
+                "degraded": degraded,
+                "degraded_reason": degraded_reason,
+                "exploration_id": None,
+                "stats": merged_stats,
+            }
+        )
     return prepared.response.model_copy(
         update={
             "summary": answer.text,
@@ -531,6 +591,7 @@ async def _complete_global_search(
             "degraded": degraded,
             "degraded_reason": degraded_reason,
             "exploration_id": exploration_id,
+            "stats": merged_stats,
         }
     )
 
@@ -582,6 +643,7 @@ async def search(
         raise NotFoundError("信源不存在")
     query = normalize_text(body.query)
     project_id = _resolve_search_project_id(principal, [source])
+    t0 = time.perf_counter()
     with token_usage_scope(
         component="search_request",
         project_id=project_id,
@@ -658,34 +720,64 @@ async def search(
                 event_scores=event_scores,
             )
         )
+        retrieval_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         answer = (
-            await synthesize_search_answer(query, outcome.sections, llm=llm, sources=[source])
+            await synthesize_search_answer(
+                query,
+                outcome.sections,
+                llm=llm,
+                sources=[source],
+                principal=principal,
+                session=None,
+            )
             if route_plan.need_retrieval
             else SearchAnswer("", [], "skipped")
         )
         # 对外 source_id = sag 信源 id（可路由 / 取原文），不泄漏引擎内部 id
         retrieval_degraded = bool(outcome.stats.get("degraded", False))
         retrieval_degraded_reason = outcome.stats.get("degraded_reason")
-        return SearchResponse(
-            query=query,
-            sections=[
+        revoked_in_flight = answer.no_answer_reason == REVOKED_IN_FLIGHT_REASON
+        e2e_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        search_timings = finalize_stream_timings(
+            retrieval_ms=retrieval_ms,
+            first_verified_answer_ms=(
+                e2e_ms
+                if (not revoked_in_flight and answer.status in {"answered", "extractive_fallback"})
+                else None
+            ),
+            e2e_ms=e2e_ms,
+        )
+        effective_sections = (
+            []
+            if revoked_in_flight
+            else [
                 SectionOut(
                     **{**s.model_dump(), "source_id": source.id},
                     source_name=source.name,
                 )
                 for s in outcome.sections
-            ],
-            **graph_fields,
-            source_hits=_source_hits(graph_fields["events"]),
+            ]
+        )
+        effective_graph_fields: _EventGraphFields = (
+            {"events": [], "entities": [], "relations": []}
+            if revoked_in_flight
+            else graph_fields
+        )
+        return SearchResponse(
+            query=query,
+            sections=effective_sections,
+            **effective_graph_fields,
+            source_hits=[] if revoked_in_flight else _source_hits(effective_graph_fields["events"]),
             summary=answer.text,
-            citations=answer.citations,
-            answer_status=answer.status,
-            no_answer_reason=answer.no_answer_reason,
+            citations=[] if revoked_in_flight else answer.citations,
+            answer_status="no_answer" if revoked_in_flight else answer.status,
+            no_answer_reason=REVOKED_IN_FLIGHT_REASON if revoked_in_flight else answer.no_answer_reason,
             degraded=bool(retrieval_degraded or answer.degraded),
             degraded_reason=answer.degraded_reason or retrieval_degraded_reason,
             stats={
                 **outcome.stats,
-                "event_hits": len(graph_fields["events"]),
+                **_answer_stats_extras(answer, timings=search_timings),
+                "event_hits": len(effective_graph_fields["events"]),
                 "event_recall": "vector+chunk" if event_scores else "chunk",
                 "token_usage": search_token_ledger.to_summary(),
             },
@@ -704,12 +796,14 @@ async def global_search(
 ) -> SearchResponse:
     """全局搜索；connector 只返回结构化证据，JWT 可生成摘要并保存探索。"""
     default_project_id = _resolve_search_project_id(principal)
+    t0 = time.perf_counter()
     with token_usage_scope(
         component="search_request",
         project_id=default_project_id,
         tenant_id=principal.tenant_id,
     ) as search_token_ledger:
         prepared = await _prepare_global_search(session, engine_manager, body, principal=principal, llm=llm)
+        retrieval_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         prepared.response = _with_token_usage_stats(prepared.response, search_token_ledger)
         if request.state.auth_kind == "connector":
             return prepared.response.model_copy(
@@ -723,16 +817,30 @@ async def global_search(
                     prepared.outcome.sections,
                     llm=llm,
                     sources=prepared.sources,
+                    principal=principal,
+                    session=None,
                 )
                 if not prepared.answer_skipped
                 else SearchAnswer("", [], "skipped")
             )
+        e2e_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        revoked_in_flight = answer.no_answer_reason == REVOKED_IN_FLIGHT_REASON
+        sync_timings = finalize_stream_timings(
+            retrieval_ms=retrieval_ms,
+            first_verified_answer_ms=(
+                e2e_ms
+                if (not revoked_in_flight and answer.status in {"answered", "extractive_fallback"})
+                else None
+            ),
+            e2e_ms=e2e_ms,
+        )
         completed = await _complete_global_search(
             session,
             _user,
             body,
             prepared,
             answer,
+            timings=sync_timings,
         )
         return _with_token_usage_stats(completed, search_token_ledger)
 
@@ -750,48 +858,152 @@ async def global_search_stream(
 
     async def event_gen():
         default_project_id = _resolve_search_project_id(principal)
+        t0 = time.perf_counter()
+        first_progress_ms: float | None = None
+        first_verified_answer_ms: float | None = None
+        progress_enabled = bool(
+            getattr(settings, "streaming_progress_events_enabled", True)
+            and getattr(settings, "search_stream_progress_events_enabled", False)
+        )
         with token_usage_scope(
             component="search_request",
             project_id=default_project_id,
             tenant_id=principal.tenant_id,
         ) as search_token_ledger:
             try:
+                if progress_enabled:
+                    first_progress_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                    yield _sse(
+                        "progress",
+                        {
+                            "phase": "searching_knowledge",
+                            "label": STREAM_PROGRESS_LABELS["searching_knowledge"],
+                            "elapsed_ms": first_progress_ms,
+                        },
+                    )
                 # Run retrieval inside the response task: EventSourceResponse can
                 # send keep-alive pings immediately and cancel this work as soon as
                 # the browser starts a newer search or disconnects.
                 prepared = await _prepare_global_search(session, engine_manager, body, principal=principal, llm=llm)
+                retrieval_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                 prepared.response = _with_token_usage_stats(prepared.response, search_token_ledger)
+                if progress_enabled and not prepared.answer_skipped:
+                    yield _sse(
+                        "progress",
+                        {
+                            "phase": "selecting_evidence",
+                            "label": STREAM_PROGRESS_LABELS["selecting_evidence"],
+                            "elapsed_ms": retrieval_ms,
+                        },
+                    )
                 yield _sse("result", prepared.response.model_dump(mode="json"))
                 if prepared.answer_skipped:
                     answer = SearchAnswer("", [], "skipped")
                 else:
                     answer = SearchAnswer("", [], "no_answer", "empty_evidence")
                     resolved_project_id = _resolve_search_project_id(principal, prepared.sources)
+                    stream_kwargs: dict[str, Any] = {
+                        "llm": llm,
+                        "sources": prepared.sources,
+                        "principal": principal,
+                        "session": None,
+                    }
+                    try:
+                        sig = inspect.signature(stream_synthesize_search_answer)
+                        has_varkw = any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                        )
+                        if has_varkw or "emit_progress" in sig.parameters:
+                            stream_kwargs["emit_progress"] = progress_enabled
+                        if has_varkw or "request_started_at" in sig.parameters:
+                            stream_kwargs["request_started_at"] = t0
+                        if has_varkw or "retrieval_ms" in sig.parameters:
+                            stream_kwargs["retrieval_ms"] = retrieval_ms
+                    except (TypeError, ValueError):
+                        pass
                     with token_usage_scope(project_id=resolved_project_id, tenant_id=principal.tenant_id):
                         async for update in stream_synthesize_search_answer(
                             prepared.outcome.query,
                             prepared.outcome.sections,
-                            llm=llm,
-                            sources=prepared.sources,
+                            **stream_kwargs,
                         ):
-                            if update.kind == "delta":
-                                yield _sse("summary.delta", {"delta": update.text})
+                            if update.kind == "progress":
+                                el = getattr(update, "elapsed_ms", None)
+                                if el is None:
+                                    el = round((time.perf_counter() - t0) * 1000.0, 2)
+                                if first_progress_ms is None:
+                                    first_progress_ms = float(el)
+                                yield _sse(
+                                    "progress",
+                                    {
+                                        "phase": getattr(update, "phase", None) or "verifying_answer",
+                                        "label": update.text,
+                                        "elapsed_ms": el,
+                                    },
+                                )
+                            elif update.kind == "delta":
+                                if first_verified_answer_ms is None:
+                                    first_verified_answer_ms = round(
+                                        (time.perf_counter() - t0) * 1000.0, 2
+                                    )
+                                yield _sse(
+                                    "summary.delta",
+                                    {
+                                        "delta": update.text,
+                                        "verified": bool(getattr(update, "verified", True)),
+                                        "verification_tier": (
+                                            getattr(update, "verification_tier", None)
+                                            or "post_verification_buffered"
+                                        ),
+                                    },
+                                )
                             else:
+                                upd_revoked = bool(
+                                    getattr(update, "revoked_by_security_guard", False)
+                                    or update.no_answer_reason == REVOKED_IN_FLIGHT_REASON
+                                )
+                                upd_disp = getattr(update, "answer_disposition", None) or (
+                                    "pure_abstention"
+                                    if (upd_revoked or update.status == "no_answer")
+                                    else "answered"
+                                )
                                 answer = SearchAnswer(
                                     update.text,
                                     update.citations or [],
                                     update.status,
                                     update.no_answer_reason,
-                                    degraded=update.degraded,
-                                    degraded_reason=update.degraded_reason,
+                                    degraded=bool(getattr(update, "degraded", False)),
+                                    degraded_reason=getattr(update, "degraded_reason", None),
+                                    answer_disposition=upd_disp,
+                                    revoked_by_security_guard=upd_revoked,
+                                    citation_repair=getattr(update, "citation_repair", None),
+                                    timings=getattr(update, "timings", None),
                                 )
 
+                ans_timings = answer.timings or {}
+                stream_timings = finalize_stream_timings(
+                    retrieval_ms=retrieval_ms,
+                    first_progress_ms=(
+                        first_progress_ms
+                        if first_progress_ms is not None
+                        else ans_timings.get("first_progress_ms")
+                    ),
+                    first_raw_provider_token_ms=ans_timings.get("first_raw_provider_token_ms"),
+                    first_verified_answer_ms=(
+                        first_verified_answer_ms
+                        if first_verified_answer_ms is not None
+                        else ans_timings.get("first_verified_answer_ms")
+                    ),
+                    e2e_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                    cancellation_ms=ans_timings.get("cancellation_ms"),
+                )
                 completed = await _complete_global_search(
                     session,
                     user,
                     body,
                     prepared,
                     answer,
+                    timings=stream_timings,
                 )
                 completed = _with_token_usage_stats(completed, search_token_ledger)
                 yield _sse("completed", completed.model_dump(mode="json"))

@@ -7914,6 +7914,17 @@
               }
             ],
             "title": "Scope Tags"
+          },
+          "knowledge_eligible": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Knowledge Eligible"
           }
         },
         "type": "object",
@@ -7984,6 +7995,17 @@
               }
             ],
             "title": "Scope Tags"
+          },
+          "knowledge_eligible": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Knowledge Eligible"
           },
           "typed_links": {
             "anyOf": [
@@ -9409,6 +9431,17 @@
               }
             ],
             "title": "Scope Tags"
+          },
+          "knowledge_eligible": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Knowledge Eligible"
           }
         },
         "additionalProperties": false,
@@ -14485,7 +14518,8 @@
                   "weak_evidence",
                   "context_budget",
                   "insufficient_evidence",
-                  "unsupported_claim"
+                  "unsupported_claim",
+                  "source_revoked_in_flight"
                 ]
               },
               {

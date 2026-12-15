@@ -22,7 +22,9 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import re
 import threading
+import unicodedata
 import uuid
 from collections import defaultdict
 from collections.abc import Sequence
@@ -30,13 +32,16 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from sqlalchemy import and_, distinct, func, or_, select
+from sqlalchemy import and_, distinct, func, not_, or_, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
 from sag_api.core.config import settings
 from sag_api.core.errors import ConflictError, ForbiddenError, NotFoundError, ValidationError
 from sag_api.core.logging import get_logger
+from sag_api.core.text_utils import normalize_text
 from sag_api.core.token_usage import token_usage_scope
 from sag_api.db.models import (
     CanonicalBlock,
@@ -82,10 +87,34 @@ _POINTS_FETCH_BATCH_SIZE = 128
 _QUERY_BATCH_SIZE = 32
 _MAX_VERSION_FILTER_IDS = 2048
 _MIN_UNIT_TEXT_CHARS = 25
-_MAX_CLASSIFIER_TEXT_CHARS = 1500
+_MAX_CLASSIFIER_TEXT_CHARS = 900
 _SCOPED_EXCEPTION_AUDIT_MIN_COSINE = 0.72
 _VALID_CLASSIFICATIONS = frozenset(member.value for member in ConflictSubtype)
 _VALID_WINNERS = frozenset({"NEW", "EXISTING", "NONE"})
+_PRESCREEN_TOKEN_RE = re.compile(
+    r"v\d+(?:\.\d+)+"
+    r"|\d+(?:[.,:/-]\d+)*%?"
+    r"|[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u0e00-\u0eff\u1780-\u17ff\u1000-\u109f]"
+    r"|[^\W_]+",
+    re.UNICODE,
+)
+_PRESCREEN_STOPWORDS: frozenset[str] = frozenset(
+    {
+        # English function words
+        "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "have",
+        "has", "had", "not", "but", "all", "any", "can", "will", "shall", "should", "must",
+        "may", "might", "into", "over", "under", "about", "above", "below", "between",
+        "through", "during", "before", "after", "their", "there", "these", "those", "which",
+        "while", "where", "when", "what", "who", "whom", "whose", "been", "being", "also",
+        "only", "more", "most", "some", "such", "than", "then", "very", "each", "every", "other",
+        "per", "our", "your", "its", "they", "them", "you", "she", "him", "her", "his",
+        # Vietnamese function words
+        "của", "và", "các", "cho", "với", "trong", "trên", "dưới", "từ", "đến", "tại",
+        "được", "đang", "đã", "sẽ", "phải", "này", "nào", "những", "một", "hai", "theo",
+        "như", "khi", "nếu", "thì", "về", "còn", "cũng", "hoặc", "hay", "nhưng", "bởi",
+        "qua", "sau", "trước", "giữa", "không", "chưa", "chỉ", "rằng", "để", "vào", "ra",
+    }
+)
 
 CONFLICT_CLASSIFICATION_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -212,6 +241,8 @@ class ConflictCandidate:
     existing_authority_tier: int | None = None
     existing_effective_from_iso: str | None = None
     existing_scope_tags: tuple[str, ...] = ()
+    new_logical_source_id: str | None = None
+    existing_logical_source_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.new_authority_tier is None and self.new_version is not None:
@@ -244,11 +275,54 @@ class ClassifiedConflictDecision:
 
 
 @dataclass(frozen=True, slots=True)
+class ConflictPrescreenStats:
+    total_input: int = 0
+    passed: int = 0
+    skipped_ineligible: int = 0
+    skipped_revoked_or_inactive: int = 0
+    skipped_duplicate_text: int = 0
+    skipped_same_lineage_superseded: int = 0
+    skipped_low_overlap_unrelated: int = 0
+
+    @property
+    def skipped_total(self) -> int:
+        return (
+            self.skipped_ineligible
+            + self.skipped_revoked_or_inactive
+            + self.skipped_duplicate_text
+            + self.skipped_same_lineage_superseded
+            + self.skipped_low_overlap_unrelated
+        )
+
+    @property
+    def reduction_ratio(self) -> float:
+        if self.total_input <= 0:
+            return 0.0
+        return round(self.skipped_total / self.total_input, 4)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "total_input": self.total_input,
+            "passed": self.passed,
+            "skipped_total": self.skipped_total,
+            "skipped_ineligible": self.skipped_ineligible,
+            "skipped_revoked_or_inactive": self.skipped_revoked_or_inactive,
+            "skipped_duplicate_text": self.skipped_duplicate_text,
+            "skipped_same_lineage_superseded": self.skipped_same_lineage_superseded,
+            "skipped_low_overlap_unrelated": self.skipped_low_overlap_unrelated,
+            "reduction_ratio": self.reduction_ratio,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class ConflictClassificationResult:
     decisions: list[ClassifiedConflictDecision]
     degraded: bool = False
     degraded_reason: str | None = None
     token_usage: dict[str, Any] = field(default_factory=dict)
+    split_retry_batches: int = 0
+    split_retry_recovered: int = 0
+    split_retry_failed: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -259,6 +333,7 @@ class PersistConflictSummary:
     ignored_non_conflicts: int = 0
     skipped_manual_hitl: int = 0
     contradiction_edge_cap_hits: int = 0
+    skipped_revoked_or_ineligible: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,6 +349,8 @@ class ResolveDocumentConflictsResult:
     degraded_reason: str | None = None
     skipped: str | None = None
     token_usage: dict[str, Any] = field(default_factory=dict)
+    prescreen_stats: dict[str, Any] = field(default_factory=dict)
+    split_retry_recovered: int = 0
 
     def to_payload_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -288,6 +365,10 @@ class ResolveDocumentConflictsResult:
             "degraded_reason": self.degraded_reason,
             "token_usage": self.token_usage,
         }
+        if self.prescreen_stats:
+            out["prescreen_stats"] = self.prescreen_stats
+        if self.split_retry_recovered > 0:
+            out["split_retry_recovered"] = self.split_retry_recovered
         if self.skipped is not None:
             out["skipped"] = self.skipped
         return out
@@ -558,6 +639,7 @@ async def _list_active_cross_document_version_ids(
             Document.id != exclude_document_id,
             Document.is_active.is_(True),
             Document.status.not_in(_BLOCKED_DOCUMENT_STATUSES),
+            DocumentVersion.knowledge_eligible.is_(True),
             DocumentVersion.search_status.in_(_READY_SEARCH_STATUSES),
             DocumentVersion.status.not_in(_BLOCKED_VERSION_STATUSES),
             DocumentVersion.valid_from <= now_utc,
@@ -609,6 +691,181 @@ def _extract_content_vector(point: dict[str, Any]) -> list[float] | None:
     return None
 
 
+def _normalize_for_duplicate_check(raw: str) -> str:
+    """Normalize text for deterministic duplicate detection while preserving all digits & polarity words."""
+    norm = unicodedata.normalize("NFKC", normalize_text(raw or "")).casefold()
+    tokens = _PRESCREEN_TOKEN_RE.findall(norm)
+    return " ".join(tokens)
+
+
+def _has_non_ascii_letters(raw: str) -> bool:
+    return any(ord(ch) > 127 and ch.isalpha() for ch in (raw or ""))
+
+
+def _prescreen_content_stems(raw: str) -> set[str]:
+    """Extract normalized meaningful tokens & 4-char stems for low-overlap unrelated screening."""
+    norm = unicodedata.normalize("NFKC", normalize_text(raw or "")).casefold()
+    stems: set[str] = set()
+    for tok in _PRESCREEN_TOKEN_RE.findall(norm):
+        if tok in _PRESCREEN_STOPWORDS:
+            continue
+        # Keep numbers, versions, CJK chars, and multi-char words/codes.
+        if len(tok) == 1 and tok.isascii() and tok.isalpha():
+            continue
+        stems.add(tok)
+        if len(tok) >= 5 and tok.isalpha():
+            stems.add(tok[:4])
+    return stems
+
+
+def screen_conflict_candidates(
+    candidates: Sequence[ConflictCandidate],
+    *,
+    now_utc: datetime | None = None,
+    min_lexical_overlap: float | None = None,
+    high_cosine_bypass: float | None = None,
+) -> tuple[list[ConflictCandidate], ConflictPrescreenStats]:
+    """Stage A deterministic pre-screen removing non-actionable pairs BEFORE LLM classification.
+
+    Excludes:
+    1. ``knowledge_eligible=False`` versions (W35-01).
+    2. Revoked / inactive / failed / non-search-ready versions.
+    3. Same-lineage or temporally superseded historical pairs (same doc/version/logical_source,
+       direct ``supersedes_id`` link, or expired ``valid_to <= now``).
+    4. Exact or normalized-equivalent duplicate text pairs (zero numeric/polarity delta).
+    5. Low-overlap unrelated pairs below the high-cosine bypass without semantic conflict signals,
+       with a cross-lingual guard so bilingual Vietnamese/English conflicts are never dropped.
+    """
+    now = _as_utc(now_utc) or datetime.now(UTC)
+    min_overlap = float(
+        min_lexical_overlap
+        if min_lexical_overlap is not None
+        else getattr(settings, "conflict_prescreen_min_lexical_overlap", 0.12)
+    )
+    cosine_bypass = float(
+        high_cosine_bypass
+        if high_cosine_bypass is not None
+        else getattr(settings, "conflict_prescreen_high_cosine_bypass", 0.86)
+    )
+
+    kept: list[ConflictCandidate] = []
+    skipped_ineligible = 0
+    skipped_revoked_or_inactive = 0
+    skipped_duplicate_text = 0
+    skipped_same_lineage_superseded = 0
+    skipped_low_overlap_unrelated = 0
+
+    for cand in candidates:
+        n_ver = cand.new_version
+        e_ver = cand.existing_version
+
+        # 1. Revoked / blocked / non-ready version guard.
+        if any(
+            ver is not None
+            and (
+                ver.status in _BLOCKED_VERSION_STATUSES
+                or ver.search_status not in _READY_SEARCH_STATUSES
+            )
+            for ver in (n_ver, e_ver)
+        ):
+            skipped_revoked_or_inactive += 1
+            continue
+
+        # 2. Hard knowledge_eligible=True guard (W35-01).
+        if any(
+            ver is not None and not bool(getattr(ver, "knowledge_eligible", False))
+            for ver in (n_ver, e_ver)
+        ):
+            skipped_ineligible += 1
+            continue
+
+        # 3. Same-lineage or temporally superseded historical pair guard.
+        n_valid_to = _as_utc(n_ver.valid_to) if n_ver is not None else None
+        e_valid_to = _as_utc(e_ver.valid_to) if e_ver is not None else None
+        same_lineage = (
+            cand.new_document_id == cand.existing_document_id
+            or cand.new_version_id == cand.existing_version_id
+            or (
+                bool(cand.new_logical_source_id)
+                and bool(cand.existing_logical_source_id)
+                and cand.new_logical_source_id == cand.existing_logical_source_id
+            )
+            or (n_ver is not None and n_ver.supersedes_id == cand.existing_version_id)
+            or (e_ver is not None and e_ver.supersedes_id == cand.new_version_id)
+            or (n_valid_to is not None and n_valid_to <= now)
+            or (e_valid_to is not None and e_valid_to <= now)
+        )
+        if same_lineage:
+            skipped_same_lineage_superseded += 1
+            continue
+
+        # 4. Exact or normalized duplicate text guard (formatting/case/punctuation insensitive).
+        if cand.new_content_hash and cand.new_content_hash == cand.existing_content_hash:
+            skipped_duplicate_text += 1
+            continue
+        norm_new = _normalize_for_duplicate_check(cand.new_text)
+        norm_ex = _normalize_for_duplicate_check(cand.existing_text)
+        if not norm_new or not norm_ex or norm_new == norm_ex:
+            skipped_duplicate_text += 1
+            continue
+
+        # 5. Low-overlap unrelated pair guard (preserving high-cosine, semantic signals & bilingual pairs).
+        if float(cand.cosine_similarity) < cosine_bypass:
+            stems_a = _prescreen_content_stems(cand.new_text)
+            stems_b = _prescreen_content_stems(cand.existing_text)
+            shared = stems_a & stems_b
+            # Count shared non-numeric topic stems so two unrelated topics that both happen to contain
+            # different numbers (e.g. "30 days" vs "22:00") are not misclassified as a numeric conflict.
+            shared_topic = {tok for tok in shared if not tok[0].isdigit()}
+            topic_a = {tok for tok in stems_a if not tok[0].isdigit()}
+            topic_b = {tok for tok in stems_b if not tok[0].isdigit()}
+            denom = max(1, min(len(topic_a), len(topic_b)))
+            overlap_coeff = len(shared_topic) / denom
+            cross_lingual = _has_non_ascii_letters(cand.new_text) != _has_non_ascii_letters(
+                cand.existing_text
+            )
+            if cross_lingual:
+                # Bilingual safety guard: only drop cross-lingual pairs when both cosine is low
+                # AND there are zero shared entities/numbers/codes and no structural signal.
+                if float(cand.cosine_similarity) < min(0.78, cosine_bypass) and len(shared) == 0:
+                    is_contra, _is_supp, is_super = detect_semantic_signals(
+                        cand.new_text,
+                        cand.existing_text,
+                        same_document=False,
+                    )
+                    if not (is_contra or is_super):
+                        skipped_low_overlap_unrelated += 1
+                        continue
+            else:
+                if len(shared_topic) < 2 or overlap_coeff < min_overlap:
+                    # Only let semantic conflict signals bypass when passages share at least 1 topic stem;
+                    # zero shared topic words at low cosine indicates genuinely unrelated passages.
+                    if len(shared_topic) == 0:
+                        skipped_low_overlap_unrelated += 1
+                        continue
+                    is_contra, _is_supp, is_super = detect_semantic_signals(
+                        cand.new_text,
+                        cand.existing_text,
+                        same_document=False,
+                    )
+                    if not (is_contra or is_super):
+                        skipped_low_overlap_unrelated += 1
+                        continue
+
+        kept.append(cand)
+
+    stats = ConflictPrescreenStats(
+        total_input=len(candidates),
+        passed=len(kept),
+        skipped_ineligible=skipped_ineligible,
+        skipped_revoked_or_inactive=skipped_revoked_or_inactive,
+        skipped_duplicate_text=skipped_duplicate_text,
+        skipped_same_lineage_superseded=skipped_same_lineage_superseded,
+        skipped_low_overlap_unrelated=skipped_low_overlap_unrelated,
+    )
+    return kept, stats
+
+
 async def discover_conflict_candidates(
     session: AsyncSession,
     *,
@@ -619,9 +876,29 @@ async def discover_conflict_candidates(
     new_document: Document,
     new_version: DocumentVersion,
     now_utc: datetime | None = None,
+    prescreen_stats_out: dict[str, Any] | None = None,
 ) -> list[ConflictCandidate]:
     """Stage 2A: Discover top cross-document candidate pairs strictly within one partition."""
     now = _as_utc(now_utc) or datetime.now(UTC)
+
+    # 0. Stage A early exit: ineligible or revoked versions NEVER enter conflict discovery (W35-01/05).
+    if not bool(getattr(new_version, "knowledge_eligible", False)):
+        if prescreen_stats_out is not None:
+            prescreen_stats_out.update(
+                ConflictPrescreenStats(total_input=0, passed=0, skipped_ineligible=1).to_dict()
+            )
+        return []
+    if (
+        new_version.status in _BLOCKED_VERSION_STATUSES
+        or new_version.search_status not in _READY_SEARCH_STATUSES
+    ):
+        if prescreen_stats_out is not None:
+            prescreen_stats_out.update(
+                ConflictPrescreenStats(
+                    total_input=0, passed=0, skipped_revoked_or_inactive=1
+                ).to_dict()
+            )
+        return []
 
     # 1. Early exit when no other active cross-document version exists in the partition.
     active_other_version_ids = await _list_active_cross_document_version_ids(
@@ -734,6 +1011,7 @@ async def discover_conflict_candidates(
         {"key": "project_id", "match": {"value": project_id}},
         {"key": "tenant_id", "match": {"value": tenant_id}},
         {"key": "security_partition_id", "match": {"value": security_partition_id}},
+        {"key": "knowledge_eligible", "match": {"value": True}},
     ]
     if use_version_filter:
         must_conditions.append(
@@ -850,6 +1128,7 @@ async def discover_conflict_candidates(
                 Document.id != new_document.id,
                 Document.is_active.is_(True),
                 Document.status.not_in(_BLOCKED_DOCUMENT_STATUSES),
+                DocumentVersion.knowledge_eligible.is_(True),
                 DocumentVersion.search_status.in_(_READY_SEARCH_STATUSES),
                 DocumentVersion.status.not_in(_BLOCKED_VERSION_STATUSES),
                 DocumentVersion.valid_from <= now,
@@ -926,13 +1205,12 @@ async def discover_conflict_candidates(
                 continue
         filtered.append(entry)
 
-    # Sort deterministically by (-cosine_similarity, new_unit_id, existing_unit_id) and bound.
+    # Sort deterministically by (-cosine_similarity, new_unit_id, existing_unit_id),
+    # run Stage A deterministic pre-screening BEFORE capping so noise never evicts real conflicts.
     filtered.sort(key=lambda item: (-item[0], item[1], item[2]))
-    capped = filtered[: int(settings.conflict_max_pairs_per_version)]
-
-    candidates: list[ConflictCandidate] = []
-    for idx, (score, _n_uid, _e_uid, pk, new_unit, ex_unit, ex_ver, ex_doc) in enumerate(capped):
-        candidates.append(
+    raw_candidates: list[ConflictCandidate] = []
+    for idx, (score, _n_uid, _e_uid, pk, new_unit, ex_unit, ex_ver, ex_doc) in enumerate(filtered):
+        raw_candidates.append(
             ConflictCandidate(
                 pair_id=f"pair-{idx}-{pk[:8]}",
                 pair_key=pk,
@@ -955,8 +1233,35 @@ async def discover_conflict_candidates(
                 existing_section_path=ex_unit.section_path or "",
                 existing_text=existing_texts.get(ex_unit.id, ""),
                 existing_security_partition_id=security_partition_id,
+                new_logical_source_id=new_document.logical_source_id,
+                existing_logical_source_id=ex_doc.logical_source_id,
             )
         )
+
+    screened, p_stats = screen_conflict_candidates(raw_candidates, now_utc=now)
+    if prescreen_stats_out is not None:
+        prescreen_stats_out.update(p_stats.to_dict())
+    if p_stats.skipped_total > 0:
+        log.info(
+            "Conflict Stage A pre-screen project=%s version=%s input=%d passed=%d "
+            "skipped=%d (dup=%d lineage=%d low_overlap=%d inelig=%d revoked=%d) reduction=%.1f%%",
+            project_id,
+            new_version.id,
+            p_stats.total_input,
+            p_stats.passed,
+            p_stats.skipped_total,
+            p_stats.skipped_duplicate_text,
+            p_stats.skipped_same_lineage_superseded,
+            p_stats.skipped_low_overlap_unrelated,
+            p_stats.skipped_ineligible,
+            p_stats.skipped_revoked_or_inactive,
+            p_stats.reduction_ratio * 100.0,
+        )
+
+    max_pairs = int(settings.conflict_max_pairs_per_version)
+    candidates = screened[:max_pairs]
+    for idx, cand in enumerate(candidates):
+        cand.pair_id = f"pair-{idx}-{cand.pair_key[:8]}"
     return candidates
 
 
@@ -1119,6 +1424,47 @@ def _parse_classifier_item(
     )
 
 
+async def _invoke_classifier_batch(
+    batch: Sequence[ConflictCandidate],
+    *,
+    llm: Any,
+    response_format: dict[str, Any] | None,
+    timeout: float,
+) -> tuple[dict[str, ClassifiedConflictDecision], str | None]:
+    """Execute one LLM classification call for *batch* and return ``(valid_by_pair_id, error_reason)``."""
+    messages = _build_classifier_messages(batch)
+    try:
+        raw_content = await asyncio.wait_for(
+            llm.complete(
+                messages,
+                response_format=response_format,
+                temperature=0.0,
+            ),
+            timeout=timeout,
+        )
+    except TimeoutError:
+        return {}, "classifier_timeout"
+    except Exception as exc:  # noqa: BLE001 - explicit fail-closed degraded fallback
+        return {}, f"classifier_request_failed:{type(exc).__name__}"
+
+    parsed = decode_json_object(raw_content) if isinstance(raw_content, str) else None
+    raw_items = parsed.get("items") if isinstance(parsed, dict) else None
+    if not isinstance(raw_items, list):
+        return {}, "classifier_invalid_json"
+
+    items_by_pair_id: dict[str, Any] = {}
+    for raw_item in raw_items:
+        if isinstance(raw_item, dict) and isinstance(raw_item.get("pair_id"), str):
+            items_by_pair_id[raw_item["pair_id"]] = raw_item
+
+    valid_by_pair_id: dict[str, ClassifiedConflictDecision] = {}
+    for cand in batch:
+        parsed_item = _parse_classifier_item(items_by_pair_id.get(cand.pair_id), cand)
+        if parsed_item is not None:
+            valid_by_pair_id[cand.pair_id] = parsed_item
+    return valid_by_pair_id, None
+
+
 async def classify_conflict_candidates(
     candidates: Sequence[ConflictCandidate],
     *,
@@ -1129,7 +1475,13 @@ async def classify_conflict_candidates(
     document_version_id: str = "",
     timeout_seconds: float | None = None,
 ) -> ConflictClassificationResult:
-    """Stage 2B: Classify conflict pairs in bounded batches with fail-closed degraded fallback."""
+    """Stage 2B: Classify conflict pairs in bounded batches with adaptive batch-split retry.
+
+    When a multi-pair batch (``len(batch) > 1``) hits timeout, invalid JSON, transient failure,
+    or partial missing/malformed items, retries the failed/missing candidates ONCE at ``batch=1``
+    under bounded concurrency & backoff before failing closed to deterministic ``degraded_fallback``
+    (which NEVER produces ``ACTIVE`` / ``AUTO_POLICY``).
+    """
     if not candidates:
         return ConflictClassificationResult(decisions=[], degraded=False, degraded_reason=None)
 
@@ -1137,6 +1489,11 @@ async def classify_conflict_candidates(
         timeout_seconds if timeout_seconds is not None else settings.conflict_classifier_timeout_seconds
     )
     batch_size = max(1, int(settings.conflict_classifier_batch_size))
+    max_concurrency = max(1, int(getattr(settings, "conflict_classifier_max_concurrency", 2)))
+    split_backoff = max(
+        0.0,
+        float(getattr(settings, "conflict_classifier_split_retry_backoff_seconds", 0.25)),
+    )
 
     with token_usage_scope(
         component="conflict_classifier",
@@ -1164,91 +1521,151 @@ async def classify_conflict_candidates(
         decisions: list[ClassifiedConflictDecision] = []
         any_degraded = False
         first_degraded_reason: str | None = None
+        split_retry_batches = 0
+        split_retry_recovered = 0
+        split_retry_failed = 0
         response_format = _desired_classifier_response_format()
+        sem = asyncio.Semaphore(max_concurrency)
+
+        async def _retry_single_candidate(
+            cand: ConflictCandidate,
+            fallback_reason: str,
+        ) -> tuple[ClassifiedConflictDecision, str | None]:
+            async with sem:
+                single_valid, single_err = await _invoke_classifier_batch(
+                    [cand],
+                    llm=llm,
+                    response_format=response_format,
+                    timeout=resolved_timeout,
+                )
+            recovered = single_valid.get(cand.pair_id)
+            if recovered is not None:
+                return recovered, None
+            eff_reason = single_err or fallback_reason
+            return _fallback_classify_candidate(cand, reason=eff_reason), eff_reason
 
         for start in range(0, len(candidates), batch_size):
             batch = candidates[start : start + batch_size]
-            messages = _build_classifier_messages(batch)
-            try:
-                raw_content = await asyncio.wait_for(
-                    llm.complete(
-                        messages,
-                        response_format=response_format,
-                        temperature=0.0,
-                    ),
-                    timeout=resolved_timeout,
-                )
-            except TimeoutError:
-                reason = "classifier_timeout"
-                any_degraded = True
-                first_degraded_reason = first_degraded_reason or reason
-                _record_degraded_event(
-                    project_id=project_id,
-                    document_version_id=document_version_id,
-                    pair_count=len(batch),
-                    reason=reason,
-                )
-                decisions.extend(_fallback_classify_candidate(c, reason=reason) for c in batch)
-                continue
-            except Exception as exc:  # noqa: BLE001 - explicit fail-closed degraded fallback
-                reason = f"classifier_request_failed:{type(exc).__name__}"
-                any_degraded = True
-                first_degraded_reason = first_degraded_reason or reason
-                _record_degraded_event(
-                    project_id=project_id,
-                    document_version_id=document_version_id,
-                    pair_count=len(batch),
-                    reason=reason,
-                )
-                decisions.extend(_fallback_classify_candidate(c, reason=reason) for c in batch)
-                continue
+            valid_map, batch_err = await _invoke_classifier_batch(
+                batch,
+                llm=llm,
+                response_format=response_format,
+                timeout=resolved_timeout,
+            )
 
-            parsed = decode_json_object(raw_content) if isinstance(raw_content, str) else None
-            raw_items = parsed.get("items") if isinstance(parsed, dict) else None
-            if not isinstance(raw_items, list):
-                reason = "classifier_invalid_json"
-                any_degraded = True
-                first_degraded_reason = first_degraded_reason or reason
-                _record_degraded_event(
-                    project_id=project_id,
-                    document_version_id=document_version_id,
-                    pair_count=len(batch),
-                    reason=reason,
-                )
-                decisions.extend(_fallback_classify_candidate(c, reason=reason) for c in batch)
-                continue
-
-            items_by_pair_id: dict[str, Any] = {}
-            for raw_item in raw_items:
-                if isinstance(raw_item, dict) and isinstance(raw_item.get("pair_id"), str):
-                    items_by_pair_id[raw_item["pair_id"]] = raw_item
-
-            malformed_count = 0
-            for cand in batch:
-                parsed_item = _parse_classifier_item(items_by_pair_id.get(cand.pair_id), cand)
-                if parsed_item is None:
-                    malformed_count += 1
-                    decisions.append(
-                        _fallback_classify_candidate(cand, reason="classifier_malformed_item")
+            if batch_err is not None:
+                if len(batch) > 1:
+                    # Adaptive batch-splitting retry ONCE (batch -> single-pair) before failing closed.
+                    split_retry_batches += 1
+                    log.warning(
+                        "Conflict classifier batch failed project=%s version=%s batch_size=%d "
+                        "reason=%s; splitting into single-pair retries (max_concurrency=%d)",
+                        project_id,
+                        document_version_id,
+                        len(batch),
+                        batch_err,
+                        max_concurrency,
                     )
+                    if split_backoff > 0:
+                        await asyncio.sleep(split_backoff)
+                    retry_results = await asyncio.gather(
+                        *(_retry_single_candidate(c, batch_err) for c in batch)
+                    )
+                    failed_reasons: dict[str, int] = defaultdict(int)
+                    for dec, fail_reason in retry_results:
+                        decisions.append(dec)
+                        if fail_reason is None:
+                            split_retry_recovered += 1
+                        else:
+                            split_retry_failed += 1
+                            any_degraded = True
+                            first_degraded_reason = first_degraded_reason or fail_reason
+                            failed_reasons[fail_reason] += 1
+                    for r_key, r_cnt in failed_reasons.items():
+                        _record_degraded_event(
+                            project_id=project_id,
+                            document_version_id=document_version_id,
+                            pair_count=r_cnt,
+                            reason=r_key,
+                        )
                 else:
-                    decisions.append(parsed_item)
-            if malformed_count > 0:
-                reason = "classifier_malformed_item"
-                any_degraded = True
-                first_degraded_reason = first_degraded_reason or reason
+                    any_degraded = True
+                    first_degraded_reason = first_degraded_reason or batch_err
+                    _record_degraded_event(
+                        project_id=project_id,
+                        document_version_id=document_version_id,
+                        pair_count=1,
+                        reason=batch_err,
+                    )
+                    decisions.append(_fallback_classify_candidate(batch[0], reason=batch_err))
+                continue
+
+            # Partial batch check: keep valid items; retry missing/malformed items once when batch > 1.
+            missing_cands = [cand for cand in batch if cand.pair_id not in valid_map]
+            recovered_missing: dict[str, ClassifiedConflictDecision] = {}
+            failed_missing_reasons: dict[str, int] = defaultdict(int)
+            if missing_cands:
+                if len(batch) > 1:
+                    split_retry_batches += 1
+                    if split_backoff > 0:
+                        await asyncio.sleep(split_backoff)
+                    retry_results = await asyncio.gather(
+                        *(
+                            _retry_single_candidate(c, "classifier_malformed_item")
+                            for c in missing_cands
+                        )
+                    )
+                    for cand, (dec, fail_reason) in zip(missing_cands, retry_results, strict=True):
+                        recovered_missing[cand.pair_id] = dec
+                        if fail_reason is None:
+                            split_retry_recovered += 1
+                        else:
+                            split_retry_failed += 1
+                            any_degraded = True
+                            first_degraded_reason = first_degraded_reason or fail_reason
+                            failed_missing_reasons[fail_reason] += 1
+                else:
+                    any_degraded = True
+                    first_degraded_reason = first_degraded_reason or "classifier_malformed_item"
+                    recovered_missing[missing_cands[0].pair_id] = _fallback_classify_candidate(
+                        missing_cands[0], reason="classifier_malformed_item"
+                    )
+                    failed_missing_reasons["classifier_malformed_item"] += 1
+
+            for cand in batch:
+                if cand.pair_id in valid_map:
+                    decisions.append(valid_map[cand.pair_id])
+                else:
+                    decisions.append(recovered_missing[cand.pair_id])
+
+            for r_key, r_cnt in failed_missing_reasons.items():
                 _record_degraded_event(
                     project_id=project_id,
                     document_version_id=document_version_id,
-                    pair_count=malformed_count,
-                    reason=reason,
+                    pair_count=r_cnt,
+                    reason=r_key,
                 )
 
+        summary_usage = ledger.to_summary()
+        if split_retry_batches > 0:
+            log.info(
+                "Conflict classifier split-retry summary project=%s version=%s "
+                "split_batches=%d recovered=%d failed=%d llm_tokens=%d",
+                project_id,
+                document_version_id,
+                split_retry_batches,
+                split_retry_recovered,
+                split_retry_failed,
+                int((summary_usage.get("totals") or {}).get("total_tokens", 0) or 0),
+            )
         return ConflictClassificationResult(
             decisions=decisions,
             degraded=any_degraded,
             degraded_reason=first_degraded_reason,
-            token_usage=ledger.to_summary(),
+            token_usage=summary_usage,
+            split_retry_batches=split_retry_batches,
+            split_retry_recovered=split_retry_recovered,
+            split_retry_failed=split_retry_failed,
         )
 
 
@@ -1507,6 +1924,216 @@ async def _upsert_contradicts_edge_guarded(
 # ---------------------------------------------------------------------------
 
 
+def _is_postgres_session(session: AsyncSession) -> bool:
+    bind = session.get_bind()
+    return bind is not None and getattr(bind.dialect, "name", "") == "postgresql"
+
+
+def _build_audit_entry(
+    *,
+    action: str,
+    actor: str,
+    reason: str,
+    from_status: str | None,
+    to_status: str,
+    now_utc: datetime,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "action": action,
+        "actor": actor,
+        "reason": reason,
+        "from_status": from_status,
+        "to_status": to_status,
+        "timestamp": now_utc.isoformat(),
+    }
+    if extra:
+        entry.update(extra)
+    return entry
+
+
+def _not_human_hitl_locked_sql():
+    """SQL predicate matching rows that are NOT human HITL-locked (atomic ON CONFLICT guard)."""
+    kcr_tbl = KnowledgeConflictResolution.__table__
+    return and_(
+        kcr_tbl.c.resolution_mode != ConflictResolutionMode.MANUAL_HITL.value,
+        not_(
+            and_(
+                kcr_tbl.c.resolution_mode == ConflictResolutionMode.KEEP_BOTH_SCOPED.value,
+                kcr_tbl.c.resolved_by.is_not(None),
+                func.btrim(kcr_tbl.c.resolved_by) != "",
+                not_(kcr_tbl.c.resolved_by.like("system:%")),
+            )
+        ),
+    )
+
+
+async def _acquire_pair_advisory_locks(
+    session: AsyncSession,
+    *,
+    project_id: str,
+    pair_keys: Sequence[str],
+) -> None:
+    """Acquire deterministic 64-bit PostgreSQL transaction-scoped advisory locks sorted by pair_key."""
+    if not _is_postgres_session(session):
+        return
+    for pk in sorted({k for k in pair_keys if k}):
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+            {"lock_key": f"{project_id}:{pk}"},
+        )
+
+
+def _is_side_revoked_or_ineligible(
+    doc: Document | None,
+    ver: DocumentVersion | None,
+    *,
+    now: datetime,
+) -> bool:
+    if doc is not None and (not doc.is_active or doc.status in _BLOCKED_DOCUMENT_STATUSES):
+        return True
+    if ver is not None:
+        if (
+            ver.status in _BLOCKED_VERSION_STATUSES
+            or ver.search_status not in _READY_SEARCH_STATUSES
+            or not bool(getattr(ver, "knowledge_eligible", False))
+        ):
+            return True
+        valid_to = _as_utc(ver.valid_to)
+        if valid_to is not None and valid_to <= now:
+            return True
+    return False
+
+
+async def _expire_conflict_row_for_revocation(
+    session: AsyncSession,
+    existing_row: KnowledgeConflictResolution,
+    *,
+    winner_invalidated: bool,
+    loser_invalidated: bool,
+    now: datetime,
+) -> None:
+    """Cleanly expire an existing open conflict when revocation occurs mid-conflict-processing."""
+    if winner_invalidated and existing_row.status in {
+        ConflictResolutionStatus.ACTIVE.value,
+        ConflictResolutionStatus.PENDING_REVIEW.value,
+        ConflictResolutionStatus.NEEDS_REVALIDATION.value,
+    }:
+        from_status = existing_row.status
+        await _delete_supersedes_edges_for_resolution(session, existing_row)
+        linked_con = await _find_linked_contradicts_edge(session, existing_row)
+        if linked_con is not None:
+            linked_con.metadata_json = {
+                **(linked_con.metadata_json or {}),
+                "is_candidate": False,
+                "resolution_status": ConflictResolutionStatus.REVOKED_WINNER.value,
+            }
+            session.add(linked_con)
+        existing_row.status = ConflictResolutionStatus.REVOKED_WINNER.value
+        existing_row.updated_at = now
+        _append_audit(
+            existing_row,
+            action="WINNER_REVOKED",
+            actor="system",
+            reason="revoked_or_ineligible_during_conflict_processing",
+            from_status=from_status,
+            to_status=ConflictResolutionStatus.REVOKED_WINNER.value,
+            now_utc=now,
+        )
+        session.add(existing_row)
+        await session.flush()
+    elif (
+        loser_invalidated
+        and existing_row.status == ConflictResolutionStatus.PENDING_REVIEW.value
+    ):
+        linked_con = await _find_linked_contradicts_edge(session, existing_row)
+        if linked_con is not None:
+            linked_con.metadata_json = {
+                **(linked_con.metadata_json or {}),
+                "is_candidate": False,
+                "resolution_status": ConflictResolutionStatus.DISMISSED_SCOPED.value,
+            }
+            session.add(linked_con)
+        existing_row.status = ConflictResolutionStatus.DISMISSED_SCOPED.value
+        existing_row.updated_at = now
+        _append_audit(
+            existing_row,
+            action="LOSER_REVOKED",
+            actor="system",
+            reason="loser_revoked_or_ineligible_during_conflict_processing",
+            from_status=ConflictResolutionStatus.PENDING_REVIEW.value,
+            to_status=ConflictResolutionStatus.DISMISSED_SCOPED.value,
+            now_utc=now,
+        )
+        session.add(existing_row)
+        await session.flush()
+
+
+def _apply_conflict_update_to_row(
+    target_row: KnowledgeConflictResolution,
+    *,
+    l_part: str,
+    w_part: str,
+    w_doc_id: str,
+    w_ver_id: str,
+    w_unit_id: str,
+    w_hash: str,
+    l_doc_id: str,
+    l_ver_id: str,
+    l_unit_id: str,
+    l_hash: str,
+    subtype: ConflictSubtype,
+    target_status: ConflictResolutionStatus,
+    target_mode: ConflictResolutionMode,
+    safe_confidence: float,
+    safe_cosine: float | None,
+    effective_valid_to: datetime | None,
+    scope_difference_summary: str | None,
+    reason: str,
+    effective_degraded: bool,
+    evidence_snapshot: dict[str, Any],
+    now: datetime,
+    resolved_by_val: str | None,
+    resolved_at_val: datetime | None,
+    audit_extra: dict[str, Any],
+) -> None:
+    """Apply an authoritative non-HITL update + REVALIDATED audit entry to an existing KCR row."""
+    prev_status = target_row.status
+    target_row.security_partition_id = l_part
+    target_row.winner_security_partition_id = w_part
+    target_row.winner_document_id = w_doc_id
+    target_row.winner_version_id = w_ver_id
+    target_row.winner_unit_id = w_unit_id
+    target_row.winner_content_hash = w_hash
+    target_row.loser_document_id = l_doc_id
+    target_row.loser_version_id = l_ver_id
+    target_row.loser_unit_id = l_unit_id
+    target_row.loser_content_hash = l_hash
+    target_row.conflict_subtype = subtype.value
+    target_row.status = target_status.value
+    target_row.resolution_mode = target_mode.value
+    target_row.confidence = safe_confidence
+    target_row.cosine_similarity = safe_cosine
+    target_row.effective_valid_to = effective_valid_to
+    target_row.scope_difference_summary = scope_difference_summary
+    target_row.reason = reason
+    target_row.degraded_fallback = effective_degraded
+    target_row.evidence_json = evidence_snapshot
+    target_row.updated_at = now
+    target_row.resolved_by = resolved_by_val
+    target_row.resolved_at = resolved_at_val
+    _append_audit(
+        target_row,
+        action="REVALIDATED",
+        actor="system",
+        reason=reason or subtype.value,
+        from_status=prev_status,
+        to_status=target_status.value,
+        now_utc=now,
+        extra=audit_extra,
+    )
+
+
 async def persist_conflict_decisions(
     session: AsyncSession,
     *,
@@ -1516,7 +2143,10 @@ async def persist_conflict_decisions(
     decisions: Sequence[ClassifiedConflictDecision],
     now_utc: datetime | None = None,
 ) -> PersistConflictSummary:
-    """Persist classified conflict decisions enforcing precedence, HITL lock & 5,000 edge cap."""
+    """Atomically persist classified conflict decisions enforcing canonical lock order,
+    duplicate-key safety (``uq_kcr_project_pair``), HITL lock preservation, mid-flight
+    revocation/eligibility guards, and the 5,000 ``CONTRADICTS`` edge cap.
+    """
     now = _as_utc(now_utc) or datetime.now(UTC)
     auto_superseded = 0
     pending_review = 0
@@ -1524,6 +2154,7 @@ async def persist_conflict_decisions(
     ignored_non_conflicts = 0
     skipped_manual_hitl = 0
     contradiction_edge_cap_hits = 0
+    skipped_revoked_or_ineligible = 0
 
     if not decisions:
         return PersistConflictSummary()
@@ -1531,7 +2162,10 @@ async def persist_conflict_decisions(
     min_auto_conf = float(settings.conflict_auto_supersede_min_confidence)
     scoped_min_cos = _effective_scoped_exception_min_cosine()
     edge_count_cache: dict[str, int] = {}
+    is_pg = _is_postgres_session(session)
 
+    # 1. Pre-normalize actionable decisions, deduplicate by pair_key within the batch, and sort by pair_key ASC.
+    prepared_by_pair: dict[str, dict[str, Any]] = {}
     for decision in decisions:
         subtype = decision.conflict_subtype
         cand = decision.candidate
@@ -1612,12 +2246,148 @@ async def persist_conflict_decisions(
             l_part = cand.existing_security_partition_id
 
         pair_key = compute_conflict_pair_key(w_ver_id, w_unit_id, l_ver_id, l_unit_id)
+        item = {
+            "pair_key": pair_key,
+            "decision": decision,
+            "subtype": subtype,
+            "safe_confidence": safe_confidence,
+            "safe_cosine": safe_cosine,
+            "effective_degraded": effective_degraded,
+            "w_doc_id": w_doc_id,
+            "w_ver_id": w_ver_id,
+            "w_ver": w_ver,
+            "w_unit_id": w_unit_id,
+            "w_hash": w_hash,
+            "w_sec": w_sec,
+            "w_part": w_part,
+            "l_doc_id": l_doc_id,
+            "l_ver_id": l_ver_id,
+            "l_ver": l_ver,
+            "l_unit_id": l_unit_id,
+            "l_hash": l_hash,
+            "l_sec": l_sec,
+            "l_part": l_part,
+        }
+        prev_item = prepared_by_pair.get(pair_key)
+        if prev_item is None or (
+            prev_item["effective_degraded"] and not effective_degraded
+        ) or (
+            prev_item["effective_degraded"] == effective_degraded
+            and safe_confidence > prev_item["safe_confidence"]
+        ):
+            prepared_by_pair[pair_key] = item
+
+    if not prepared_by_pair:
+        return PersistConflictSummary(
+            ignored_non_conflicts=ignored_non_conflicts,
+        )
+
+    ordered_items = [prepared_by_pair[pk] for pk in sorted(prepared_by_pair)]
+
+    # 2. Canonical lock stages 2 & 3 (non-blocking shared FOR KEY SHARE):
+    #    Document (id ASC) -> DocumentVersion (id ASC) BEFORE locking KCR rows (pair_key ASC).
+    #    Prevents AB-BA deadlocks with concurrent revoke_project_document AND gives an atomic
+    #    live visibility snapshot of revocations / eligibility flips!
+    involved_doc_ids = sorted(
+        {it["w_doc_id"] for it in ordered_items} | {it["l_doc_id"] for it in ordered_items}
+    )
+    involved_ver_ids = sorted(
+        {it["w_ver_id"] for it in ordered_items} | {it["l_ver_id"] for it in ordered_items}
+    )
+    live_docs_by_id = {
+        d.id: d
+        for d in (
+            await session.scalars(
+                select(Document)
+                .where(Document.id.in_(involved_doc_ids))
+                .order_by(Document.id.asc())
+                .with_for_update(key_share=True)
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+    }
+    live_vers_by_id = {
+        v.id: v
+        for v in (
+            await session.scalars(
+                select(DocumentVersion)
+                .where(DocumentVersion.id.in_(involved_ver_ids))
+                .order_by(DocumentVersion.id.asc())
+                .with_for_update(key_share=True)
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+    }
+
+    # 3. Canonical lock stage 4: Transaction-scoped 64-bit advisory locks sorted by pair_key ASC (PG).
+    await _acquire_pair_advisory_locks(
+        session,
+        project_id=project_id,
+        pair_keys=[it["pair_key"] for it in ordered_items],
+    )
+
+    for item in ordered_items:
+        pair_key: str = item["pair_key"]
+        decision: ClassifiedConflictDecision = item["decision"]
+        subtype: ConflictSubtype = item["subtype"]
+        safe_confidence: float = item["safe_confidence"]
+        safe_cosine: float | None = item["safe_cosine"]
+        effective_degraded: bool = item["effective_degraded"]
+
+        w_doc_id: str = item["w_doc_id"]
+        w_ver_id: str = item["w_ver_id"]
+        w_ver: DocumentVersion = live_vers_by_id.get(w_ver_id) or item["w_ver"]
+        w_unit_id: str = item["w_unit_id"]
+        w_hash: str = item["w_hash"]
+        w_sec: str = item["w_sec"]
+        w_part: str = item["w_part"]
+
+        l_doc_id: str = item["l_doc_id"]
+        l_ver_id: str = item["l_ver_id"]
+        l_ver: DocumentVersion = live_vers_by_id.get(l_ver_id) or item["l_ver"]
+        l_unit_id: str = item["l_unit_id"]
+        l_hash: str = item["l_hash"]
+        l_sec: str = item["l_sec"]
+        l_part: str = item["l_part"]
+
+        # Mid-flight revocation / eligibility flip check under FOR KEY SHARE.
+        w_invalid = _is_side_revoked_or_ineligible(live_docs_by_id.get(w_doc_id), w_ver, now=now)
+        l_invalid = _is_side_revoked_or_ineligible(live_docs_by_id.get(l_doc_id), l_ver, now=now)
+        if w_invalid or l_invalid:
+            existing_rev_row = await session.scalar(
+                select(KnowledgeConflictResolution)
+                .where(
+                    KnowledgeConflictResolution.project_id == project_id,
+                    KnowledgeConflictResolution.pair_key == pair_key,
+                )
+                .with_for_update()
+            )
+            if existing_rev_row is not None:
+                # Orient invalidation relative to the existing stored row's winner/loser.
+                row_w_invalid = (
+                    w_invalid if existing_rev_row.winner_version_id == w_ver_id else l_invalid
+                )
+                row_l_invalid = (
+                    l_invalid if existing_rev_row.loser_version_id == l_ver_id else w_invalid
+                )
+                await _expire_conflict_row_for_revocation(
+                    session,
+                    existing_rev_row,
+                    winner_invalidated=row_w_invalid,
+                    loser_invalidated=row_l_invalid,
+                    now=now,
+                )
+            skipped_revoked_or_ineligible += 1
+            continue
 
         existing_row = await session.scalar(
-            select(KnowledgeConflictResolution).where(
+            select(KnowledgeConflictResolution)
+            .where(
                 KnowledgeConflictResolution.project_id == project_id,
                 KnowledgeConflictResolution.pair_key == pair_key,
             )
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         if existing_row is not None and _is_human_hitl_locked(existing_row):
             skipped_manual_hitl += 1
@@ -1668,103 +2438,222 @@ async def persist_conflict_decisions(
             loser_section_path=l_sec,
             classifier_winner=decision.winner,
         )
+        audit_extra = {
+            "conflict_subtype": subtype.value,
+            "resolution_mode": target_mode.value,
+            "confidence": safe_confidence,
+            "degraded_fallback": effective_degraded,
+        }
+        resolved_by_val = (
+            "system:auto_policy"
+            if target_mode == ConflictResolutionMode.AUTO_POLICY
+            else None
+        )
+        resolved_at_val = now if target_mode == ConflictResolutionMode.AUTO_POLICY else None
 
-        if existing_row is None:
-            row = KnowledgeConflictResolution(
-                id=str(uuid.uuid4()),
-                tenant_id=tenant_id,
-                project_id=project_id,
-                security_partition_id=l_part,
-                winner_security_partition_id=w_part,
-                pair_key=pair_key,
-                winner_document_id=w_doc_id,
-                winner_version_id=w_ver_id,
-                winner_unit_id=w_unit_id,
-                winner_content_hash=w_hash,
-                loser_document_id=l_doc_id,
-                loser_version_id=l_ver_id,
-                loser_unit_id=l_unit_id,
-                loser_content_hash=l_hash,
-                conflict_subtype=subtype.value,
-                status=target_status.value,
-                resolution_mode=target_mode.value,
-                confidence=safe_confidence,
-                cosine_similarity=safe_cosine,
-                effective_valid_to=effective_valid_to,
-                scope_difference_summary=decision.scope_difference_summary,
-                reason=decision.reason,
-                degraded_fallback=effective_degraded,
-                evidence_json=evidence_snapshot,
-                audit_history_json=[],
-                resolved_by="system:auto_policy"
-                if target_mode == ConflictResolutionMode.AUTO_POLICY
-                else None,
-                resolved_at=now if target_mode == ConflictResolutionMode.AUTO_POLICY else None,
+        row: KnowledgeConflictResolution | None = None
+        if is_pg:
+            # Atomic PostgreSQL INSERT ... ON CONFLICT (project_id, pair_key) DO UPDATE
+            # preserving human HITL-locked rows strictly inside SQL.
+            insert_audit = [
+                _build_audit_entry(
+                    action="AUTO_DETECTED",
+                    actor="system",
+                    reason=decision.reason or subtype.value,
+                    from_status=None,
+                    to_status=target_status.value,
+                    now_utc=now,
+                    extra=audit_extra,
+                )
+            ]
+            update_audit = [
+                *(list(existing_row.audit_history_json or []) if existing_row is not None else []),
+                _build_audit_entry(
+                    action="REVALIDATED",
+                    actor="system",
+                    reason=decision.reason or subtype.value,
+                    from_status=existing_row.status if existing_row is not None else None,
+                    to_status=target_status.value,
+                    now_utc=now,
+                    extra=audit_extra,
+                ),
+            ]
+            insert_values: dict[str, Any] = {
+                "id": str(uuid.uuid4()),
+                "tenant_id": tenant_id,
+                "project_id": project_id,
+                "security_partition_id": l_part,
+                "winner_security_partition_id": w_part,
+                "pair_key": pair_key,
+                "winner_document_id": w_doc_id,
+                "winner_version_id": w_ver_id,
+                "winner_unit_id": w_unit_id,
+                "winner_content_hash": w_hash,
+                "loser_document_id": l_doc_id,
+                "loser_version_id": l_ver_id,
+                "loser_unit_id": l_unit_id,
+                "loser_content_hash": l_hash,
+                "conflict_subtype": subtype.value,
+                "status": target_status.value,
+                "resolution_mode": target_mode.value,
+                "confidence": safe_confidence,
+                "cosine_similarity": safe_cosine,
+                "effective_valid_to": effective_valid_to,
+                "scope_difference_summary": decision.scope_difference_summary,
+                "reason": decision.reason,
+                "degraded_fallback": effective_degraded,
+                "evidence_json": evidence_snapshot,
+                "audit_history_json": insert_audit,
+                "resolved_by": resolved_by_val,
+                "resolved_at": resolved_at_val,
+                "created_at": now,
+                "updated_at": now,
+            }
+            update_values: dict[str, Any] = {
+                "security_partition_id": l_part,
+                "winner_security_partition_id": w_part,
+                "winner_document_id": w_doc_id,
+                "winner_version_id": w_ver_id,
+                "winner_unit_id": w_unit_id,
+                "winner_content_hash": w_hash,
+                "loser_document_id": l_doc_id,
+                "loser_version_id": l_ver_id,
+                "loser_unit_id": l_unit_id,
+                "loser_content_hash": l_hash,
+                "conflict_subtype": subtype.value,
+                "status": target_status.value,
+                "resolution_mode": target_mode.value,
+                "confidence": safe_confidence,
+                "cosine_similarity": safe_cosine,
+                "effective_valid_to": effective_valid_to,
+                "scope_difference_summary": decision.scope_difference_summary,
+                "reason": decision.reason,
+                "degraded_fallback": effective_degraded,
+                "evidence_json": evidence_snapshot,
+                "audit_history_json": update_audit,
+                "resolved_by": resolved_by_val,
+                "resolved_at": resolved_at_val,
+                "updated_at": now,
+            }
+            upsert_stmt = (
+                pg_insert(KnowledgeConflictResolution)
+                .values(**insert_values)
+                .on_conflict_do_update(
+                    index_elements=["project_id", "pair_key"],
+                    set_=update_values,
+                    where=_not_human_hitl_locked_sql(),
+                )
+                .returning(KnowledgeConflictResolution.id)
             )
-            _append_audit(
-                row,
-                action="AUTO_DETECTED",
-                actor="system",
-                reason=decision.reason or subtype.value,
-                from_status=None,
-                to_status=target_status.value,
-                now_utc=now,
-                extra={
-                    "conflict_subtype": subtype.value,
-                    "resolution_mode": target_mode.value,
-                    "confidence": safe_confidence,
-                    "degraded_fallback": effective_degraded,
-                },
+            upserted_id = await session.scalar(upsert_stmt)
+            if upserted_id is None:
+                # Atomic SQL HITL guard skipped overwriting a human-locked row.
+                skipped_manual_hitl += 1
+                continue
+            row = await session.get(
+                KnowledgeConflictResolution,
+                str(upserted_id),
+                populate_existing=True,
             )
-            session.add(row)
-            await session.flush()
+            if row is None:
+                continue
         else:
-            row = existing_row
-            prev_status = row.status
-            row.security_partition_id = l_part
-            row.winner_security_partition_id = w_part
-            row.winner_document_id = w_doc_id
-            row.winner_version_id = w_ver_id
-            row.winner_unit_id = w_unit_id
-            row.winner_content_hash = w_hash
-            row.loser_document_id = l_doc_id
-            row.loser_version_id = l_ver_id
-            row.loser_unit_id = l_unit_id
-            row.loser_content_hash = l_hash
-            row.conflict_subtype = subtype.value
-            row.status = target_status.value
-            row.resolution_mode = target_mode.value
-            row.confidence = safe_confidence
-            row.cosine_similarity = safe_cosine
-            row.effective_valid_to = effective_valid_to
-            row.scope_difference_summary = decision.scope_difference_summary
-            row.reason = decision.reason
-            row.degraded_fallback = effective_degraded
-            row.evidence_json = evidence_snapshot
-            row.updated_at = now
-            if target_mode == ConflictResolutionMode.AUTO_POLICY:
-                row.resolved_by = "system:auto_policy"
-                row.resolved_at = now
+            # SQLite / non-PG SAVEPOINT-isolated upsert with race-safe IntegrityError recovery.
+            update_kwargs: dict[str, Any] = {
+                "l_part": l_part,
+                "w_part": w_part,
+                "w_doc_id": w_doc_id,
+                "w_ver_id": w_ver_id,
+                "w_unit_id": w_unit_id,
+                "w_hash": w_hash,
+                "l_doc_id": l_doc_id,
+                "l_ver_id": l_ver_id,
+                "l_unit_id": l_unit_id,
+                "l_hash": l_hash,
+                "subtype": subtype,
+                "target_status": target_status,
+                "target_mode": target_mode,
+                "safe_confidence": safe_confidence,
+                "safe_cosine": safe_cosine,
+                "effective_valid_to": effective_valid_to,
+                "scope_difference_summary": decision.scope_difference_summary,
+                "reason": decision.reason,
+                "effective_degraded": effective_degraded,
+                "evidence_snapshot": evidence_snapshot,
+                "now": now,
+                "resolved_by_val": resolved_by_val,
+                "resolved_at_val": resolved_at_val,
+                "audit_extra": audit_extra,
+            }
+            if existing_row is None:
+                candidate_row = KnowledgeConflictResolution(
+                    id=str(uuid.uuid4()),
+                    tenant_id=tenant_id,
+                    project_id=project_id,
+                    security_partition_id=l_part,
+                    winner_security_partition_id=w_part,
+                    pair_key=pair_key,
+                    winner_document_id=w_doc_id,
+                    winner_version_id=w_ver_id,
+                    winner_unit_id=w_unit_id,
+                    winner_content_hash=w_hash,
+                    loser_document_id=l_doc_id,
+                    loser_version_id=l_ver_id,
+                    loser_unit_id=l_unit_id,
+                    loser_content_hash=l_hash,
+                    conflict_subtype=subtype.value,
+                    status=target_status.value,
+                    resolution_mode=target_mode.value,
+                    confidence=safe_confidence,
+                    cosine_similarity=safe_cosine,
+                    effective_valid_to=effective_valid_to,
+                    scope_difference_summary=decision.scope_difference_summary,
+                    reason=decision.reason,
+                    degraded_fallback=effective_degraded,
+                    evidence_json=evidence_snapshot,
+                    audit_history_json=[],
+                    resolved_by=resolved_by_val,
+                    resolved_at=resolved_at_val,
+                )
+                _append_audit(
+                    candidate_row,
+                    action="AUTO_DETECTED",
+                    actor="system",
+                    reason=decision.reason or subtype.value,
+                    from_status=None,
+                    to_status=target_status.value,
+                    now_utc=now,
+                    extra=audit_extra,
+                )
+                try:
+                    async with session.begin_nested():
+                        session.add(candidate_row)
+                        await session.flush()
+                    row = candidate_row
+                except IntegrityError:
+                    # SAVEPOINT rolled back cleanly; reload winning row and respect HITL lock.
+                    raced_row = await session.scalar(
+                        select(KnowledgeConflictResolution).where(
+                            KnowledgeConflictResolution.project_id == project_id,
+                            KnowledgeConflictResolution.pair_key == pair_key,
+                        )
+                    )
+                    if raced_row is None:
+                        raise
+                    if _is_human_hitl_locked(raced_row):
+                        skipped_manual_hitl += 1
+                        continue
+                    async with session.begin_nested():
+                        _apply_conflict_update_to_row(raced_row, **update_kwargs)
+                        session.add(raced_row)
+                        await session.flush()
+                    row = raced_row
             else:
-                row.resolved_by = None
-                row.resolved_at = None
-            _append_audit(
-                row,
-                action="REVALIDATED",
-                actor="system",
-                reason=decision.reason or subtype.value,
-                from_status=prev_status,
-                to_status=target_status.value,
-                now_utc=now,
-                extra={
-                    "conflict_subtype": subtype.value,
-                    "resolution_mode": target_mode.value,
-                    "confidence": safe_confidence,
-                    "degraded_fallback": effective_degraded,
-                },
-            )
-            session.add(row)
-            await session.flush()
+                async with session.begin_nested():
+                    _apply_conflict_update_to_row(existing_row, **update_kwargs)
+                    session.add(existing_row)
+                    await session.flush()
+                row = existing_row
 
         # Sync KnowledgeGraphEdge according to target status.
         if target_status == ConflictResolutionStatus.ACTIVE:
@@ -1830,6 +2719,7 @@ async def persist_conflict_decisions(
         ignored_non_conflicts=ignored_non_conflicts,
         skipped_manual_hitl=skipped_manual_hitl,
         contradiction_edge_cap_hits=contradiction_edge_cap_hits,
+        skipped_revoked_or_ineligible=skipped_revoked_or_ineligible,
     )
 
 
@@ -1865,6 +2755,9 @@ async def _verify_live_document_gate(
         or doc_ver.status in _BLOCKED_VERSION_STATUSES
     ):
         return None, None, "version_not_search_ready_or_revoked"
+
+    if not bool(getattr(doc_ver, "knowledge_eligible", False)):
+        return None, None, "version_knowledge_ineligible"
 
     if _version_partition(doc_ver) != security_partition_id:
         return None, None, "security_partition_mismatch"
@@ -1924,7 +2817,8 @@ async def resolve_document_conflicts_service(
 
     source_id = doc.source_id
 
-    # Phase B: Stage 2A Discovery (Read-Only, NO source lease held).
+    # Phase B: Stage 2A Discovery + Stage A Deterministic Pre-Screening (Read-Only, NO source lease held).
+    prescreen_stats: dict[str, Any] = {}
     candidates = await discover_conflict_candidates(
         session,
         qdrant_client=qdrant_client,
@@ -1934,9 +2828,14 @@ async def resolve_document_conflicts_service(
         new_document=doc,
         new_version=doc_ver,
         now_utc=now_utc,
+        prescreen_stats_out=prescreen_stats,
     )
     if not candidates:
-        return ResolveDocumentConflictsResult(candidates_discovered=0, pairs_evaluated=0)
+        return ResolveDocumentConflictsResult(
+            candidates_discovered=0,
+            pairs_evaluated=0,
+            prescreen_stats=prescreen_stats,
+        )
 
     # Phase C: Stage 2B Classification (NO source lease held).
     # Release read-side ORM caches before network LLM I/O.
@@ -1950,11 +2849,16 @@ async def resolve_document_conflicts_service(
         document_version_id=document_version_id,
     )
 
-    # Phase D: Leased Authoritative Write Phase.
+    # Phase D: Leased Authoritative Write Phase with bounded 40P01 deadlock retry.
     if lease_session_factory is None:
         from sag_api.core.db import SessionLocal
 
         lease_session_factory = SessionLocal
+
+    from sag_api.services.document_service import (
+        deadlock_retry_backoff_seconds,
+        is_pg_deadlock_error,
+    )
 
     try:
         lease_ctx = acquire_source_processing_lease(
@@ -1965,144 +2869,174 @@ async def resolve_document_conflicts_service(
             delete_wait_timeout_seconds=0.2,
         )
         async with lease_ctx:
-            write_now = _as_utc(now_utc) or datetime.now(UTC)
+            max_phase_d_attempts = 3
+            for phase_d_attempt in range(max_phase_d_attempts):
+                try:
+                    write_now = _as_utc(now_utc) or datetime.now(UTC)
 
-            # 1. Re-check pause_requested on Job inside lease.
-            fresh_job = await session.get(Job, job_id, populate_existing=True)
-            if fresh_job is not None and (fresh_job.payload or {}).get("pause_requested"):
-                return ResolveDocumentConflictsResult(
-                    candidates_discovered=len(candidates),
-                    pairs_evaluated=len(cls_result.decisions),
-                    degraded=cls_result.degraded,
-                    degraded_reason=cls_result.degraded_reason,
-                    skipped="pause_requested",
-                    token_usage=cls_result.token_usage,
-                )
-
-            # 2. Re-verify source document / version / SourceProjectMapping inside lease.
-            live_doc, live_ver, live_skip = await _verify_live_document_gate(
-                session,
-                tenant_id=tenant_id,
-                project_id=project_id,
-                document_id=document_id,
-                document_version_id=document_version_id,
-                security_partition_id=security_partition_id,
-            )
-            if live_skip is not None or live_doc is None or live_ver is None:
-                return ResolveDocumentConflictsResult(
-                    candidates_discovered=len(candidates),
-                    pairs_evaluated=len(cls_result.decisions),
-                    degraded=cls_result.degraded,
-                    degraded_reason=cls_result.degraded_reason,
-                    skipped=f"invalidated_in_flight:{live_skip}",
-                    token_usage=cls_result.token_usage,
-                )
-
-            # 3. Re-verify every target existing (SearchUnit, DocumentVersion, Document, SourceProjectMapping).
-            target_unit_ids = sorted({d.candidate.existing_unit_id for d in cls_result.decisions})
-            new_unit_ids = sorted({d.candidate.new_unit_id for d in cls_result.decisions})
-            live_new_units = {
-                u.id: u
-                for u in (
-                    await session.scalars(
-                        select(SearchUnit)
-                        .where(
-                            SearchUnit.id.in_(new_unit_ids),
-                            SearchUnit.document_version_id == live_ver.id,
-                            SearchUnit.security_partition_id == security_partition_id,
+                    # 1. Re-check pause_requested on Job inside lease.
+                    fresh_job = await session.get(Job, job_id, populate_existing=True)
+                    if fresh_job is not None and (fresh_job.payload or {}).get("pause_requested"):
+                        return ResolveDocumentConflictsResult(
+                            candidates_discovered=len(candidates),
+                            pairs_evaluated=len(cls_result.decisions),
+                            degraded=cls_result.degraded,
+                            degraded_reason=cls_result.degraded_reason,
+                            skipped="pause_requested",
+                            token_usage=cls_result.token_usage,
+                            prescreen_stats=prescreen_stats,
+                            split_retry_recovered=cls_result.split_retry_recovered,
                         )
-                        .execution_options(populate_existing=True)
-                    )
-                ).all()
-            }
-            partition_expr = DocumentVersion.metadata_json["security_partition_id"].as_string()
-            live_target_rows = (
-                await session.execute(
-                    select(SearchUnit, DocumentVersion, Document)
-                    .join(DocumentVersion, DocumentVersion.id == SearchUnit.document_version_id)
-                    .join(Document, Document.id == DocumentVersion.document_id)
-                    .join(
-                        SourceProjectMapping,
-                        and_(
-                            SourceProjectMapping.source_id == Document.source_id,
-                            SourceProjectMapping.organization_id == tenant_id,
-                            SourceProjectMapping.project_id == project_id,
-                            SourceProjectMapping.state == "CONFIRMED",
-                        ),
-                    )
-                    .where(
-                        SearchUnit.id.in_(target_unit_ids),
-                        SearchUnit.security_partition_id == security_partition_id,
-                        Document.tenant_id == tenant_id,
-                        Document.project_id == project_id,
-                        Document.id != live_doc.id,
-                        Document.is_active.is_(True),
-                        Document.status.not_in(_BLOCKED_DOCUMENT_STATUSES),
-                        DocumentVersion.search_status.in_(_READY_SEARCH_STATUSES),
-                        DocumentVersion.status.not_in(_BLOCKED_VERSION_STATUSES),
-                        DocumentVersion.valid_from <= write_now,
-                        DocumentVersion.valid_to > write_now,
-                        partition_expr == security_partition_id,
-                    )
-                    .execution_options(populate_existing=True)
-                )
-            ).all()
-            live_targets = {u.id: (u, v, d) for u, v, d in live_target_rows}
 
-            verified_decisions: list[ClassifiedConflictDecision] = []
-            skipped_stale_targets = 0
-            for dec in cls_result.decisions:
-                cand = dec.candidate
-                live_new_u = live_new_units.get(cand.new_unit_id)
-                live_ex = live_targets.get(cand.existing_unit_id)
-                if (
-                    live_new_u is None
-                    or live_ex is None
-                    or live_new_u.content_hash != cand.new_content_hash
-                    or live_ex[0].content_hash != cand.existing_content_hash
-                ):
-                    skipped_stale_targets += 1
-                    continue
-                # Refresh ORM version objects on candidate so precedence checks latest metadata.
-                cand.new_version = live_ver
-                cand.existing_version = live_ex[1]
-                verified_decisions.append(dec)
+                    # 2. Re-verify source document / version / eligibility / SourceProjectMapping inside lease.
+                    live_doc, live_ver, live_skip = await _verify_live_document_gate(
+                        session,
+                        tenant_id=tenant_id,
+                        project_id=project_id,
+                        document_id=document_id,
+                        document_version_id=document_version_id,
+                        security_partition_id=security_partition_id,
+                    )
+                    if live_skip is not None or live_doc is None or live_ver is None:
+                        return ResolveDocumentConflictsResult(
+                            candidates_discovered=len(candidates),
+                            pairs_evaluated=len(cls_result.decisions),
+                            degraded=cls_result.degraded,
+                            degraded_reason=cls_result.degraded_reason,
+                            skipped=f"invalidated_in_flight:{live_skip}",
+                            token_usage=cls_result.token_usage,
+                            prescreen_stats=prescreen_stats,
+                            split_retry_recovered=cls_result.split_retry_recovered,
+                        )
 
-            summary = await persist_conflict_decisions(
-                session,
-                tenant_id=tenant_id,
-                project_id=project_id,
-                security_partition_id=security_partition_id,
-                decisions=verified_decisions,
-                now_utc=write_now,
-            )
-            result = ResolveDocumentConflictsResult(
-                candidates_discovered=len(candidates),
-                pairs_evaluated=len(cls_result.decisions),
-                auto_superseded=summary.auto_superseded,
-                pending_review=summary.pending_review,
-                dismissed_scoped=summary.dismissed_scoped,
-                skipped_manual_hitl=summary.skipped_manual_hitl,
-                skipped_stale_targets=skipped_stale_targets,
-                degraded=cls_result.degraded,
-                degraded_reason=cls_result.degraded_reason,
-                token_usage=cls_result.token_usage,
-            )
-            if fresh_job is not None:
-                fresh_job.progress = 1.0
-                fresh_job.payload = {
-                    **dict(fresh_job.payload or {}),
-                    **result.to_payload_dict(),
-                }
-                session.add(fresh_job)
-            await session.commit()
-            if (
-                summary.auto_superseded
-                or summary.pending_review
-                or summary.dismissed_scoped
-            ):
-                _clear_project_caches_safely(project_id)
-            return result
+                    # 3. Re-verify every target existing (SearchUnit, DocumentVersion, Document, SourceProjectMapping).
+                    target_unit_ids = sorted({d.candidate.existing_unit_id for d in cls_result.decisions})
+                    new_unit_ids = sorted({d.candidate.new_unit_id for d in cls_result.decisions})
+                    live_new_units = {
+                        u.id: u
+                        for u in (
+                            await session.scalars(
+                                select(SearchUnit)
+                                .where(
+                                    SearchUnit.id.in_(new_unit_ids),
+                                    SearchUnit.document_version_id == live_ver.id,
+                                    SearchUnit.security_partition_id == security_partition_id,
+                                )
+                                .execution_options(populate_existing=True)
+                            )
+                        ).all()
+                    }
+                    partition_expr = DocumentVersion.metadata_json["security_partition_id"].as_string()
+                    live_target_rows = (
+                        await session.execute(
+                            select(SearchUnit, DocumentVersion, Document)
+                            .join(DocumentVersion, DocumentVersion.id == SearchUnit.document_version_id)
+                            .join(Document, Document.id == DocumentVersion.document_id)
+                            .join(
+                                SourceProjectMapping,
+                                and_(
+                                    SourceProjectMapping.source_id == Document.source_id,
+                                    SourceProjectMapping.organization_id == tenant_id,
+                                    SourceProjectMapping.project_id == project_id,
+                                    SourceProjectMapping.state == "CONFIRMED",
+                                ),
+                            )
+                            .where(
+                                SearchUnit.id.in_(target_unit_ids),
+                                SearchUnit.security_partition_id == security_partition_id,
+                                Document.tenant_id == tenant_id,
+                                Document.project_id == project_id,
+                                Document.id != live_doc.id,
+                                Document.is_active.is_(True),
+                                Document.status.not_in(_BLOCKED_DOCUMENT_STATUSES),
+                                DocumentVersion.knowledge_eligible.is_(True),
+                                DocumentVersion.search_status.in_(_READY_SEARCH_STATUSES),
+                                DocumentVersion.status.not_in(_BLOCKED_VERSION_STATUSES),
+                                DocumentVersion.valid_from <= write_now,
+                                DocumentVersion.valid_to > write_now,
+                                partition_expr == security_partition_id,
+                            )
+                            .execution_options(populate_existing=True)
+                        )
+                    ).all()
+                    live_targets = {u.id: (u, v, d) for u, v, d in live_target_rows}
+
+                    verified_decisions: list[ClassifiedConflictDecision] = []
+                    skipped_stale_targets = 0
+                    for dec in cls_result.decisions:
+                        cand = dec.candidate
+                        live_new_u = live_new_units.get(cand.new_unit_id)
+                        live_ex = live_targets.get(cand.existing_unit_id)
+                        if (
+                            live_new_u is None
+                            or live_ex is None
+                            or live_new_u.content_hash != cand.new_content_hash
+                            or live_ex[0].content_hash != cand.existing_content_hash
+                        ):
+                            skipped_stale_targets += 1
+                            continue
+                        # Refresh ORM version objects on candidate so precedence checks latest metadata.
+                        cand.new_version = live_ver
+                        cand.existing_version = live_ex[1]
+                        verified_decisions.append(dec)
+
+                    summary = await persist_conflict_decisions(
+                        session,
+                        tenant_id=tenant_id,
+                        project_id=project_id,
+                        security_partition_id=security_partition_id,
+                        decisions=verified_decisions,
+                        now_utc=write_now,
+                    )
+                    result = ResolveDocumentConflictsResult(
+                        candidates_discovered=len(candidates),
+                        pairs_evaluated=len(cls_result.decisions),
+                        auto_superseded=summary.auto_superseded,
+                        pending_review=summary.pending_review,
+                        dismissed_scoped=summary.dismissed_scoped,
+                        skipped_manual_hitl=summary.skipped_manual_hitl,
+                        skipped_stale_targets=skipped_stale_targets
+                        + summary.skipped_revoked_or_ineligible,
+                        degraded=cls_result.degraded,
+                        degraded_reason=cls_result.degraded_reason,
+                        token_usage=cls_result.token_usage,
+                        prescreen_stats=prescreen_stats,
+                        split_retry_recovered=cls_result.split_retry_recovered,
+                    )
+                    if fresh_job is not None:
+                        fresh_job.progress = 1.0
+                        fresh_job.payload = {
+                            **dict(fresh_job.payload or {}),
+                            **result.to_payload_dict(),
+                        }
+                        session.add(fresh_job)
+                    await session.commit()
+                    if (
+                        summary.auto_superseded
+                        or summary.pending_review
+                        or summary.dismissed_scoped
+                    ):
+                        _clear_project_caches_safely(project_id)
+                    return result
+                except Exception as phase_d_err:
+                    if (
+                        not is_pg_deadlock_error(phase_d_err)
+                        or phase_d_attempt == max_phase_d_attempts - 1
+                    ):
+                        raise
+                    await session.rollback()
+                    backoff_s = deadlock_retry_backoff_seconds(phase_d_attempt)
+                    log.warning(
+                        "PostgreSQL deadlock (40P01) in conflict Phase D write job=%s project=%s "
+                        "attempt=%d/%d; retrying in %.3fs",
+                        job_id,
+                        project_id,
+                        phase_d_attempt + 1,
+                        max_phase_d_attempts,
+                        backoff_s,
+                    )
+                    await asyncio.sleep(backoff_s)
+            raise RuntimeError("Conflict Phase D retry loop exhausted unexpectedly")
     except ConflictError as lease_err:
         raise JobDeferred(delay_seconds=2.0) from lease_err
 
@@ -2325,7 +3259,8 @@ async def reconcile_resolutions_after_version_ready(
                     KnowledgeConflictResolution.winner_document_id == new_version.document_id,
                     KnowledgeConflictResolution.status == ConflictResolutionStatus.ACTIVE.value,
                 )
-                .order_by(KnowledgeConflictResolution.id.asc())
+                .order_by(KnowledgeConflictResolution.pair_key.asc())
+                .with_for_update()
             )
         ).all()
     )
@@ -2448,10 +3383,13 @@ async def reconcile_resolutions_after_version_ready(
     outgoing_pending = list(
         (
             await session.scalars(
-                select(KnowledgeConflictResolution).where(
+                select(KnowledgeConflictResolution)
+                .where(
                     KnowledgeConflictResolution.winner_version_id == new_version.id,
                     KnowledgeConflictResolution.status == ConflictResolutionStatus.PENDING_REVIEW.value,
                 )
+                .order_by(KnowledgeConflictResolution.pair_key.asc())
+                .with_for_update()
             )
         ).all()
     )
@@ -2521,7 +3459,8 @@ async def reconcile_resolutions_after_version_ready(
     incoming_same_ver = list(
         (
             await session.scalars(
-                select(KnowledgeConflictResolution).where(
+                select(KnowledgeConflictResolution)
+                .where(
                     KnowledgeConflictResolution.loser_version_id == new_version.id,
                     KnowledgeConflictResolution.status.in_(
                         [
@@ -2530,6 +3469,8 @@ async def reconcile_resolutions_after_version_ready(
                         ]
                     ),
                 )
+                .order_by(KnowledgeConflictResolution.pair_key.asc())
+                .with_for_update()
             )
         ).all()
     )
@@ -2647,7 +3588,8 @@ async def handle_document_revoked_conflicts(
     winner_rows = list(
         (
             await session.scalars(
-                select(KnowledgeConflictResolution).where(
+                select(KnowledgeConflictResolution)
+                .where(
                     KnowledgeConflictResolution.winner_document_id == document_id,
                     KnowledgeConflictResolution.status.in_(
                         [
@@ -2657,6 +3599,8 @@ async def handle_document_revoked_conflicts(
                         ]
                     ),
                 )
+                .order_by(KnowledgeConflictResolution.pair_key.asc())
+                .with_for_update()
             )
         ).all()
     )
@@ -2688,10 +3632,13 @@ async def handle_document_revoked_conflicts(
     loser_pending_rows = list(
         (
             await session.scalars(
-                select(KnowledgeConflictResolution).where(
+                select(KnowledgeConflictResolution)
+                .where(
                     KnowledgeConflictResolution.loser_document_id == document_id,
                     KnowledgeConflictResolution.status == ConflictResolutionStatus.PENDING_REVIEW.value,
                 )
+                .order_by(KnowledgeConflictResolution.pair_key.asc())
+                .with_for_update()
             )
         ).all()
     )
@@ -2744,13 +3691,16 @@ async def reevaluate_resolutions_after_metadata_update(
     active_rows = list(
         (
             await session.scalars(
-                select(KnowledgeConflictResolution).where(
+                select(KnowledgeConflictResolution)
+                .where(
                     KnowledgeConflictResolution.status == ConflictResolutionStatus.ACTIVE.value,
                     or_(
                         KnowledgeConflictResolution.winner_version_id == updated_version.id,
                         KnowledgeConflictResolution.loser_version_id == updated_version.id,
                     ),
                 )
+                .order_by(KnowledgeConflictResolution.pair_key.asc())
+                .with_for_update()
             )
         ).all()
     )
@@ -3439,6 +4389,7 @@ __all__ = [
     "ConflictCandidate",
     "ConflictClassificationResult",
     "ConflictListItem",
+    "ConflictPrescreenStats",
     "ConflictSideSnapshot",
     "PersistConflictSummary",
     "ReconcileResolutionsSummary",
@@ -3458,4 +4409,5 @@ __all__ = [
     "reset_conflict_classifier_degraded_metrics",
     "resolve_conflict",
     "resolve_document_conflicts_service",
+    "screen_conflict_candidates",
 ]

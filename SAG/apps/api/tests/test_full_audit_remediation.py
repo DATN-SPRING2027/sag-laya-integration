@@ -408,17 +408,30 @@ async def test_progressive_streaming_yields_tokens_before_run_completed_without_
         )
     ]
     event_types = [ev.type for ev in events]
-    assert event_types == [
-        EventType.RUN_STARTED.value,
-        EventType.MESSAGE_DELTA.value,
-        EventType.MESSAGE_DELTA.value,
-        EventType.RUN_COMPLETED.value,
-    ]
-    deltas = [ev.data["payload"]["delta"] for ev in events if ev.type == EventType.MESSAGE_DELTA.value]
-    assert "".join(deltas) == "SLA uptime is 99.9% [1]."
+    assert event_types[0] == EventType.RUN_STARTED.value
+    assert event_types[-1] == EventType.RUN_COMPLETED.value
+    assert EventType.MESSAGE_DELTA.value in event_types
+    assert event_types.index(EventType.MESSAGE_DELTA.value) < event_types.index(
+        EventType.RUN_COMPLETED.value
+    )
+    # DEC-W35-004: Safe non-sensitive stream.progress frames permitted; ZERO raw unverified
+    # fragment ("SLA uptime ") emitted before full sentence + [1] deterministic verification.
+    progress_events = [ev for ev in events if ev.type == "stream.progress"]
+    assert progress_events
+    for pev in progress_events:
+        assert "sla.pdf" not in str(pev.data)
+        assert "99.9%" not in str(pev.data)
+    delta_events = [ev for ev in events if ev.type == EventType.MESSAGE_DELTA.value]
+    deltas = [ev.data["payload"]["delta"] for ev in delta_events]
+    assert deltas == ["SLA uptime is 99.9% [1]."]
+    assert delta_events[0].data["payload"]["verified"] is True
+    assert delta_events[0].data["payload"]["verification_tier"] == "deterministic_sentence_block"
     completed = events[-1].data["payload"]
-    assert completed["verification"]["status"] == "verified"
+    assert completed["verification"]["status"] in {"verified", "verified_fast_pass"}
     assert completed["verification"]["verified"] is True
+    assert completed["verification"]["progressive_sentences_released"] == 1
+    timings = completed["timings"]
+    assert 0 <= timings["retrieval_ms"] <= timings["first_verified_answer_ms"] <= timings["e2e_ms"]
 
 
 # ── SAG-RET-001..003: Plan constraints/order, tree gates, hybrid subqueries ─

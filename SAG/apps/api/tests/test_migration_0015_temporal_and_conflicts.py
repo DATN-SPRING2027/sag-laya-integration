@@ -868,8 +868,8 @@ def test_config_conflict_and_authority_flags():
     assert cfg.conflict_vector_max_cosine == pytest.approx(0.995)
     assert cfg.conflict_auto_supersede_min_confidence == pytest.approx(0.85)
     assert cfg.conflict_max_pairs_per_version == 50
-    assert cfg.conflict_classifier_batch_size == 8
-    assert cfg.conflict_classifier_timeout_seconds == pytest.approx(20.0)
+    assert cfg.conflict_classifier_batch_size == 3
+    assert cfg.conflict_classifier_timeout_seconds == pytest.approx(45.0)
 
     # authority_rerank_max_delta > 0.04 rejected
     with pytest.raises(ValidationError):
