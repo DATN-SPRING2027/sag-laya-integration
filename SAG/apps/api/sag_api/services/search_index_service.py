@@ -16,7 +16,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import threading
 import uuid
+from collections import OrderedDict
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -66,8 +68,10 @@ def _as_utc(dt: datetime | str | None) -> datetime | None:
         return parsed.replace(tzinfo=UTC)
     return parsed.astimezone(UTC)
 
-# Bounded LRU cache mapping sha256(model_signature + NUL + text) -> dense vector
-_SHARED_TEXT_EMBEDDING_CACHE: dict[str, list[float]] = {}
+# Bounded thread-safe LRU cache mapping sha256(model_signature + NUL + text) -> dense vector.
+# Strictly principal-agnostic: stores ONLY pure deterministic embeddings, never retrieval hits.
+_SHARED_TEXT_EMBEDDING_CACHE: OrderedDict[str, list[float]] = OrderedDict()
+_SHARED_TEXT_EMBEDDING_CACHE_LOCK = threading.RLock()
 _SHARED_TEXT_EMBEDDING_CACHE_MAX = 16384
 
 _KNOWN_EMBEDDING_DIMENSIONS: dict[str, int] = {
@@ -256,8 +260,12 @@ def _embedding_cache_key(text: str, model_signature: str) -> str:
 
 def get_cached_text_embedding(text: str, *, model_signature: str) -> list[float] | None:
     key = _embedding_cache_key(text, model_signature)
-    vec = _SHARED_TEXT_EMBEDDING_CACHE.get(key)
-    return list(vec) if vec is not None else None
+    with _SHARED_TEXT_EMBEDDING_CACHE_LOCK:
+        vec = _SHARED_TEXT_EMBEDDING_CACHE.get(key)
+        if vec is None:
+            return None
+        _SHARED_TEXT_EMBEDDING_CACHE.move_to_end(key)
+        return list(vec)
 
 
 def put_cached_text_embedding(
@@ -267,13 +275,12 @@ def put_cached_text_embedding(
     model_signature: str,
 ) -> None:
     key = _embedding_cache_key(text, model_signature)
-    if (
-        len(_SHARED_TEXT_EMBEDDING_CACHE) >= _SHARED_TEXT_EMBEDDING_CACHE_MAX
-        and key not in _SHARED_TEXT_EMBEDDING_CACHE
-    ):
-        oldest_key = next(iter(_SHARED_TEXT_EMBEDDING_CACHE))
-        _SHARED_TEXT_EMBEDDING_CACHE.pop(oldest_key, None)
-    _SHARED_TEXT_EMBEDDING_CACHE[key] = [float(x) for x in vector]
+    cleaned = [float(x) for x in vector]
+    with _SHARED_TEXT_EMBEDDING_CACHE_LOCK:
+        _SHARED_TEXT_EMBEDDING_CACHE[key] = cleaned
+        _SHARED_TEXT_EMBEDDING_CACHE.move_to_end(key)
+        while len(_SHARED_TEXT_EMBEDDING_CACHE) > _SHARED_TEXT_EMBEDDING_CACHE_MAX:
+            _SHARED_TEXT_EMBEDDING_CACHE.popitem(last=False)
 
 
 

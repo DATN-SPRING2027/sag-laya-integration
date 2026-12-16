@@ -2246,6 +2246,88 @@ async def _verify_post_gen_search_authorization(
         return False
 
 
+@dataclass(frozen=True, slots=True)
+class LiveAuthorizedSections:
+    """Outcome of the search-only pre-emit live authorization gate (Wave 4 shared AI)."""
+
+    sections: list[RetrievedSection]
+    unversioned_dropped: int
+    revoked_dropped: int
+    withheld_all: bool
+
+
+async def filter_live_authorized_sections(
+    sections: list[RetrievedSection],
+    *,
+    principal: Any,
+    reference_time: datetime | None = None,
+    session: Any | None = None,
+) -> LiveAuthorizedSections:
+    """Keep only exact-version sections that still pass the live revocation guard.
+
+    Used by search-only retrieval (``answer_mode="none"``), which has no synthesis step and
+    therefore no post-generation guard. Sections without ``document_version_id`` are not
+    citable and are dropped. Per-version revocations drop only the affected sections; any
+    lookup error, missing scope or DB failure withholds every section (fail closed).
+    """
+    from sag_api.core.db import SessionLocal
+    from sag_api.services.revocation_guard import (
+        is_version_or_project_revoked,
+        verify_live_evidence_authorization,
+    )
+
+    versioned = [s for s in sections if str(getattr(s, "document_version_id", "") or "").strip()]
+    unversioned_dropped = len(sections) - len(versioned)
+    if not versioned:
+        return LiveAuthorizedSections([], unversioned_dropped, 0, False)
+
+    version_ids = sorted({str(s.document_version_id).strip() for s in versioned})
+    project_ids = sorted({str(s.project_id).strip() for s in versioned if getattr(s, "project_id", None)})
+    effective_ref_time: datetime | None = None
+    if reference_time is not None:
+        ref_utc = reference_time.replace(tzinfo=UTC) if reference_time.tzinfo is None else reference_time.astimezone(UTC)
+        now_utc = datetime.now(UTC)
+        effective_ref_time = now_utc if ref_utc > now_utc else ref_utc
+    revoked: set[str] = set()
+    try:
+        if await is_version_or_project_revoked(version_ids=version_ids):
+            for vid in version_ids:
+                if await is_version_or_project_revoked(version_id=vid):
+                    revoked.add(vid)
+        remaining = [vid for vid in version_ids if vid not in revoked]
+        if remaining:
+            if session is not None and callable(getattr(session, "execute", None)):
+                result = await verify_live_evidence_authorization(
+                    session,
+                    principal,
+                    remaining,
+                    project_ids=project_ids,
+                    reference_time=effective_ref_time,
+                )
+            else:
+                async with SessionLocal() as db_session:
+                    result = await verify_live_evidence_authorization(
+                        db_session,
+                        principal,
+                        remaining,
+                        project_ids=project_ids,
+                        reference_time=effective_ref_time,
+                    )
+            if not result.authorized:
+                if result.error is not None or not result.revoked_version_ids:
+                    return LiveAuthorizedSections([], unversioned_dropped, len(versioned), True)
+                revoked.update(result.revoked_version_ids)
+    except Exception as error:  # noqa: BLE001 - mandatory fail-closed boundary
+        log.warning(
+            "Search-only live authorization failed; withholding all sections (%s)",
+            type(error).__name__,
+        )
+        return LiveAuthorizedSections([], unversioned_dropped, len(versioned), True)
+
+    kept = [s for s in versioned if str(s.document_version_id).strip() not in revoked]
+    return LiveAuthorizedSections(kept, unversioned_dropped, len(versioned) - len(kept), False)
+
+
 async def synthesize_search_answer(
     query: str,
     sections: list[RetrievedSection],

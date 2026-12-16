@@ -12,22 +12,29 @@ from sag_api.schemas.insight import EntityOut, GraphRelationOut
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
 
 
+def _clamp_as_of_not_future(dt: datetime) -> datetime:
+    now_utc = datetime.now(UTC)
+    return now_utc if dt > now_utc else dt
+
+
 def _normalize_as_of_value(value: object) -> datetime | None:
     if value is None:
         return None
     if isinstance(value, bool):
         raise ValueError("as_of cannot be a boolean")
     if isinstance(value, datetime):
-        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+        parsed = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+        return _clamp_as_of_not_future(parsed)
     if isinstance(value, date):
-        return datetime(value.year, value.month, value.day, 23, 59, 59, 999999, tzinfo=UTC)
+        parsed = datetime(value.year, value.month, value.day, 23, 59, 59, 999999, tzinfo=UTC)
+        return _clamp_as_of_not_future(parsed)
     if isinstance(value, str):
         raw = value.strip()
         if not raw:
             return None
         if _DATE_ONLY_RE.match(raw):
             parsed_date = date.fromisoformat(raw)
-            return datetime(
+            parsed = datetime(
                 parsed_date.year,
                 parsed_date.month,
                 parsed_date.day,
@@ -37,9 +44,11 @@ def _normalize_as_of_value(value: object) -> datetime | None:
                 999999,
                 tzinfo=UTC,
             )
+            return _clamp_as_of_not_future(parsed)
         iso = f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw
         parsed_dt = datetime.fromisoformat(iso)
-        return parsed_dt.replace(tzinfo=UTC) if parsed_dt.tzinfo is None else parsed_dt.astimezone(UTC)
+        parsed = parsed_dt.replace(tzinfo=UTC) if parsed_dt.tzinfo is None else parsed_dt.astimezone(UTC)
+        return _clamp_as_of_not_future(parsed)
     raise ValueError("as_of must be an ISO-8601 date or datetime")
 
 
@@ -89,6 +98,14 @@ class GlobalSearchRequest(BaseModel):
     ) = None
     as_of: datetime | date | None = None
     save_exploration: bool = False
+    answer_mode: Literal["grounded", "none"] = Field(
+        default="grounded",
+        description=(
+            "grounded (default): retrieve and synthesize a grounded answer. "
+            "none: search-only evidence retrieval; no answer-generation or LLM routing call, "
+            "only versioned sections that pass the live revocation guard are returned."
+        ),
+    )
 
     @field_validator("as_of", mode="before")
     @classmethod

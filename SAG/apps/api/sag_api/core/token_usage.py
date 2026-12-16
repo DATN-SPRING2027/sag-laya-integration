@@ -498,6 +498,16 @@ def token_usage_scope(
         _ACTIVE_SCOPES.reset(token)
 
 
+def get_active_token_component() -> str | None:
+    stack = _ACTIVE_SCOPES.get()
+    if not stack:
+        return None
+    for frame in reversed(stack):
+        if frame.component and frame.component != "search_request":
+            return frame.component
+    return stack[-1].component
+
+
 def _dispatch_event(
     *,
     default_component: str,
@@ -615,9 +625,48 @@ def wrap_embedding_client_with_cache_and_metering(
 
     # If EngineManager already wrapped emb with _sag_shared_cache_wrapped earlier, unwrap or wrap cleanly:
     orig_generate = getattr(emb, "_sag_orig_generate", emb.generate)
-    orig_batch_generate = getattr(emb, "_sag_orig_batch_generate", emb.batch_generate)
+    orig_batch_generate = getattr(emb, "_sag_orig_batch_generate", getattr(emb, "batch_generate", None))
     emb._sag_orig_generate = orig_generate
-    emb._sag_orig_batch_generate = orig_batch_generate
+    if orig_batch_generate is not None:
+        emb._sag_orig_batch_generate = orig_batch_generate
+
+    effective_settings = settings_obj
+    if effective_settings is None:
+        from sag_api.core.config import settings as _default_settings
+
+        effective_settings = _default_settings
+
+    coalescer_enabled = bool(getattr(effective_settings, "embedding_coalescer_enabled", True))
+    if coalescer_enabled:
+        from sag_api.services.query_embedding_coalescer import attach_coalescer_to_embedding_client
+
+        def _on_upstream_batch(texts: list[str]) -> None:
+            if raw_client is None:
+                record_embedding_usage(
+                    model=emb_model,
+                    usage=extract_embedding_usage(None, texts),
+                )
+
+        attach_coalescer_to_embedding_client(
+            emb,
+            orig_generate=orig_generate,
+            orig_batch_generate=orig_batch_generate,
+            model_signature=emb_sig,
+            cache_get=lambda txt: get_cached_text_embedding(txt, model_signature=emb_sig),
+            cache_put=lambda txt, vec: put_cached_text_embedding(txt, vec, model_signature=emb_sig),
+            on_cache_hit=lambda count: record_embedding_cache_hit(model=emb_model, count=count),
+            on_upstream_batch=_on_upstream_batch,
+            get_component=get_active_token_component,
+            max_batch_size=int(getattr(effective_settings, "embedding_microbatch_max_size", 16)),
+            window_ms=float(getattr(effective_settings, "embedding_microbatch_window_ms", 8.0)),
+            max_inflight_batches=int(
+                getattr(effective_settings, "embedding_coalescer_max_inflight_batches", 2)
+            ),
+            max_queue_size=int(getattr(effective_settings, "embedding_coalescer_max_queue_size", 512)),
+        )
+        emb._sag_shared_cache_wrapped = True
+        emb._sag_token_metered_cache_wrapped = True
+        return
 
     async def _cached_generate(text: str) -> list[float]:
         cached = get_cached_text_embedding(text, model_signature=emb_sig)
