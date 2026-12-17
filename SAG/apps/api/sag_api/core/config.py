@@ -89,6 +89,10 @@ class Settings(BaseSettings):
     secret_key: str = "dev-insecure-secret-change-me-in-production-0123456789"
     access_token_expire_minutes: int = 60 * 24 * 7  # 7 天
     continuum_session_expire_minutes: int = Field(default=5, ge=1, le=15)
+    # Canonical shared Redis namespace for immediate principal revocation across BE + SAG (TB4).
+    continuum_principal_revocation_prefix: str = "continuum:sag:principal_rev"
+    # Fail-closed principal revocation enforcement (auto-enabled when SAG_REDIS_URL is set or environment == "prod").
+    continuum_principal_revocation_required: bool = False
     # continuum delegates interactive sign-in to Continuum; local/password are standalone modes.
     auth_mode: Literal["local", "password", "continuum"] = "local"
     # Comma-separated SAG user IDs permitted to change deployment-wide model settings.
@@ -248,6 +252,8 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("sag_qdrant_api_key", "SAG_QDRANT_API_KEY", "SAG_SAG_QDRANT_API_KEY"),
     )
     qdrant_timeout: float = Field(default=30.0, ge=1.0, le=300.0)
+    qdrant_max_connections: int = Field(default=64, ge=4, le=256)
+    qdrant_max_keepalive_connections: int = Field(default=32, ge=2, le=128)
 
     # ── LLM（答案生成 + 抽取）─────────────────────────────────────────
     # 协议、路由规则和技术默认值统一由 model_providers 注册表维护。
@@ -325,6 +331,14 @@ class Settings(BaseSettings):
     embedding_concurrency: int = Field(default=6, ge=1, le=64)
     embedding_timeout: int = Field(default=60, ge=5, le=600)
     embedding_max_retries: int = Field(default=3, ge=0, le=10)
+    # Cross-request singleflight + adaptive micro-batching coalescer (principal-agnostic).
+    embedding_coalescer_enabled: bool = True
+    embedding_microbatch_max_size: int = Field(default=10, ge=1, le=128)
+    embedding_microbatch_window_ms: float = Field(default=25.0, ge=0.0, le=200.0)
+    embedding_coalescer_max_inflight_batches: int = Field(default=1, ge=1, le=32)
+    embedding_coalescer_max_queue_size: int = Field(default=512, ge=16, le=4096)
+    embedding_coalescer_max_background_queue_size: int = Field(default=256, ge=16, le=4096)
+    embedding_coalescer_max_total_waiters: int = Field(default=2048, ge=32, le=16384)
 
     # ── 文档解析（进入 zleap-sag 前统一转为 Markdown）─────────────────
     # auto：PDF 优先 MinerU，未配置或 MinerU 失败时回退本地 MarkItDown。

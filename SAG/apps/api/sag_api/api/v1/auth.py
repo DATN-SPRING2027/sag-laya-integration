@@ -170,12 +170,22 @@ async def continuum_login(
         subject=subject,
         name=name,
     )
+    from sag_api.services.revocation_guard import snapshot_principal_revocation_claims
+
+    p_inst, p_epochs = await snapshot_principal_revocation_claims(
+        user_id=subject,
+        organization_id=organization_id,
+        project_id=project_id,
+        allowed_project_ids=body_allowed_project_ids,
+    )
     extra_claims: dict[str, object] = {
         "org_id": organization_id,
         "tenant_id": organization_id,
         "project_id": project_id,
         "security_partition": project_id,
         "jti": secrets.token_urlsafe(24),
+        "p_inst": p_inst,
+        "p_epochs": p_epochs,
     }
     if project_id == "all" and body_allowed_project_ids:
         extra_claims["allowed_project_ids"] = body_allowed_project_ids

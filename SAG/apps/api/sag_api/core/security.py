@@ -12,6 +12,8 @@ from sag_api.core.config import settings
 
 _ALGO = "HS256"
 _BCRYPT_MAX_BYTES = 72  # Giới hạn cứng của bcrypt.
+CONTINUUM_JWT_ISSUER = "continuum-sag-session"
+CONTINUUM_JWT_AUDIENCE = "sag-api"
 
 
 def _clip(password: str) -> bytes:
@@ -35,9 +37,14 @@ def verify_password(password: str, password_hash: str) -> bool:
 
 def create_access_token(subject: str, extra: dict[str, Any] | None = None) -> str:
     now = datetime.now(UTC)
+    effective_mode = (
+        str(extra["auth_mode"])
+        if extra and isinstance(extra.get("auth_mode"), str) and extra.get("auth_mode")
+        else settings.auth_mode
+    )
     lifetime_minutes = (
         min(settings.access_token_expire_minutes, settings.continuum_session_expire_minutes, 15)
-        if settings.auth_mode == "continuum"
+        if effective_mode == "continuum"
         else settings.access_token_expire_minutes
     )
     payload: dict[str, Any] = {
@@ -46,6 +53,9 @@ def create_access_token(subject: str, extra: dict[str, Any] | None = None) -> st
         "iat": now,
         "exp": now + timedelta(minutes=lifetime_minutes),
     }
+    if effective_mode == "continuum":
+        payload["iss"] = CONTINUUM_JWT_ISSUER
+        payload["aud"] = CONTINUUM_JWT_AUDIENCE
     if extra:
         payload.update(extra)
     return jwt.encode(payload, settings.secret_key, algorithm=_ALGO)
@@ -53,4 +63,17 @@ def create_access_token(subject: str, extra: dict[str, Any] | None = None) -> st
 
 def decode_token(token: str) -> dict[str, Any]:
     """Giải mã và xác thực JWT; nếu thất bại sẽ phát sinh `jwt.PyJWTError`."""
-    return jwt.decode(token, settings.secret_key, algorithms=[_ALGO])
+    if settings.auth_mode == "continuum":
+        return jwt.decode(
+            token,
+            settings.secret_key,
+            algorithms=[_ALGO],
+            audience=CONTINUUM_JWT_AUDIENCE,
+            issuer=CONTINUUM_JWT_ISSUER,
+        )
+    return jwt.decode(
+        token,
+        settings.secret_key,
+        algorithms=[_ALGO],
+        options={"verify_aud": False},
+    )

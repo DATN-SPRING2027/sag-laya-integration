@@ -51,6 +51,8 @@ async def _get_bearer_token(
 async def _authenticate_user_principal(
     session: AsyncSession,
     token: str,
+    *,
+    request: Request | None = None,
 ) -> tuple[User, _AuthKind] | None:
     try:
         payload = decode_token(token)
@@ -59,6 +61,13 @@ async def _authenticate_user_principal(
         return (user, "connector") if user is not None else None
     user_id = payload.get("sub")
     _require_matching_auth_mode(payload)
+    if settings.auth_mode == "continuum" or payload.get("auth_mode") == "continuum":
+        from sag_api.services.revocation_guard import verify_continuum_principal_token_claims
+
+        try:
+            await verify_continuum_principal_token_claims(payload, request=request)
+        except AuthError:
+            return None
     user = await get_user(session, user_id) if user_id else None
     if user is None or not user.is_active:
         return None
@@ -84,6 +93,10 @@ async def get_current_user(
         raise AuthError("Token không hợp lệ hoặc đã hết hạn") from error
     user_id = payload.get("sub")
     _require_matching_auth_mode(payload)
+    if settings.auth_mode == "continuum" or payload.get("auth_mode") == "continuum":
+        from sag_api.services.revocation_guard import verify_continuum_principal_token_claims
+
+        await verify_continuum_principal_token_claims(payload, request=request)
     user = await get_user(session, user_id) if user_id else None
     if user is None or not user.is_active:
         raise AuthError("Người dùng không tồn tại hoặc đã bị vô hiệu hóa")
@@ -177,7 +190,7 @@ async def get_current_user_or_connector(
     session: AsyncSession = Depends(get_session),
 ) -> User:
     """Authenticate approved knowledge operations with JWT or local connector token."""
-    principal = await _authenticate_user_principal(session, token)
+    principal = await _authenticate_user_principal(session, token, request=request)
     if principal is None:
         raise AuthError("Token không hợp lệ hoặc đã hết hạn")
     user, auth_kind = principal

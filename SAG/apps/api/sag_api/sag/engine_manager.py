@@ -294,9 +294,14 @@ class EngineManager:
                     min(timeout, 8.0),
                     connect=min(timeout, 4.0),
                 )
+                max_conn = max(20, int(getattr(self._settings, "qdrant_max_connections", 64)))
+                max_keepalive = min(
+                    max_conn,
+                    max(10, int(getattr(self._settings, "qdrant_max_keepalive_connections", 32))),
+                )
                 pool_limits = httpx.Limits(
-                    max_connections=20,
-                    max_keepalive_connections=10,
+                    max_connections=max_conn,
+                    max_keepalive_connections=max_keepalive,
                     keepalive_expiry=45.0,
                 )
                 try:

@@ -10763,6 +10763,16 @@
             "type": "boolean",
             "title": "Save Exploration",
             "default": false
+          },
+          "answer_mode": {
+            "type": "string",
+            "enum": [
+              "grounded",
+              "none"
+            ],
+            "title": "Answer Mode",
+            "description": "grounded (default): retrieve and synthesize a grounded answer. none: search-only evidence retrieval; no answer-generation or LLM routing call, only versioned sections that pass the live revocation guard are returned.",
+            "default": "grounded"
           }
         },
         "type": "object",

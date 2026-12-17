@@ -15,9 +15,12 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import secrets
 import sys
 import threading
 import time
+import weakref
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -70,6 +73,8 @@ _LOCAL_REVOKED_VERSIONS: dict[str, float] = {}
 _LOCAL_REVOKED_DOCUMENTS: dict[str, float] = {}
 _LOCAL_REVOKED_TTL_SECONDS = 86_400.0
 _REDIS_COMMAND_TIMEOUT_SECONDS = 0.5
+_LOCAL_PRINCIPAL_INSTANCE_ID = f"local-{secrets.token_hex(8)}"
+_LOCAL_PRINCIPAL_EPOCHS: dict[str, int] = {}
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,42 +168,115 @@ async def _read_resp_value(reader: asyncio.StreamReader) -> Any:
     raise RuntimeError("Invalid RESP frame from Redis")
 
 
+_REDIS_POOL_MAX_IDLE_PER_URL = 16
+_REDIS_LOOP_POOLS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop,
+    dict[str, deque[tuple[asyncio.StreamReader, asyncio.StreamWriter]]],
+] = weakref.WeakKeyDictionary()
+
+
+def _get_redis_pool(
+    redis_url: str,
+) -> deque[tuple[asyncio.StreamReader, asyncio.StreamWriter]]:
+    loop = asyncio.get_running_loop()
+    per_loop = _REDIS_LOOP_POOLS.get(loop)
+    if per_loop is None:
+        per_loop = {}
+        _REDIS_LOOP_POOLS[loop] = per_loop
+    pool = per_loop.get(redis_url)
+    if pool is None:
+        pool = deque()
+        per_loop[redis_url] = pool
+    return pool
+
+
+async def _close_redis_writer(writer: asyncio.StreamWriter) -> None:
+    try:
+        writer.close()
+        await writer.wait_closed()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def _open_authenticated_redis_connection(
+    redis_url: str,
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    host, port, db, username, password = _parse_redis_url(redis_url)
+    use_ssl = urlsplit(redis_url).scheme.lower() == "rediss"
+    reader, writer = await asyncio.open_connection(host, port, ssl=use_ssl or None)
+    try:
+        preamble: list[tuple[str | bytes | int, ...]] = []
+        if password is not None:
+            if username:
+                preamble.append(("AUTH", username, password))
+            else:
+                preamble.append(("AUTH", password))
+        if db != 0:
+            preamble.append(("SELECT", db))
+        if preamble:
+            writer.write(b"".join(_encode_resp_command(*cmd) for cmd in preamble))
+            await writer.drain()
+            for _ in preamble:
+                await _read_resp_value(reader)
+        return reader, writer
+    except BaseException:
+        await _close_redis_writer(writer)
+        raise
+
+
 async def _exec_redis_commands(
     redis_url: str,
     commands: Sequence[tuple[str | bytes | int, ...]],
     *,
     timeout: float = _REDIS_COMMAND_TIMEOUT_SECONDS,
 ) -> list[Any]:
-    """Execute one or more RESP2 commands over a bounded-timeout TCP connection.
+    """Execute one or more RESP2 commands over a pooled, bounded-timeout TCP connection.
 
-    Uses pure Python asyncio so distributed Redis epochs/pub-sub work even when
-    the optional ``redis`` package is not installed in the SAG venv.
+    Uses pure Python asyncio with a bounded per-event-loop keep-alive pool so concurrent
+    revocation checks reuse sockets (avoiding ephemeral TCP churn) while failing closed
+    within ``timeout`` when Redis is unavailable.
     """
-    host, port, db, username, password = _parse_redis_url(redis_url)
-    use_ssl = urlsplit(redis_url).scheme.lower() == "rediss"
+    payload = b"".join(_encode_resp_command(*cmd) for cmd in commands)
+    expected_count = len(commands)
 
     async def _run() -> list[Any]:
-        reader, writer = await asyncio.open_connection(host, port, ssl=use_ssl or None)
-        try:
-            preamble: list[tuple[str | bytes | int, ...]] = []
-            if password is not None:
-                if username:
-                    preamble.append(("AUTH", username, password))
-                else:
-                    preamble.append(("AUTH", password))
-            if db != 0:
-                preamble.append(("SELECT", db))
-            all_cmds = [*preamble, *commands]
-            writer.write(b"".join(_encode_resp_command(*cmd) for cmd in all_cmds))
-            await writer.drain()
-            raw_results = [await _read_resp_value(reader) for _ in all_cmds]
-            return raw_results[len(preamble) :]
-        finally:
-            writer.close()
+        pool = _get_redis_pool(redis_url)
+        # Attempt 0: reuse an idle pooled connection if available; on broken/EOF
+        # pipe, transparently discard and retry once with a fresh connection.
+        for attempt in range(2):
+            reused = False
+            reader: asyncio.StreamReader | None = None
+            writer: asyncio.StreamWriter | None = None
+            if attempt == 0:
+                while pool:
+                    cand_r, cand_w = pool.pop()
+                    if cand_w.is_closing() or cand_r.at_eof():
+                        await _close_redis_writer(cand_w)
+                        continue
+                    reader, writer = cand_r, cand_w
+                    reused = True
+                    break
+            if reader is None or writer is None:
+                reader, writer = await _open_authenticated_redis_connection(redis_url)
             try:
-                await writer.wait_closed()
-            except Exception:  # noqa: BLE001
-                pass
+                writer.write(payload)
+                await writer.drain()
+                results = [await _read_resp_value(reader) for _ in range(expected_count)]
+            except (ConnectionError, EOFError, OSError):
+                await _close_redis_writer(writer)
+                if reused and attempt == 0:
+                    continue
+                raise
+            except BaseException:
+                await _close_redis_writer(writer)
+                raise
+
+            if len(pool) < _REDIS_POOL_MAX_IDLE_PER_URL and not writer.is_closing():
+                pool.append((reader, writer))
+            else:
+                await _close_redis_writer(writer)
+            return results
+        raise ConnectionError("Redis connection retry exhausted")
 
     return await asyncio.wait_for(_run(), timeout=timeout)
 
@@ -213,10 +291,13 @@ def _prune_local_revoked_locked(now_mono: float) -> None:
 
 def reset_local_revocation_state_for_tests() -> None:
     """Clear process-local revocation epoch state (for test isolation only)."""
+    global _LOCAL_PRINCIPAL_INSTANCE_ID
     with _LOCAL_LOCK:
         _LOCAL_PROJECT_EPOCHS.clear()
         _LOCAL_REVOKED_VERSIONS.clear()
         _LOCAL_REVOKED_DOCUMENTS.clear()
+        _LOCAL_PRINCIPAL_EPOCHS.clear()
+        _LOCAL_PRINCIPAL_INSTANCE_ID = f"local-{secrets.token_hex(8)}"
 
 
 def get_local_revocation_epoch(project_id: str) -> int:
@@ -306,6 +387,357 @@ def _version_revoked_redis_key(prefix: str, version_id: str) -> str:
 
 def _document_revoked_redis_key(prefix: str, document_id: str) -> str:
     return f"{prefix}revocation:document:{document_id}"
+
+
+def principal_revocation_namespace() -> str:
+    """Canonical shared Redis namespace for BE + SAG principal revocation epochs (TB4)."""
+    from sag_api.core.config import settings
+
+    raw = (
+        os.environ.get("SAG_CONTINUUM_PRINCIPAL_REVOCATION_PREFIX")
+        or os.environ.get("CONTINUUM_PRINCIPAL_REVOCATION_PREFIX")
+        or getattr(settings, "continuum_principal_revocation_prefix", "")
+        or "continuum:sag:principal_rev"
+    ).strip()
+    cleaned = raw.rstrip(":")
+    return cleaned or "continuum:sag:principal_rev"
+
+
+def is_principal_revocation_enforced() -> bool:
+    """Return True whenever live Redis principal revocation verification is mandatory."""
+    from sag_api.core.config import settings
+
+    redis_url, _ = _redis_config()
+    return bool(
+        redis_url
+        or settings.environment == "prod"
+        or getattr(settings, "continuum_principal_revocation_required", False)
+    )
+
+
+def _principal_instance_key(ns: str) -> str:
+    return f"{ns}:instance_id"
+
+
+def _principal_user_epoch_key(ns: str, user_id: str) -> str:
+    return f"{ns}:user:{user_id.strip().lower()}"
+
+
+def _principal_org_user_epoch_key(ns: str, org_id: str, user_id: str) -> str:
+    return f"{ns}:org:{org_id.strip().lower()}:user:{user_id.strip().lower()}"
+
+
+def _principal_project_user_epoch_key(ns: str, project_id: str, user_id: str) -> str:
+    return f"{ns}:project:{project_id.strip().lower()}:user:{user_id.strip().lower()}"
+
+
+def _principal_project_all_epoch_key(ns: str, project_id: str) -> str:
+    return f"{ns}:project:{project_id.strip().lower()}"
+
+
+def _parse_non_negative_epoch(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _build_principal_epoch_keys(
+    *,
+    ns: str,
+    user_id: str,
+    organization_id: str,
+    project_id: str,
+    allowed_project_ids: Sequence[str] | set[str] | frozenset[str] | None = None,
+) -> tuple[list[str], list[str], bool]:
+    is_all = project_id.strip().lower() == "all"
+    target_projects = (
+        sorted({str(p).strip().lower() for p in (allowed_project_ids or ()) if str(p or "").strip()})
+        if is_all
+        else [project_id.strip().lower()]
+    )
+    keys = [
+        _principal_instance_key(ns),
+        _principal_user_epoch_key(ns, user_id),
+        _principal_org_user_epoch_key(ns, organization_id, user_id),
+        *(_principal_project_user_epoch_key(ns, pid, user_id) for pid in target_projects),
+        *(_principal_project_all_epoch_key(ns, pid) for pid in target_projects),
+    ]
+    return keys, target_projects, is_all
+
+
+def bump_local_principal_revocation_for_tests(
+    *,
+    user_id: str | None = None,
+    organization_id: str | None = None,
+    project_id: str | None = None,
+    rotate_instance: bool = False,
+) -> None:
+    """Test helper for bumping process-local principal epochs without Redis."""
+    global _LOCAL_PRINCIPAL_INSTANCE_ID
+    ns = principal_revocation_namespace()
+    with _LOCAL_LOCK:
+        if rotate_instance:
+            _LOCAL_PRINCIPAL_INSTANCE_ID = f"local-{secrets.token_hex(8)}"
+        if user_id and not organization_id and not project_id:
+            k = _principal_user_epoch_key(ns, user_id)
+            _LOCAL_PRINCIPAL_EPOCHS[k] = _LOCAL_PRINCIPAL_EPOCHS.get(k, 0) + 1
+        if organization_id and user_id:
+            k = _principal_org_user_epoch_key(ns, organization_id, user_id)
+            _LOCAL_PRINCIPAL_EPOCHS[k] = _LOCAL_PRINCIPAL_EPOCHS.get(k, 0) + 1
+        if project_id and user_id:
+            k = _principal_project_user_epoch_key(ns, project_id, user_id)
+            _LOCAL_PRINCIPAL_EPOCHS[k] = _LOCAL_PRINCIPAL_EPOCHS.get(k, 0) + 1
+        elif project_id:
+            k = _principal_project_all_epoch_key(ns, project_id)
+            _LOCAL_PRINCIPAL_EPOCHS[k] = _LOCAL_PRINCIPAL_EPOCHS.get(k, 0) + 1
+
+
+async def snapshot_principal_revocation_claims(
+    *,
+    user_id: str,
+    organization_id: str,
+    project_id: str,
+    allowed_project_ids: Sequence[str] | set[str] | frozenset[str] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Capture current principal revocation boot nonce & monotonic epochs for JWT minting.
+
+    Fails closed (HTTP 503 ``ServiceUnavailableError``) if principal revocation is enforced
+    and Redis is unconfigured, unreachable, or times out.
+    """
+    from sag_api.core.errors import ServiceUnavailableError
+
+    ns = principal_revocation_namespace()
+    keys, target_projects, is_all = _build_principal_epoch_keys(
+        ns=ns,
+        user_id=user_id,
+        organization_id=organization_id,
+        project_id=project_id,
+        allowed_project_ids=allowed_project_ids,
+    )
+    enforced = is_principal_revocation_enforced()
+    redis_url, _ = _redis_config()
+
+    if enforced:
+        if not redis_url:
+            raise ServiceUnavailableError("Principal revocation store is not configured")
+        fresh_inst = secrets.token_hex(16)
+        try:
+            results = await _exec_redis_commands(
+                redis_url,
+                [
+                    ("SETNX", keys[0], fresh_inst),
+                    ("MGET", *keys),
+                ],
+            )
+            values = results[1] if len(results) >= 2 and isinstance(results[1], list) else None
+            if values is None or len(values) != len(keys) or not isinstance(values[0], str) or not values[0].strip():
+                raise RuntimeError("Malformed Redis principal revocation snapshot")
+            live_inst = values[0].strip()
+            u_ep = int(values[1]) if values[1] is not None else 0
+            o_ep = int(values[2]) if values[2] is not None else 0
+            p_count = len(target_projects)
+            p_vals = [int(v) if v is not None else 0 for v in values[3 : 3 + p_count]]
+            pa_vals = [int(v) if v is not None else 0 for v in values[3 + p_count : 3 + 2 * p_count]]
+        except ServiceUnavailableError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - mandatory fail-closed boundary
+            log.warning(
+                "Principal revocation snapshot unavailable during continuum-login; failing closed error_type=%s",
+                type(exc).__name__,
+            )
+            raise ServiceUnavailableError("Principal revocation store is temporarily unavailable") from exc
+    else:
+        with _LOCAL_LOCK:
+            live_inst = _LOCAL_PRINCIPAL_INSTANCE_ID
+            u_ep = int(_LOCAL_PRINCIPAL_EPOCHS.get(keys[1], 0))
+            o_ep = int(_LOCAL_PRINCIPAL_EPOCHS.get(keys[2], 0))
+            p_count = len(target_projects)
+            p_vals = [int(_LOCAL_PRINCIPAL_EPOCHS.get(k, 0)) for k in keys[3 : 3 + p_count]]
+            pa_vals = [int(_LOCAL_PRINCIPAL_EPOCHS.get(k, 0)) for k in keys[3 + p_count : 3 + 2 * p_count]]
+
+    if is_all:
+        p_claim: Any = dict(zip(target_projects, p_vals, strict=True))
+        pa_claim: Any = dict(zip(target_projects, pa_vals, strict=True))
+    else:
+        p_claim = p_vals[0] if p_vals else 0
+        pa_claim = pa_vals[0] if pa_vals else 0
+
+    return live_inst, {"u": u_ep, "o": o_ep, "p": p_claim, "pa": pa_claim}
+
+
+async def verify_continuum_principal_token_claims(
+    payload: Mapping[str, Any],
+    *,
+    request: Any | None = None,
+    bypass_request_memo: bool = False,
+) -> None:
+    """Verify Continuum JWT principal revocation epochs against Redis (0s window, fail-closed).
+
+    Enforces:
+    - ``p_inst`` matches live Redis boot nonce (Redis restart/flush immediately returns ``401``).
+    - Every scoped monotonic epoch (user, org+user, project+user, project-all) is ``<=`` live epoch;
+      any increment immediately returns ``401`` and evicts in-process caches.
+    - Any Redis outage/timeout when enforced fails closed with HTTP ``503``.
+    """
+    from sag_api.core.config import settings
+    from sag_api.core.errors import AuthError, ServiceUnavailableError
+    from sag_api.core.security import CONTINUUM_JWT_AUDIENCE, CONTINUUM_JWT_ISSUER
+
+    if settings.auth_mode != "continuum" and payload.get("auth_mode") != "continuum":
+        return
+
+    token_jti = payload.get("jti")
+    if (
+        not bypass_request_memo
+        and request is not None
+        and isinstance(token_jti, str)
+        and token_jti
+        and getattr(request.state, "_continuum_principal_rev_ok_jti", None) == token_jti
+    ):
+        return
+
+    enforced = is_principal_revocation_enforced()
+    tok_inst = payload.get("p_inst")
+    tok_epochs = payload.get("p_epochs")
+
+    if not enforced and tok_inst is None and tok_epochs is None:
+        return
+
+    if enforced:
+        if payload.get("iss") != CONTINUUM_JWT_ISSUER or payload.get("aud") != CONTINUUM_JWT_AUDIENCE:
+            raise AuthError("Continuum SAG session has invalid issuer or audience")
+
+    subject = payload.get("sub")
+    org_id = payload.get("org_id")
+    project_id = payload.get("project_id")
+    allowed_project_ids = payload.get("allowed_project_ids")
+    if (
+        not isinstance(subject, str)
+        or not subject.strip()
+        or not isinstance(org_id, str)
+        or not org_id.strip()
+        or not isinstance(project_id, str)
+        or not project_id.strip()
+    ):
+        raise AuthError("Continuum SAG session has incomplete principal claims")
+
+    if not isinstance(tok_inst, str) or not tok_inst.strip() or not isinstance(tok_epochs, Mapping):
+        raise AuthError("Continuum SAG session is missing principal revocation binding")
+
+    tok_u = _parse_non_negative_epoch(tok_epochs.get("u"))
+    tok_o = _parse_non_negative_epoch(tok_epochs.get("o"))
+    if tok_u is None or tok_o is None:
+        raise AuthError("Continuum SAG session has malformed revocation epochs")
+
+    ns = principal_revocation_namespace()
+    keys, target_projects, is_all = _build_principal_epoch_keys(
+        ns=ns,
+        user_id=subject,
+        organization_id=org_id,
+        project_id=project_id,
+        allowed_project_ids=allowed_project_ids if isinstance(allowed_project_ids, list) else None,
+    )
+    if not target_projects:
+        raise AuthError("Continuum SAG session has no valid project scope")
+
+    tok_p_vals: list[int] = []
+    tok_pa_vals: list[int] = []
+    if is_all:
+        raw_p_map = tok_epochs.get("p")
+        raw_pa_map = tok_epochs.get("pa")
+        if not isinstance(raw_p_map, Mapping) or not isinstance(raw_pa_map, Mapping):
+            raise AuthError("Continuum SAG session has malformed all-projects revocation epochs")
+        for pid in target_projects:
+            pv = _parse_non_negative_epoch(raw_p_map.get(pid))
+            pav = _parse_non_negative_epoch(raw_pa_map.get(pid))
+            if pv is None or pav is None:
+                raise AuthError("Continuum SAG session has missing project revocation epoch")
+            tok_p_vals.append(pv)
+            tok_pa_vals.append(pav)
+    else:
+        pv = _parse_non_negative_epoch(tok_epochs.get("p"))
+        pav = _parse_non_negative_epoch(tok_epochs.get("pa"))
+        if pv is None or pav is None:
+            raise AuthError("Continuum SAG session has malformed project revocation epochs")
+        tok_p_vals.append(pv)
+        tok_pa_vals.append(pav)
+
+    expected_epochs = [tok_u, tok_o, *tok_p_vals, *tok_pa_vals]
+
+    redis_url, _ = _redis_config()
+    if enforced:
+        if not redis_url:
+            raise ServiceUnavailableError("Principal revocation store is not configured")
+        try:
+            results = await _exec_redis_commands(redis_url, [("MGET", *keys)])
+            values = results[0] if results and isinstance(results[0], list) else None
+            if values is None or len(values) != len(keys):
+                raise RuntimeError("Malformed Redis MGET response")
+            live_inst = values[0]
+            live_epochs = [int(v) if v is not None else 0 for v in values[1:]]
+        except ServiceUnavailableError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - mandatory fail-closed boundary
+            log.warning(
+                "Principal revocation check failed (Redis unavailable); failing closed error_type=%s",
+                type(exc).__name__,
+            )
+            raise ServiceUnavailableError("Principal revocation verification is temporarily unavailable") from exc
+    else:
+        with _LOCAL_LOCK:
+            live_inst = _LOCAL_PRINCIPAL_INSTANCE_ID
+            live_epochs = [int(_LOCAL_PRINCIPAL_EPOCHS.get(k, 0)) for k in keys[1:]]
+
+    if not isinstance(live_inst, str) or not live_inst.strip() or live_inst.strip() != tok_inst.strip():
+        for pid in target_projects:
+            _evict_in_process_caches(pid)
+        raise AuthError("Continuum SAG session has been invalidated")
+
+    for live_ep, tok_ep in zip(live_epochs, expected_epochs, strict=True):
+        if live_ep > tok_ep:
+            for pid in target_projects:
+                _evict_in_process_caches(pid)
+            raise AuthError("Continuum SAG session has been revoked")
+
+    if request is not None and isinstance(token_jti, str) and token_jti:
+        request.state._continuum_principal_rev_ok_jti = token_jti
+
+
+async def verify_continuum_principal_live(principal: VerifiedPrincipal | None) -> tuple[bool, str | None]:
+    """Post-generation / pre-emit live check catching in-flight membership or session revocation."""
+    if principal is None or principal.issuer != "continuum-sag-session":
+        return True, None
+    enforced = is_principal_revocation_enforced()
+    if not enforced and principal.principal_revocation_instance is None:
+        return True, None
+
+    from sag_api.core.errors import AuthError, ServiceUnavailableError
+    from sag_api.core.security import CONTINUUM_JWT_AUDIENCE, CONTINUUM_JWT_ISSUER
+
+    is_all = principal.conversation_scope == "all"
+    project_id = "all" if is_all else next(iter(sorted(principal.allowed_project_ids)), "")
+    payload: dict[str, Any] = {
+        "auth_mode": "continuum",
+        "iss": CONTINUUM_JWT_ISSUER,
+        "aud": CONTINUUM_JWT_AUDIENCE,
+        "sub": principal.subject,
+        "org_id": principal.organization_id,
+        "project_id": project_id,
+        "jti": principal.token_id,
+        "p_inst": principal.principal_revocation_instance,
+        "p_epochs": principal.principal_revocation_epochs,
+    }
+    if is_all:
+        payload["allowed_project_ids"] = sorted(principal.allowed_project_ids)
+    try:
+        await verify_continuum_principal_token_claims(payload, request=None, bypass_request_memo=True)
+        return True, None
+    except AuthError:
+        return False, "principal_revoked_in_flight"
+    except ServiceUnavailableError:
+        return False, "principal_revocation_unavailable"
+    except Exception as exc:  # noqa: BLE001 - mandatory fail-closed boundary
+        return False, f"principal_revocation_error:{type(exc).__name__}"
 
 
 def revocation_pubsub_channel(prefix: str | None = None) -> str:
@@ -738,7 +1170,28 @@ async def verify_live_evidence_authorization(
     norm_pids = sorted({str(p).strip() for p in project_ids if str(p or "").strip()})
 
     if not norm_vids and not norm_sids:
+        principal_ok, principal_err = await verify_continuum_principal_live(principal)
+        if not principal_ok:
+            elapsed = round((time.perf_counter() - t0) * 1000.0, 3)
+            return LiveAuthorizationResult(
+                authorized=False,
+                reason=REVOKED_IN_FLIGHT_REASON,
+                error=principal_err,
+                latency_ms=elapsed,
+            )
         return LiveAuthorizationResult(authorized=True, latency_ms=0.0)
+
+    principal_ok, principal_err = await verify_continuum_principal_live(principal)
+    if not principal_ok:
+        elapsed = round((time.perf_counter() - t0) * 1000.0, 3)
+        return LiveAuthorizationResult(
+            authorized=False,
+            reason=REVOKED_IN_FLIGHT_REASON,
+            revoked_version_ids=tuple(norm_vids),
+            revoked_source_ids=tuple(norm_sids),
+            error=principal_err,
+            latency_ms=elapsed,
+        )
 
     # Fast check against explicitly recorded version revocations in local/Redis store.
     if norm_vids and await is_version_or_project_revoked(version_ids=norm_vids):
