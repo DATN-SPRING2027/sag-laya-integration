@@ -3504,65 +3504,75 @@ async def retrieve_search_unit_sections(
     deadline = asyncio.get_running_loop().time() + settings.search_source_timeout
     timings: dict[str, float] = defaultdict(float)
     waves = 0
-    while True:
-        wave_start = time.perf_counter()
-        outcome = await _retrieve_search_unit_sections(
-            engine_manager, sources, query, principal=principal, top_k=effective_top_k,
-            query_strategy_plan=plan, candidate_limit=candidate_limit, deadline=deadline,
-        )
-        waves += 1
-        for key, value in outcome.stats.get("stage_latencies_ms", {}).items():
-            timings[key] += value
-        saturated = bool(outcome.stats.get("candidate_pool_saturated"))
-        hydration_truncated = bool(outcome.stats.get("candidate_units_truncated"))
-        coverage = outcome.stats.get("coverage") or {}
-        unique_candidates = (
-            int(coverage.get("candidate_count", 0)) - int(coverage.get("deduplicated_count", 0))
-            if isinstance(coverage, dict) and "candidate_count" in coverage and "deduplicated_count" in coverage
-            else len(outcome.sections)
-        )
-        anchor_cov = coverage.get("anchor_coverage") if isinstance(coverage, dict) else None
-        precision_pruned = (
-            bool(outcome.sections)
-            and unique_candidates >= effective_top_k
-            and anchor_cov in ("complete", "not_required")
-        )
-        needs_more = len(outcome.sections) < effective_top_k and not precision_pruned
-        remaining = deadline - asyncio.get_running_loop().time()
-        stop = (
-            "deadline" if remaining <= 0 else
-            "candidate_budget" if hydration_truncated else
-            "candidate_pool_exhausted" if not saturated else
-            "requested_top_k_reached" if not needs_more else
-            "candidate_budget" if candidate_limit >= budget else
-            "deadline" if remaining <= 2 * (time.perf_counter() - wave_start) else None
-        )
-        if stop:
-            elapsed = round((time.perf_counter() - started) * 1000, 2)
-            timings["total_retrieval"] = elapsed
-            pool_after_filter_count = int(
-                outcome.stats.get(
-                    "pool_after_filter_count",
-                    outcome.stats.get("relevant", len(outcome.sections)),
+    from sag_api.services.query_embedding_coalescer import (
+        embedding_coalescer_telemetry_scope,
+        summarize_coalescer_telemetry,
+    )
+
+    with embedding_coalescer_telemetry_scope() as emb_events:
+        while True:
+            wave_start = time.perf_counter()
+            outcome = await _retrieve_search_unit_sections(
+                engine_manager, sources, query, principal=principal, top_k=effective_top_k,
+                query_strategy_plan=plan, candidate_limit=candidate_limit, deadline=deadline,
+            )
+            waves += 1
+            for key, value in outcome.stats.get("stage_latencies_ms", {}).items():
+                timings[key] += value
+            saturated = bool(outcome.stats.get("candidate_pool_saturated"))
+            hydration_truncated = bool(outcome.stats.get("candidate_units_truncated"))
+            coverage = outcome.stats.get("coverage") or {}
+            unique_candidates = (
+                int(coverage.get("candidate_count", 0)) - int(coverage.get("deduplicated_count", 0))
+                if isinstance(coverage, dict) and "candidate_count" in coverage and "deduplicated_count" in coverage
+                else len(outcome.sections)
+            )
+            anchor_cov = coverage.get("anchor_coverage") if isinstance(coverage, dict) else None
+            precision_pruned = (
+                bool(outcome.sections)
+                and unique_candidates >= effective_top_k
+                and anchor_cov in ("complete", "not_required")
+            )
+            needs_more = len(outcome.sections) < effective_top_k and not precision_pruned
+            remaining = deadline - asyncio.get_running_loop().time()
+            stop = (
+                "deadline" if remaining <= 0 else
+                "candidate_budget" if hydration_truncated else
+                "candidate_pool_exhausted" if not saturated else
+                "requested_top_k_reached" if not needs_more else
+                "candidate_budget" if candidate_limit >= budget else
+                "deadline" if remaining <= 2 * (time.perf_counter() - wave_start) else None
+            )
+            if stop:
+                elapsed = round((time.perf_counter() - started) * 1000, 2)
+                timings["total_retrieval"] = elapsed
+                emb_summary = summarize_coalescer_telemetry(emb_events)
+                timings["embedding_queue_wait"] = emb_summary["queue_wait_ms"]
+                timings["embedding_upstream"] = emb_summary["upstream_ms"]
+                pool_after_filter_count = int(
+                    outcome.stats.get(
+                        "pool_after_filter_count",
+                        outcome.stats.get("relevant", len(outcome.sections)),
+                    )
+                    or 0
                 )
-                or 0
-            )
-            has_more = bool(
-                pool_after_filter_count > len(outcome.sections)
-                or stop in {"candidate_budget", "deadline"}
-            )
-            return SearchOutcome(query=outcome.query, sections=outcome.sections, stats={
-                **outcome.stats,
-                "automatic_top_k": top_k is None and plan.retrieval_plan.cardinality.count_source.value != "DEFAULT",
-                "requested_top_k": effective_top_k,
-                "effective_top_k": len(outcome.sections),
-                "retrieval_plan": plan.retrieval_plan.as_trace(),
-                "adaptive_waves": waves,
-                "retrieval_stop_reason": stop, "budget_exhausted": stop in {"candidate_budget", "deadline"},
-                "has_more": has_more,
-                "stage_latencies_ms": dict(timings), "latency_total_ms": elapsed,
-            })
-        candidate_limit = min(budget, candidate_limit * 2)
+                has_more = bool(
+                    pool_after_filter_count > len(outcome.sections)
+                    or stop in {"candidate_budget", "deadline"}
+                )
+                return SearchOutcome(query=outcome.query, sections=outcome.sections, stats={
+                    **outcome.stats,
+                    "automatic_top_k": top_k is None and plan.retrieval_plan.cardinality.count_source.value != "DEFAULT",
+                    "requested_top_k": effective_top_k,
+                    "effective_top_k": len(outcome.sections),
+                    "retrieval_plan": plan.retrieval_plan.as_trace(),
+                    "adaptive_waves": waves,
+                    "retrieval_stop_reason": stop, "budget_exhausted": stop in {"candidate_budget", "deadline"},
+                    "has_more": has_more,
+                    "embedding_coalescer": emb_summary,
+                    "stage_latencies_ms": dict(timings), "latency_total_ms": elapsed,
+                })
+            candidate_limit = min(budget, candidate_limit * 2)
 
 
 async def _retrieve_search_unit_sections(

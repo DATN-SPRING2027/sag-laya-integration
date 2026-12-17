@@ -333,10 +333,12 @@ class Settings(BaseSettings):
     embedding_max_retries: int = Field(default=3, ge=0, le=10)
     # Cross-request singleflight + adaptive micro-batching coalescer (principal-agnostic).
     embedding_coalescer_enabled: bool = True
-    embedding_microbatch_max_size: int = Field(default=6, ge=1, le=128)
-    embedding_microbatch_window_ms: float = Field(default=12.0, ge=0.0, le=200.0)
-    embedding_coalescer_max_inflight_batches: int = Field(default=2, ge=1, le=32)
+    embedding_microbatch_max_size: int = Field(default=10, ge=1, le=128)
+    embedding_microbatch_window_ms: float = Field(default=25.0, ge=0.0, le=200.0)
+    embedding_coalescer_max_inflight_batches: int = Field(default=1, ge=1, le=32)
     embedding_coalescer_max_queue_size: int = Field(default=512, ge=16, le=4096)
+    embedding_coalescer_max_background_queue_size: int = Field(default=256, ge=16, le=4096)
+    embedding_coalescer_max_total_waiters: int = Field(default=2048, ge=32, le=16384)
 
     # ── 文档解析（进入 zleap-sag 前统一转为 Markdown）─────────────────
     # auto：PDF 优先 MinerU，未配置或 MinerU 失败时回退本地 MarkItDown。

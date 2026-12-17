@@ -137,6 +137,27 @@ _CALIBRATION_EXTRA_STOPWORDS = frozenset(
         "same",
         "so",
         "too",
+        "if",
+        "whether",
+        "unless",
+        "until",
+        "while",
+        "whereas",
+        "although",
+        "though",
+        "because",
+        "since",
+        "and",
+        "or",
+        "but",
+        "not",
+        "nor",
+        "yet",
+        "for",
+        "as",
+        "happen",
+        "happens",
+        "happened",
         # Vietnamese function / interrogative words
         "của",
         "và",
@@ -215,6 +236,7 @@ _DEFAULT_PARAPHRASE_DENSE_FLOOR = 0.465
 _DEFAULT_PARAPHRASE_MARGIN = 0.03
 _DEFAULT_PARAPHRASE_SOLO_PEAK_FLOOR = 0.48
 _DEFAULT_PARAPHRASE_SOLO_PEAK_MARGIN = 0.08
+_DEFAULT_PARAPHRASE_SHARP_LEXICAL_FLOOR = 0.44
 _DEFAULT_DENSE_MODERATE_FLOOR = 0.36
 _DEFAULT_MIN_IDF_COVERAGE = 0.36
 _DEFAULT_RELATIVE_DENSE_RATIO = 0.80
@@ -694,7 +716,23 @@ def calibrate_search_only_sections(
                 )
                 and has_specific_term_match
             )
-            ch_paraphrase_peak = solo_or_sharp_peak or conceptual_top_peak
+            # S03: Sharp question-paraphrase peak with distinguishing lexical match: when a
+            # natural-language question has no absent named entities or technical anchors,
+            # matches a specific content term, and separates clearly (>= +0.08 cosine margin)
+            # above every other distinct document in the candidate pool.
+            sharp_lexical_question_peak = (
+                is_question_paraphrase
+                and not tech_anchors
+                and rd >= _DEFAULT_PARAPHRASE_SHARP_LEXICAL_FLOOR
+                and rd >= ref_top_dense - 0.015
+                and margin_over_other_doc >= _DEFAULT_PARAPHRASE_SOLO_PEAK_MARGIN
+                and bool(matched_terms)
+            )
+            ch_paraphrase_peak = (
+                solo_or_sharp_peak
+                or conceptual_top_peak
+                or sharp_lexical_question_peak
+            )
 
         is_stage1_pass = (
             (not is_sibling_pad)

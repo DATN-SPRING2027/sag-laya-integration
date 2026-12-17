@@ -578,6 +578,117 @@ def record_embedding_cache_hit(
     )
 
 
+_COALESCER_BATCH_USAGE_SINK: contextvars.ContextVar[
+    list[tuple[str | None, dict[str, Any]]] | None
+] = contextvars.ContextVar("_sag_coalescer_batch_usage_sink", default=None)
+
+
+def _apportion_integer_tokens(total: int, weights: list[int], tie_keys: list[str]) -> list[int]:
+    """Deterministically apportion exact integer `total` across buckets (largest remainder)."""
+    n = len(weights)
+    if n == 0 or total <= 0:
+        return [0] * n
+    safe_weights = [max(1, int(w)) for w in weights]
+    weight_sum = sum(safe_weights)
+    exact = [(total * w) / weight_sum for w in safe_weights]
+    floors = [int(v) for v in exact]
+    remainder = total - sum(floors)
+    if remainder > 0:
+        order = sorted(
+            range(n),
+            key=lambda i: (-(exact[i] - floors[i]), tie_keys[i], i),
+        )
+        for idx in order[:remainder]:
+            floors[idx] += 1
+    return floors
+
+
+def _resolve_context_identity(ctx: contextvars.Context) -> tuple[str | None, str | None]:
+    stack = ctx.get(_ACTIVE_SCOPES, ())
+    resolved_comp: str | None = None
+    resolved_proj: str | None = None
+    if stack:
+        for frame in reversed(stack):
+            if not resolved_comp and frame.component and frame.component != "search_request":
+                resolved_comp = frame.component
+            if not resolved_proj and frame.project_id:
+                resolved_proj = frame.project_id
+    return resolved_proj, resolved_comp
+
+
+def _record_coalesced_batch_usage(
+    *,
+    texts: list[str],
+    item_contexts: list[list[contextvars.Context]],
+    captured_usages: list[tuple[str | None, dict[str, Any]]],
+    default_model: str | None,
+) -> None:
+    """S01: Distribute exact provider batch token usage per input & project without double-counting."""
+    if not texts or not captured_usages:
+        return
+
+    text_weights = [
+        max(1, int(extract_embedding_usage(None, [t]).get("embedding_input_tokens", 1) or 1))
+        for t in texts
+    ]
+
+    for model_name, usage in captured_usages:
+        total_tokens = int(
+            usage.get("embedding_input_tokens", 0) or usage.get("total_tokens", 0) or 0
+        )
+        usage_source = usage.get("usage_source")
+        item_tie_keys = [
+            f"{t}:{min((_resolve_context_identity(c)[0] or '') for c in ctxs) if ctxs else ''}"
+            for t, ctxs in zip(texts, item_contexts, strict=True)
+        ]
+        per_item_tokens = _apportion_integer_tokens(total_tokens, text_weights, item_tie_keys)
+
+        first_call_recorded = False
+        for item_tokens, ctxs in zip(per_item_tokens, item_contexts, strict=True):
+            # Deduplicate callers sharing the exact same text (singleflight) by
+            # resolved (project_id, component) so one project never double-counts
+            # and multiple projects sharing one text split its exact token cost
+            # deterministically regardless of arrival order (AB == BA).
+            by_key: dict[tuple[str | None, str | None], contextvars.Context] = {}
+            for ctx in ctxs:
+                key = _resolve_context_identity(ctx)
+                by_key.setdefault(key, ctx)
+
+            if not by_key:
+                record_embedding_usage(
+                    model=model_name or default_model,
+                    usage={
+                        "embedding_input_tokens": item_tokens,
+                        "total_tokens": item_tokens,
+                        "usage_source": usage_source,
+                    },
+                    calls=0 if first_call_recorded else 1,
+                )
+                first_call_recorded = True
+                continue
+
+            sorted_keys = sorted(by_key.keys(), key=lambda k: (k[0] or "", k[1] or ""))
+            sub_shares = _apportion_integer_tokens(
+                item_tokens,
+                [1] * len(sorted_keys),
+                [f"{k[0] or ''}:{k[1] or ''}" for k in sorted_keys],
+            )
+            for key, share_tokens in zip(sorted_keys, sub_shares, strict=True):
+                rep_ctx = by_key[key]
+                calls_delta = 0 if first_call_recorded else 1
+                first_call_recorded = True
+                rep_ctx.run(
+                    record_embedding_usage,
+                    model=model_name or default_model,
+                    usage={
+                        "embedding_input_tokens": share_tokens,
+                        "total_tokens": share_tokens,
+                        "usage_source": usage_source,
+                    },
+                    calls=calls_delta,
+                )
+
+
 def wrap_embedding_client_with_cache_and_metering(
     emb: Any,
     *,
@@ -614,10 +725,15 @@ def wrap_embedding_client_with_cache_and_metering(
         async def _metered_create_embeddings(input_data: str | list[str], *, label: str) -> Any:
             response = await orig_create_embeddings(input_data, label=label)
             usage = extract_embedding_usage(getattr(response, "usage", None), input_data)
-            record_embedding_usage(
-                model=getattr(raw_client, "model", None) or emb_model,
-                usage=usage,
-            )
+            model_name = getattr(raw_client, "model", None) or emb_model
+            sink = _COALESCER_BATCH_USAGE_SINK.get()
+            if sink is not None:
+                sink.append((model_name, usage))
+            else:
+                record_embedding_usage(
+                    model=model_name,
+                    usage=usage,
+                )
             return response
 
         raw_client._create_embeddings = _metered_create_embeddings
@@ -640,12 +756,26 @@ def wrap_embedding_client_with_cache_and_metering(
     if coalescer_enabled:
         from sag_api.services.query_embedding_coalescer import attach_coalescer_to_embedding_client
 
-        def _on_upstream_batch(texts: list[str]) -> None:
-            if raw_client is None:
-                record_embedding_usage(
-                    model=emb_model,
-                    usage=extract_embedding_usage(None, texts),
-                )
+        async def _attributed_batch_runner(
+            texts: list[str],
+            item_contexts: list[list[contextvars.Context]],
+            run_batch: Any,
+        ) -> list[list[float]]:
+            captured: list[tuple[str | None, dict[str, Any]]] = []
+            tok = _COALESCER_BATCH_USAGE_SINK.set(captured)
+            try:
+                vectors = await run_batch(texts)
+            finally:
+                _COALESCER_BATCH_USAGE_SINK.reset(tok)
+            if not captured and raw_client is None:
+                captured.append((emb_model, extract_embedding_usage(None, texts)))
+            _record_coalesced_batch_usage(
+                texts=texts,
+                item_contexts=item_contexts,
+                captured_usages=captured,
+                default_model=emb_model,
+            )
+            return vectors
 
         attach_coalescer_to_embedding_client(
             emb,
@@ -655,14 +785,21 @@ def wrap_embedding_client_with_cache_and_metering(
             cache_get=lambda txt: get_cached_text_embedding(txt, model_signature=emb_sig),
             cache_put=lambda txt, vec: put_cached_text_embedding(txt, vec, model_signature=emb_sig),
             on_cache_hit=lambda count: record_embedding_cache_hit(model=emb_model, count=count),
-            on_upstream_batch=_on_upstream_batch,
+            batch_runner=_attributed_batch_runner,
             get_component=get_active_token_component,
-            max_batch_size=int(getattr(effective_settings, "embedding_microbatch_max_size", 16)),
-            window_ms=float(getattr(effective_settings, "embedding_microbatch_window_ms", 8.0)),
+            max_batch_size=int(getattr(effective_settings, "embedding_microbatch_max_size", 10)),
+            window_ms=float(getattr(effective_settings, "embedding_microbatch_window_ms", 25.0)),
             max_inflight_batches=int(
-                getattr(effective_settings, "embedding_coalescer_max_inflight_batches", 2)
+                getattr(effective_settings, "embedding_coalescer_max_inflight_batches", 1)
             ),
             max_queue_size=int(getattr(effective_settings, "embedding_coalescer_max_queue_size", 512)),
+            max_background_queue_size=int(
+                getattr(effective_settings, "embedding_coalescer_max_background_queue_size", 256)
+            ),
+            max_total_waiters=int(
+                getattr(effective_settings, "embedding_coalescer_max_total_waiters", 2048)
+            ),
+            batch_timeout_seconds=float(getattr(effective_settings, "embedding_timeout", 60.0)),
         )
         emb._sag_shared_cache_wrapped = True
         emb._sag_token_metered_cache_wrapped = True

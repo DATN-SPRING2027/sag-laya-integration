@@ -265,3 +265,195 @@ async def test_attach_coalescer_wrapper_is_principal_agnostic_and_reuses_batch_g
     assert v1 == v3 == _deterministic_vec("principal A query")
     assert v2 == _deterministic_vec("principal B query")
     assert coalescer.stats()["singleflight_hits"] == 1
+
+
+@pytest.mark.asyncio
+async def test_s01_coalesced_batch_attributes_tokens_per_project_for_ab_ba_and_same_text() -> None:
+    """S01 regression: cross-project micro-batches & singleflight dedup attribute tokens deterministically."""
+    from types import SimpleNamespace
+
+    from sag_api.core.token_usage import (
+        get_runtime_token_usage,
+        reset_runtime_token_usage,
+        token_usage_scope,
+        wrap_embedding_client_with_cache_and_metering,
+    )
+
+    class _FakeEmb:
+        def __init__(self) -> None:
+            self.model = "Qwen/Qwen3-Embedding-0.6B"
+            self.calls = 0
+
+        async def _create_embeddings(self, input_data: str | list[str], *, label: str):
+            texts = [input_data] if isinstance(input_data, str) else list(input_data)
+            total = 10 * len(texts)
+            return SimpleNamespace(
+                usage=SimpleNamespace(prompt_tokens=total, total_tokens=total),
+                data=[SimpleNamespace(embedding=_deterministic_vec(t)) for t in texts],
+            )
+
+        async def generate(self, text: str) -> list[float]:
+            self.calls += 1
+            res = await self._create_embeddings(text, label="single")
+            return list(res.data[0].embedding)
+
+        async def batch_generate(self, texts: list[str]) -> list[list[float]]:
+            self.calls += 1
+            res = await self._create_embeddings(texts, label="batch")
+            return [list(item.embedding) for item in res.data]
+
+    async def _run_order(order: tuple[str, str], same_text: bool = False) -> tuple[dict[str | None, int], int]:
+        reset_runtime_token_usage()
+        emb = _FakeEmb()
+        settings_stub = SimpleNamespace(
+            embedding_coalescer_enabled=True,
+            embedding_microbatch_max_size=16,
+            embedding_microbatch_window_ms=15.0,
+            embedding_coalescer_max_inflight_batches=1,
+            embedding_coalescer_max_queue_size=64,
+            embedding_timeout=10.0,
+        )
+        wrap_embedding_client_with_cache_and_metering(
+            emb,
+            model_signature=f"s01-unit-{order[0]}-{order[1]}-{same_text}",
+            settings_obj=settings_stub,
+        )
+
+        async def _call(proj: str, text: str) -> list[float]:
+            with token_usage_scope(project_id=proj, tenant_id="tenant-1", component="query_embedding"):
+                return await emb.generate(text)
+
+        t0 = "shared s01 prompt" if same_text else f"prompt-{order[0]}-1"
+        t1 = "shared s01 prompt" if same_text else f"prompt-{order[1]}-2"
+        await asyncio.gather(_call(order[0], t0), _call(order[1], t1))
+        out: dict[str | None, int] = {}
+        for proj in ("A", "B", None):
+            snap = get_runtime_token_usage(proj)
+            out[proj] = int(snap["totals"]["embedding_input_tokens"])
+        return out, emb.calls
+
+    ab_totals, ab_calls = await _run_order(("A", "B"), same_text=False)
+    ba_totals, ba_calls = await _run_order(("B", "A"), same_text=False)
+    same_ab, same_ab_calls = await _run_order(("A", "B"), same_text=True)
+    same_aa, same_aa_calls = await _run_order(("A", "A"), same_text=True)
+
+    assert ab_calls == 1 and ab_totals == {"A": 10, "B": 10, None: 20}
+    assert ba_calls == 1 and ba_totals == {"A": 10, "B": 10, None: 20}
+    assert same_ab_calls == 1 and same_ab == {"A": 5, "B": 5, None: 10}
+    assert same_aa_calls == 1 and same_aa == {"A": 10, "B": 0, None: 10}
+
+
+def test_s02_coalescer_releases_closed_event_loops_on_gc() -> None:
+    """S02 regression: _LoopState holds only weakref to loop so closed loops are GC'd."""
+    import gc
+    import weakref
+
+    cache = _MemLruCache()
+
+    async def batch_fn(texts: list[str]) -> list[list[float]]:
+        return [_deterministic_vec(t) for t in texts]
+
+    coalescer = QueryEmbeddingCoalescer(
+        batch_fn=batch_fn,
+        model_signature="emb:s02|gc|4",
+        cache_get=cache.get,
+        cache_put=cache.put,
+        window_ms=0.0,
+    )
+    loop_refs: list[weakref.ref[asyncio.AbstractEventLoop]] = []
+
+    async def _one_shot(idx: int) -> None:
+        loop_refs.append(weakref.ref(asyncio.get_running_loop()))
+        await coalescer.embed_one(f"s02-loop-query-{idx}")
+
+    for i in range(8):
+        asyncio.run(_one_shot(i))
+
+    gc.collect()
+    alive = sum(1 for ref in loop_refs if ref() is not None)
+    assert alive == 0
+    assert len(coalescer._loop_states) == 0
+
+
+@pytest.mark.asyncio
+async def test_s04_telemetry_separate_bg_queue_abandoned_cancel_and_batch_timeout() -> None:
+    """S04 regression: per-call stage timings, separated bg queue cap, abandoned batch cancel, timeout & aclose."""
+    from sag_api.services.query_embedding_coalescer import (
+        embedding_coalescer_telemetry_scope,
+        summarize_coalescer_telemetry,
+    )
+
+    cache = _MemLruCache()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    cancelled_upstream = asyncio.Event()
+
+    async def batch_fn(texts: list[str]) -> list[list[float]]:
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancelled_upstream.set()
+            raise
+        return [_deterministic_vec(t) for t in texts]
+
+    coalescer = QueryEmbeddingCoalescer(
+        batch_fn=batch_fn,
+        model_signature="emb:s04|test|4",
+        cache_get=cache.get,
+        cache_put=cache.put,
+        max_batch_size=2,
+        window_ms=0.0,
+        max_inflight_batches=1,
+        max_queue_size=4,
+        max_background_queue_size=2,
+        max_total_waiters=8,
+    )
+
+    # 1) Abandoned in-flight batch is cancelled when its sole waiter cancels (zero spillover).
+    t_abandon = asyncio.create_task(coalescer.embed_one("orphan-inflight", priority=0))
+    await started.wait()
+    t_abandon.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t_abandon
+    await asyncio.wait_for(cancelled_upstream.wait(), timeout=1.0)
+    assert coalescer.stats()["abandoned_batches_cancelled"] == 1
+
+    # 2) Background queue cap (2) rejects background overflow while preserving interactive headroom.
+    started.clear()
+    release.clear()
+    t_active = asyncio.create_task(coalescer.embed_many(["act-1", "act-2"], priority=0))
+    await started.wait()
+    t_bg = asyncio.create_task(coalescer.embed_many(["bg-1", "bg-2"], priority=1))
+    await asyncio.sleep(0)
+    with pytest.raises(EmbeddingBackpressureError):
+        await coalescer.embed_one("bg-overflow", priority=1)
+    # Interactive query STILL admitted cleanly into reserved headroom!
+    with embedding_coalescer_telemetry_scope() as events:
+        t_int = asyncio.create_task(coalescer.embed_one("interactive-ok", priority=0))
+        await asyncio.sleep(0.01)
+        release.set()
+        await asyncio.gather(t_active, t_bg, t_int)
+    summary = summarize_coalescer_telemetry(events)
+    assert summary["calls"] == 1
+    assert summary["queue_wait_ms"] >= 0.0
+    assert summary["batch_size_max"] >= 1
+    assert summary["queue_depth_max"] >= 2
+
+    # 3) Per-batch timeout prevents indefinite hang on stuck provider.
+    async def stuck_batch_fn(_texts: list[str]) -> list[list[float]]:
+        await asyncio.sleep(5.0)
+        return []
+
+    timeout_coalescer = QueryEmbeddingCoalescer(
+        batch_fn=stuck_batch_fn,
+        model_signature="emb:s04|timeout|4",
+        cache_get=lambda _t: None,
+        cache_put=lambda _t, _v: None,
+        window_ms=0.0,
+        batch_timeout_seconds=0.05,
+    )
+    with pytest.raises(TimeoutError):
+        await timeout_coalescer.embed_one("hang-me")
+    await coalescer.aclose()
+    await timeout_coalescer.aclose()

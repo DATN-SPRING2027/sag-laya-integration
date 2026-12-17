@@ -504,4 +504,100 @@ def test_tier3_work_report_never_shadow_prunes_canonical_document_and_preserves_
     ]
 
 
+def test_s03_english_function_words_do_not_dilute_idf_coverage() -> None:
+    """S03 regression (G06-TEST-002 class): 'if' and 'happens' are domain-neutral function words."""
+    sections = [
+        _sec(
+            1,
+            doc_id="d02-api-contract",
+            doc_name="Payment-Intent-API-v2-contract.md",
+            heading="S1: Idempotency",
+            content="Idempotency-Key reuse with a different request body returns HTTP 409 conflict.",
+            score=0.722,
+            raw_dense_score=0.4407,
+        ),
+        _sec(
+            2,
+            doc_id="d13-release-notes",
+            doc_name="Release-notes-2.4.0.md",
+            heading="S2: Highlights",
+            content="Release highlights cover confirmation webhooks and rate limits.",
+            score=0.580,
+            raw_dense_score=0.310,
+        ),
+        _sec(
+            3,
+            doc_id="d09-rate-limit",
+            doc_name="Merchant-rate-limiting-design.md",
+            heading="S1: Algorithm",
+            content="Per merchant token bucket limits incoming requests per second.",
+            score=0.540,
+            raw_dense_score=0.305,
+        ),
+    ]
+    res = calibrate_search_only_sections(
+        "what happens if a client resends the same request key with a different payload",
+        sections,
+        retrieval_stats={"selection_method": "authorized_content_dedup_mmr"},
+    )
+    assert [s.document_id for s in res.sections] == ["d02-api-contract"]
+    assert res.empty_reason is None
 
+
+def test_s03_sharp_lexical_question_paraphrase_peak_recovers_release_gate_without_breaking_ood() -> None:
+    """S03 regression (G06-TEST-021 class): sharp >= +0.08 single-doc question peak with specific term."""
+    sections = [
+        _sec(
+            1,
+            doc_id="d12-test-strategy",
+            doc_name="Payments-Gateway-v2-test-strategy.md",
+            heading="S3: Release gate",
+            content="Before shipping a release, p95 latency and zero critical security issues are required.",
+            score=0.7108,
+            raw_dense_score=0.4489,
+        ),
+        _sec(
+            2,
+            doc_id="d13-release-notes",
+            doc_name="Release-notes-2.4.0.md",
+            heading="S1: Summary",
+            content="Release 2.4.0 summary for payment gateway components.",
+            score=0.6699,
+            raw_dense_score=0.3527,
+        ),
+    ]
+    res = calibrate_search_only_sections(
+        "what must be true before we are allowed to ship a release",
+        sections,
+        retrieval_stats={"selection_method": "authorized_content_dedup_mmr"},
+    )
+    assert [s.document_id for s in res.sections] == ["d12-test-strategy"]
+
+    # OOD flat-margin question MUST still return empty (margin 0.02 < 0.08 and absent named entity).
+    ood_sections = [
+        _sec(
+            1,
+            doc_id="d12-test-strategy",
+            doc_name="Payments-Gateway-v2-test-strategy.md",
+            heading="S3: Release gate",
+            content="Release verification checklist.",
+            score=0.55,
+            raw_dense_score=0.445,
+        ),
+        _sec(
+            2,
+            doc_id="d13-release-notes",
+            doc_name="Release-notes-2.4.0.md",
+            heading="S1: Summary",
+            content="Release summary notes.",
+            score=0.53,
+            raw_dense_score=0.425,
+        ),
+    ]
+    res_ood = calibrate_search_only_sections(
+        "what must be true before we deploy Kubernetes release charts",
+        ood_sections,
+        retrieval_stats={"selection_method": "authorized_content_dedup_mmr"},
+    )
+    assert res_ood.sections == []
+    assert res_ood.empty_reason == "below_relevance_threshold"
