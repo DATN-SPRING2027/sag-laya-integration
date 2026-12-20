@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import time
 import unicodedata
 from collections import OrderedDict
@@ -68,6 +69,26 @@ VALID_HIERARCHY_BIAS = frozenset({"none", "early", "recent"})
 
 _MAX_PRIOR_TURNS = 4
 _MAX_TURN_CHARS = 300
+
+_FAST_CHITCHAT_RE = re.compile(
+    r"^(?:"
+    r"(?:xin\s+)?chào(?:\s+(?:bạn|anh|chị|em|bot|ai|trợ\s+lý|continuum))?"
+    r"(?:[\s,!?.]+(?:hôm\s+nay\s+(?:bạn\s+)?(?:có\s+)?khỏe\s+không|bạn\s+khỏe\s+không|khỏe\s+không|có\s+khỏe\s+không|mọi\s+thứ\s+ổn\s+chứ))?"
+    r"|(?:hi|hello|hey|good\s+(?:morning|afternoon|evening))(?:\s+(?:there|bot|ai|assistant))?"
+    r"(?:[\s,!?.]+(?:how\s+are\s+you(?:\s+doing)?(?:\s+today)?))?"
+    r"|(?:cảm\s+ơn|cám\s+ơn|thank\s+you|thanks)(?:\s+(?:bạn|nhiều|rất\s+nhiều|a\s+lot|so\s+much))?"
+    r"|(?:tạm\s+biệt|bye|goodbye|see\s+you)"
+    r"|(?:ok|oke|okay|được\s+rồi|rõ\s+rồi|hiểu\s+rồi)"
+    r")[\s!?.,~]*$",
+    re.IGNORECASE,
+)
+
+
+def _match_fast_chitchat(cleaned: str) -> bool:
+    """Zero-LLM deterministic gate for short pure greetings/pleasantries only."""
+    if not cleaned or len(cleaned) > 64 or len(cleaned.split()) > 9:
+        return False
+    return bool(_FAST_CHITCHAT_RE.match(cleaned))
 
 UNIFIED_ROUTE_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -1163,6 +1184,25 @@ async def route_query_async(
             suggested_strategy="vector",
             latency_ms=0.0,
             model="rule",
+            degraded=False,
+            degraded_reason=None,
+        )
+
+    if not scoped and _match_fast_chitchat(cleaned):
+        return UnifiedRouteDecision(
+            query=query,
+            coarse_intent="CHAT",
+            question_scope="general",
+            memory_scope="none",
+            temporal_mode="atemporal",
+            answer_shape="fact_answer",
+            intent_flags=IntentFlags(needs_retrieval=False),
+            domain="general",
+            confidence=0.99,
+            reason_codes=("FAST_CHITCHAT_RULE",),
+            suggested_strategy="vector",
+            latency_ms=0.0,
+            model="rule_fast_chitchat",
             degraded=False,
             degraded_reason=None,
         )

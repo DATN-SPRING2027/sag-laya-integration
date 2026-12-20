@@ -2041,16 +2041,39 @@ def evaluate_fast_pass_claim_audit(
     verified_clause_count = 0
     observed_max_cites = 0
     min_observed_overlap = 1.0
+    trailing_absence_seen = False
     all_cited_passages: list[str] = []
-    for para in paragraphs:
-        para_cites = [n for n in _extract_document_citation_numbers(para) if n in norm_evidence]
-        sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(para) if s.strip()]
-        for sent in sentences:
+    for para_idx, para in enumerate(paragraphs):
+        raw_para_lines = [ln.strip() for ln in para.splitlines() if ln.strip()]
+        structural_lines: set[str] = set()
+        for idx_ln, ln in enumerate(raw_para_lines):
+            if re.match(r"^\|[\s:|-]+\|$", ln):
+                structural_lines.add(ln)
+                if idx_ln > 0 and raw_para_lines[idx_ln - 1].startswith("|"):
+                    hdr_plain = _strip_markdown_framing(raw_para_lines[idx_ln - 1].replace("|", " "))
+                    if not _ALL_NUM_TOKEN_RE.search(hdr_plain):
+                        structural_lines.add(raw_para_lines[idx_ln - 1])
+        cleaned_para = "\n".join(ln for ln in raw_para_lines if ln not in structural_lines)
+        if not cleaned_para:
+            continue
+        para_cites = [n for n in _extract_document_citation_numbers(cleaned_para) if n in norm_evidence]
+        sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(cleaned_para) if s.strip()]
+        for sent_idx, sent in enumerate(sentences):
             if _META_ABSENCE_RE.search(sent):
+                is_final_trailing = (
+                    para_idx == len(paragraphs) - 1
+                    and sent_idx == len(sentences) - 1
+                    and verified_clause_count >= 1
+                    and not trailing_absence_seen
+                    and disp.disposition in {"answered", "partial_answered"}
+                )
+                if is_final_trailing:
+                    trailing_absence_seen = True
+                    continue
                 return FastPassDecision(eligible=False, reject_reason="meta_absence_sentence")
             clauses = [c.strip() for c in _CLAUSE_AFTER_CITE_SPLIT_RE.split(sent) if c.strip()]
             for clause in clauses:
-                clean_clause = _strip_prose_citation_brackets(clause).strip()
+                clean_clause = _strip_prose_citation_brackets(clause).strip(" \t|")
                 if not clean_clause:
                     continue
                 cited_ns = [n for n in _extract_document_citation_numbers(clause) if n in norm_evidence]
@@ -2703,14 +2726,28 @@ async def _run_claim_critic(
         from sag_api.core.token_usage import token_usage_scope
 
         with token_usage_scope(component="entailment_verifier"):
-            raw = await asyncio.wait_for(
-                llm.complete(
-                    messages,
-                    response_format={"type": "json_object"},
-                    temperature=0.0,
-                ),
-                timeout=_critic_verifier_timeout_seconds(),
-            )
+            complete_with_opts = getattr(llm, "complete_with_options", None)
+            fast_model = getattr(settings, "cortex_fast_model", None)
+            if callable(complete_with_opts) and fast_model:
+                raw = await asyncio.wait_for(
+                    complete_with_opts(
+                        messages,
+                        response_format={"type": "json_object"},
+                        temperature=0.0,
+                        model_override=fast_model,
+                        enable_thinking=False,
+                    ),
+                    timeout=_critic_verifier_timeout_seconds(),
+                )
+            else:
+                raw = await asyncio.wait_for(
+                    llm.complete(
+                        messages,
+                        response_format={"type": "json_object"},
+                        temperature=0.0,
+                    ),
+                    timeout=_critic_verifier_timeout_seconds(),
+                )
     except Exception as exc:  # noqa: BLE001
         log.warning("Claim critic call failed (%s: %s)", type(exc).__name__, exc)
         return None, "entailment_verifier_failed"

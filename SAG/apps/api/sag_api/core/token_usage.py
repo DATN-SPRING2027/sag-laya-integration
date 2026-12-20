@@ -57,6 +57,14 @@ DEFAULT_MODEL_PRICING_PER_1M_USD: dict[str, dict[str, float]] = {
         "llm_cached_input_per_1m": 0.29,
         "llm_output_per_1m": 0.29,
     },
+    "qwen/qwen3.5-35b-a3b": {
+        "llm_input_per_1m": 0.15,
+        "llm_cached_input_per_1m": 0.04,
+        "llm_output_per_1m": 0.60,
+    },
+    "qwen/qwen3-reranker-0.6b": {
+        "embedding_input_per_1m": 0.01,
+    },
     "deepseek-ai/deepseek-v3.2": {
         "llm_input_per_1m": 0.27,
         "llm_cached_input_per_1m": 0.07,
@@ -481,10 +489,12 @@ def token_usage_scope(
     tenant_id: str | None = None,
     document_id: str | None = None,
     document_version_id: str | None = None,
+    ledger: TokenLedger | None = None,
 ) -> Iterator[TokenLedger]:
     stack = _ACTIVE_SCOPES.get()
     parent = stack[-1] if stack else None
     frame = _ScopeFrame(
+        ledger=ledger if ledger is not None else TokenLedger(),
         component=component or (parent.component if parent else None),
         project_id=project_id or (parent.project_id if parent else None),
         tenant_id=tenant_id or (parent.tenant_id if parent else None),
@@ -496,6 +506,35 @@ def token_usage_scope(
         yield frame.ledger
     finally:
         _ACTIVE_SCOPES.reset(token)
+
+
+def ledger_to_sse_usage(ledger: TokenLedger | None) -> dict[str, int] | None:
+    """Convert a request-scoped TokenLedger into the exact RUN_COMPLETED `usage` contract."""
+    if ledger is None:
+        return None
+    summary = ledger.to_summary()
+    totals = summary.get("totals") or {}
+    total_tokens = int(totals.get("total_tokens", 0) or 0)
+    if total_tokens <= 0:
+        return None
+    input_tokens = int(totals.get("llm_input_tokens", 0) or 0) + int(
+        totals.get("embedding_input_tokens", 0) or 0
+    )
+    output_tokens = int(totals.get("llm_output_tokens", 0) or 0)
+    cached_tokens = int(totals.get("llm_cached_input_tokens", 0) or 0)
+    reasoning_tokens = int(totals.get("llm_reasoning_tokens", 0) or 0)
+    requests = max(
+        1,
+        int(totals.get("llm_calls", 0) or 0) + int(totals.get("embedding_calls", 0) or 0),
+    )
+    return {
+        "requests": requests,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cached_tokens": cached_tokens,
+        "reasoning_tokens": reasoning_tokens,
+        "total_tokens": max(total_tokens, input_tokens + output_tokens),
+    }
 
 
 def _dispatch_event(

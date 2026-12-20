@@ -1367,6 +1367,7 @@ class AskPlan:
     regenerated_from_message_id: str | None = None
     session_audit_trace: dict[str, Any] | None = None
     route_decision: dict[str, Any] | None = None
+    router_token_summary: dict[str, Any] | None = None
     session_citations: list[dict[str, Any]] = field(default_factory=list)
     channel_profile: str | None = None
     meeting_title: str | None = None
@@ -1582,7 +1583,9 @@ async def prepare_ask(
         budget_tokens=int(settings.effective_llm_context_window * 0.4),
         web_enabled=web_enabled,
     )
+    router_token_summary: dict[str, Any] | None = None
     if route_decision is None:
+        from sag_api.core.token_usage import token_usage_scope
         from sag_api.services.decision_router import route_query_async
 
         resolved_has_sources = (
@@ -1590,15 +1593,17 @@ async def prepare_ask(
             if source_ids is not None
             else bool(await resolve_sources(session, agent, None, principal=principal))
         )
-        routed = await route_query_async(
-            query,
-            prior_turns=history,
-            has_thread_history=bool(history),
-            has_sources=resolved_has_sources,
-            web_enabled=web_enabled,
-            scoped=bool(source_ids),
-            llm_client=llm if settings.decision_provider == "llm" else None,
-        )
+        with token_usage_scope() as router_ledger:
+            routed = await route_query_async(
+                query,
+                prior_turns=history,
+                has_thread_history=bool(history),
+                has_sources=resolved_has_sources,
+                web_enabled=web_enabled,
+                scoped=bool(source_ids),
+                llm_client=llm if settings.decision_provider == "llm" else None,
+            )
+        router_token_summary = router_ledger.to_summary()
         route_decision = routed.to_dict()
     effective_user_name = await resolve_user_display_name(
         session,
@@ -1616,6 +1621,7 @@ async def prepare_ask(
     plan.user_message_id = user_msg.id
     plan.session_audit_trace = audit_trace
     plan.route_decision = route_decision
+    plan.router_token_summary = router_token_summary
     plan.session_citations = session_citations
     return plan
 

@@ -81,7 +81,8 @@ _MAX_PENDING_INLINE_CODE_CHARS = 64
 _MAX_PENDING_FENCE_HEADER_CHARS = 256
 
 _KNOWLEDGE_TOOLS = list(KNOWLEDGE_TOOLS)
-_CITATION_KNOWLEDGE_TOOL_SET = KNOWLEDGE_TOOL_NAMES
+_EXTENDED_KNOWLEDGE_TOOLS = ["find_exact", "outline_document"]
+_CITATION_KNOWLEDGE_TOOL_SET = KNOWLEDGE_TOOL_NAMES | frozenset(_EXTENDED_KNOWLEDGE_TOOLS)
 _WEB_TOOLS = ["web_search", "open_webpage"]
 _ALWAYS_TOOLS = ["get_time"]
 _TOOL_LABELS = {
@@ -90,12 +91,40 @@ _TOOL_LABELS = {
     "read_document_section": "Đọc mục tài liệu",
     "list_documents": "Liệt kê danh mục tài liệu",
     "get_entity": "Tra cứu thực thể",
+    "find_exact": "Tìm khớp chính xác mã/từ khóa",
+    "outline_document": "Xem mục lục tài liệu",
     "get_time": "Tra cứu thời gian",
     "web_search": "Tìm kiếm Internet",
     "open_webpage": "Mở trang web",
     "execute_code": "Thực thi truy vấn vận hành",
     "search_tools": "Tìm công cụ vận hành",
 }
+
+_ESCALATION_DIRECTIVES: dict[str, str] = {
+    "CONFLICT_OR_MULTI_AUTHORITY": (
+        "Phát hiện xung đột hoặc tài liệu đầu bảng đã bị thay thế: hãy kiểm tra bản thay thế mới nhất, "
+        "ưu tiên nguồn có thẩm quyền cao hơn/hiệu lực mới hơn và nêu rõ cả hai phía nếu xung đột ngang bậc."
+    ),
+    "COVERAGE_GAP": (
+        "Bằng chứng còn khoảng trống từ khóa/ý phụ: hãy gọi thêm search_context hoặc find_exact "
+        "nhắm vào các mã định danh, con số hoặc điều kiện còn thiếu."
+    ),
+    "MULTI_HOP_BRIDGE": (
+        "Phát hiện mắt xích liên tài liệu (multi-hop): hãy truy xuất tiếp theo thực thể/mã cầu nối "
+        "được nêu trong bằng chứng vừa tìm thấy."
+    ),
+    "WEAK_OR_EMPTY_EVIDENCE": (
+        "Bằng chứng lượt đầu còn yếu hoặc rỗng: hãy mở rộng từ khóa, đổi góc độ truy vấn, "
+        "hoặc kiểm tra danh mục tài liệu trước khi kết luận."
+    ),
+}
+
+
+def _format_escalation_directive(reasons: tuple[str, ...]) -> str:
+    hints = [_ESCALATION_DIRECTIVES[r] for r in reasons if r in _ESCALATION_DIRECTIVES]
+    if not hints:
+        return ""
+    return "\n\n[Cortex Escalation Signal]\n" + "\n".join(f"- {h}" for h in hints)
 
 # Numeric knowledge markers are plain ``[n]``, session markers are ``[Sn]``,
 # and operational live-evidence markers are ``[Rn]`` (or compound ``[1, R1]``).
@@ -1116,6 +1145,71 @@ def _finalize_answer_citations(
     return canonical, normalized
 
 
+def _renumber_sequential_citations(
+    answer: str,
+    citations: list[dict[str, Any]],
+) -> tuple[str, list[dict[str, Any]]]:
+    """Renumber sparse internal citations (e.g. [5], [1], [26]) sequentially to [1], [2], [3].
+
+    Preserves operational `[R#]`, session `[S#]`, and prose math/year brackets untouched.
+    """
+    if not answer or not citations:
+        return answer, citations
+    by_old: dict[int, dict[str, Any]] = {}
+    for cit in citations:
+        num = cit.get("n")
+        if isinstance(num, int) and not isinstance(num, bool) and num > 0:
+            by_old[num] = cit
+    if not by_old:
+        return answer, citations
+
+    old_to_new: dict[int, int] = {}
+    ordered_old: list[int] = []
+
+    def _assign(num: int) -> int:
+        mapped = old_to_new.get(num)
+        if mapped is None:
+            mapped = len(ordered_old) + 1
+            old_to_new[num] = mapped
+            ordered_old.append(num)
+        return mapped
+
+    def _rewrite_bracket(match: re.Match[str]) -> str:
+        raw_items = [part.strip() for part in re.split(r"[,;、]", match.group(1)) if part.strip()]
+        if not raw_items:
+            return match.group(0)
+        rewritten: list[str] = []
+        changed = False
+        for item in raw_items:
+            if item[:1].upper() in {"R", "S"} and item[1:].isdigit():
+                rewritten.append(item)
+            elif item.isdigit():
+                num = int(item)
+                if num in by_old:
+                    new_n = _assign(num)
+                    rewritten.append(str(new_n))
+                    if new_n != num:
+                        changed = True
+                else:
+                    rewritten.append(item)
+            else:
+                rewritten.append(item)
+        if not changed and len(rewritten) == len(raw_items):
+            return match.group(0)
+        return f"[{', '.join(rewritten)}]"
+
+    renumbered_answer = _rewrite_prose_citation_brackets(answer, _rewrite_bracket)
+    for num in by_old:
+        if num not in old_to_new:
+            _assign(num)
+    renumbered_cits: list[dict[str, Any]] = []
+    for old_n in ordered_old:
+        cit_copy = dict(by_old[old_n])
+        cit_copy["n"] = old_to_new[old_n]
+        renumbered_cits.append(cit_copy)
+    return renumbered_answer, renumbered_cits
+
+
 def _finalize_session_citations(
     answer: str,
     session_citations: list[dict[str, Any]],
@@ -1823,11 +1917,15 @@ class AgentStreamEvent:
 
 
 def _enabled_tool_names(agent, *, has_sources: bool = False, knowledge_only: bool = False) -> list[str]:
+    from sag_api.core.config import settings
+
     persona = agent.persona or {}
     names = persona.get("tools")
     configured = [name for name in names if isinstance(name, str)] if isinstance(names, list) else []
     # Chỉ gắn bộ công cụ kho tri thức khi dự án/lượt hỏi thực sự có nguồn tài liệu khả dụng.
     knowledge_tools = list(_KNOWLEDGE_TOOLS) if has_sources else []
+    if has_sources and getattr(settings, "cortex_extended_tools_enabled", False):
+        knowledge_tools.extend(_EXTENDED_KNOWLEDGE_TOOLS)
     if knowledge_only:
         # Keep local, read-only system utilities available while excluding
         # configured/MCP tools and model-knowledge fallbacks.
@@ -2883,6 +2981,347 @@ async def _stream_tier2_ooda_run(
     )
 
 
+async def _stream_cortex_run(
+    session_factory: async_sessionmaker,
+    *,
+    plan: AskPlan,
+    llm: LLMClient,
+    host_context: HostToolContext,
+    sources: list[Any],
+    thread_id: str | None,
+    prior_turns: list[Mapping[str, Any]],
+    plan_route_decision: Mapping[str, Any],
+    plan_session_citations: list[dict[str, Any]],
+    plan_audit_trace: Any,
+    frozen_prompt_preview: Any,
+    question_scope: str,
+    coarse_intent: str,
+    knowledge_only: bool,
+    operational_available: bool,
+    operational_catalog: Any,
+    operational_ipc: Any,
+    sandbox_runner: Any,
+    channel_profile: str | None,
+    thinking_budget: int,
+    empty_response: str,
+    overall_degraded: bool,
+    overall_degraded_reason: str | None,
+    tool_names: list[str],
+    tool_warnings: list[dict[str, Any]],
+    pre_trace: list[dict[str, Any]],
+    started_flag: list[bool],
+    run_token_ledger: Any | None = None,
+    evidence_capture: RagEvidenceCapture | None = None,
+) -> AsyncIterator[AgentStreamEvent]:
+    """Run CortexController and emit the canonical AgentStreamEvent SSE contract."""
+    from sag_api.core.token_usage import ledger_to_sse_usage, token_usage_scope
+    from sag_api.cortex.controller import CortexController
+
+    run_id = uuid4().hex
+    seq = 0
+
+    def _next_ev(ev_type: str, payload: dict[str, Any], *, turn: int = 1) -> AgentStreamEvent:
+        nonlocal seq
+        seq += 1
+        return AgentStreamEvent(
+            type=ev_type,
+            data={
+                "version": 1,
+                "type": ev_type,
+                "run_id": run_id,
+                "sequence": seq,
+                "timestamp": datetime.now(UTC).isoformat(),
+                "turn": turn,
+                "payload": payload,
+            },
+        )
+
+    queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+    def _on_cortex_event(ev: dict[str, Any]) -> None:
+        queue.put_nowait(ev)
+
+    controller = CortexController(
+        llm=llm,
+        host_context=host_context,
+        operational_catalog=operational_catalog,
+        operational_ipc=operational_ipc,
+        sandbox_runner=sandbox_runner,
+        on_event=_on_cortex_event,
+        session_factory=session_factory,
+    )
+
+    # Emit RUN_STARTED matching the exact legacy payload schema
+    started_flag.append(True)
+    yield _next_ev(
+        EventType.RUN_STARTED.value,
+        {
+            "user_message_id": plan.user_message_id,
+            "citations": [],
+            "sources": [{"id": source.id, "name": source.name} for source in sources],
+            "tools": list(tool_names),
+            "tool_warnings": list(tool_warnings),
+            "web_enabled": not knowledge_only,
+            "knowledge_only": knowledge_only,
+            "grounding_required": True,
+            "question_scope": question_scope,
+            "coarse_intent": coarse_intent,
+            "cognitive_tier": "cortex",
+            "degraded": overall_degraded,
+            "degraded_reason": overall_degraded_reason,
+        },
+        turn=1,
+    )
+
+    async def _run_controller_scoped() -> Any:
+        with token_usage_scope(
+            ledger=run_token_ledger,
+            project_id=host_context.operational_project_id,
+        ):
+            return await controller.run(
+                query=plan.query,
+                prior_turns=prior_turns,
+                route_decision=plan_route_decision,
+                session_citations=plan_session_citations,
+                user_scoped_source_ids=plan.source_ids or (),
+                user_name=getattr(plan, "user_name", None),
+                channel_profile=channel_profile,
+                operational_available=operational_available,
+                web_enabled=not knowledge_only,
+                thinking_budget=thinking_budget,
+                empty_response=empty_response
+                or _meeting_or_default_no_answer_text(
+                    query=plan.query,
+                    channel_profile=channel_profile,
+                ),
+                run_id=run_id,
+            )
+
+    task = asyncio.create_task(_run_controller_scoped())
+
+    def _done_cb(_t: asyncio.Task[Any]) -> None:
+        queue.put_nowait(None)
+
+    task.add_done_callback(_done_cb)
+
+    streamed_delta_count = 0
+    while True:
+        item = await queue.get()
+        if item is None:
+            break
+        ev_kind = str(item.get("event") or "")
+        if ev_kind == "cortex.thought":
+            ev_turn = int(item.get("turn") or 1)
+            ev_phase = str(item.get("phase") or "plan")
+            thought_text = str(item.get("text") or "").strip()
+            if thought_text:
+                yield _next_ev(
+                    EventType.TURN_STARTED.value,
+                    {"tool_count": 1, "phase": ev_phase},
+                    turn=ev_turn,
+                )
+                yield _next_ev(
+                    EventType.REASONING_DELTA.value,
+                    {"delta": thought_text, "phase": ev_phase},
+                    turn=ev_turn,
+                )
+                yield _next_ev(
+                    EventType.MESSAGE_COMPLETED.value,
+                    {
+                        "message": {"role": "assistant", "content": ""},
+                        "has_tool_calls": True,
+                        "duration_ms": int(item.get("ms") or 0),
+                        "phase": ev_phase,
+                        "thought": thought_text,
+                    },
+                    turn=ev_turn,
+                )
+        elif ev_kind == "cortex.answer_start":
+            ev_turn = int(item.get("turn") or 2)
+            yield _next_ev(
+                EventType.TURN_STARTED.value,
+                {"tool_count": 0},
+                turn=ev_turn,
+            )
+        elif ev_kind == "cortex.delta":
+            tok = str(item.get("delta") or "")
+            if tok:
+                streamed_delta_count += 1
+                yield _next_ev(
+                    EventType.MESSAGE_DELTA.value,
+                    {"role": "assistant", "delta": tok},
+                    turn=int(item.get("turn") or 2),
+                )
+        elif ev_kind == "cortex.answer_done":
+            ans_payload: dict[str, Any] = {
+                "message": {"role": "assistant", "content": ""},
+                "has_tool_calls": False,
+                "duration_ms": int(item.get("ms") or 0),
+            }
+            if item.get("thought"):
+                ans_payload["thought"] = str(item["thought"])
+            if item.get("verification_status"):
+                ans_payload["verification_status"] = str(item["verification_status"])
+            if isinstance(item.get("count"), int):
+                ans_payload["count"] = int(item["count"])
+            yield _next_ev(
+                EventType.MESSAGE_COMPLETED.value,
+                ans_payload,
+                turn=int(item.get("turn") or 2),
+            )
+        elif ev_kind == "tool.started":
+            yield _next_ev(
+                EventType.TOOL_STARTED.value,
+                {
+                    "tool_call_id": item.get("tool_call_id", ""),
+                    "name": item.get("name", "search_context"),
+                    "label": item.get("label", "Tìm trong kho tri thức"),
+                    "arguments": item.get("arguments") or {},
+                    "details": item.get("details") or {},
+                },
+                turn=int((item.get("details") or {}).get("round") or 1),
+            )
+        elif ev_kind == "tool.completed":
+            tool_details = {
+                **(item.get("details") or {}),
+                "count": int(item.get("count") or 0),
+            }
+            if item.get("error") and "error" not in tool_details:
+                tool_details["error"] = str(item["error"])
+            yield _next_ev(
+                EventType.TOOL_COMPLETED.value,
+                {
+                    "tool_call_id": item.get("tool_call_id", ""),
+                    "name": item.get("name", "search_context"),
+                    "label": item.get("label", "Tìm trong kho tri thức"),
+                    "duration_ms": int(item.get("ms") or 0),
+                    "details": tool_details,
+                },
+                turn=int((item.get("details") or {}).get("round") or 1),
+            )
+        elif ev_kind == "claim.verified":
+            yield _next_ev(
+                "claim.verified",
+                {
+                    "claim_id": item.get("claim_id"),
+                    "slot_id": item.get("slot_id"),
+                    "text": item.get("text"),
+                    "support": item.get("support") or [],
+                    "resolution": item.get("resolution"),
+                },
+                turn=1,
+            )
+
+    res = await task  # Re-raises any Cortex exception so caller triggers I8 fallback
+
+    canonical_answer, internal_citations = _finalize_answer_citations(
+        res.answer,
+        res.citations,
+    )
+    if res.answer_status == "no_answer":
+        internal_citations = []
+    else:
+        canonical_answer, internal_citations = _renumber_sequential_citations(
+            canonical_answer,
+            internal_citations,
+        )
+    canonical_answer, used_session_citations, _bad_sess = _finalize_session_citations(
+        canonical_answer,
+        plan_session_citations,
+    )
+    canonical_answer, used_operational_citations, _bad_op = _finalize_operational_citations(
+        canonical_answer,
+        host_context.operational_evidence,
+    )
+    all_citations = [*internal_citations, *used_operational_citations]
+    if evidence_capture is not None:
+        evidence_capture.record_generation_verdict(
+            answer_status=res.answer_status,
+            grounding_required=True,
+            gate="no_claim_citations" if res.answer_status == "no_answer" else "accepted",
+            reason=res.no_answer_reason,
+            draft_characters=len(canonical_answer),
+            citation_marker_count=_numeric_citation_marker_count(canonical_answer),
+            traceable_citation_count=len(_traceable_answer_citations(internal_citations)),
+            mapped_citation_count=sum(
+                citation.get("claim_level") == "claim" for citation in internal_citations
+            ),
+        )
+        evidence_capture.record_final_citations(internal_citations)
+    eff_degraded = bool(overall_degraded or res.degraded)
+    eff_degraded_reason = overall_degraded_reason or res.degraded_reason
+    all_steps = [*pre_trace, *res.steps]
+    session_step = _build_session_audit_step(
+        plan_audit_trace,
+        used_session_citations=used_session_citations if res.answer_status == "answered" else None,
+        available_session_citations=plan_session_citations if res.answer_status == "answered" else None,
+    )
+    if session_step is not None:
+        all_steps.insert(0, session_step)
+    if eff_degraded:
+        all_steps.append(
+            {
+                "kind": "routing",
+                "degraded": True,
+                "degraded_reason": eff_degraded_reason,
+                "question_scope": question_scope,
+                "coarse_intent": coarse_intent,
+            }
+        )
+
+    message_id = None
+    if thread_id is not None:
+        message_id = await persist_answer(
+            session_factory,
+            thread_id,
+            canonical_answer,
+            all_citations,
+            steps=all_steps,
+            prompt_preview=frozen_prompt_preview,
+            reply_to_message_id=plan.user_message_id,
+            regenerated_from_message_id=getattr(plan, "regenerated_from_message_id", None),
+        )
+
+    if streamed_delta_count == 0 and canonical_answer:
+        for delta_text in _split_progressive_deltas(canonical_answer, chunk_size=40):
+            yield _next_ev(
+                EventType.MESSAGE_DELTA.value,
+                {"role": "assistant", "delta": delta_text},
+                turn=2,
+            )
+            await asyncio.sleep(0.012)
+
+    cognitive_tier_label = "cortex_fast" if res.state.used_fast_path else "cortex_deep"
+    sse_usage = ledger_to_sse_usage(run_token_ledger)
+    completed_payload: dict[str, Any] = {
+        "output": canonical_answer,
+        "message_id": message_id,
+        "reply_to_message_id": plan.user_message_id,
+        "regenerated_from_message_id": getattr(plan, "regenerated_from_message_id", None),
+        "citations": all_citations,
+        "session_citations": used_session_citations,
+        "steps": all_steps,
+        "answer_status": res.answer_status,
+        "no_answer_reason": res.no_answer_reason,
+        "verification": res.verification_meta,
+        "partial": res.partial,
+        "prompt_preview": frozen_prompt_preview,
+        "question_scope": question_scope,
+        "coarse_intent": coarse_intent,
+        "cognitive_tier": cognitive_tier_label,
+        "cortex_trace": res.trace_export,
+        "degraded": eff_degraded,
+        "degraded_reason": eff_degraded_reason,
+    }
+    if sse_usage is not None:
+        completed_payload["usage"] = sse_usage
+    yield _next_ev(
+        EventType.RUN_COMPLETED.value,
+        completed_payload,
+        turn=2,
+    )
+
+
 async def generate_stream(
     session_factory: async_sessionmaker,
     *,
@@ -2907,10 +3346,21 @@ async def generate_stream(
     """Run one request and expose the SDK event contract to the host transport."""
 
     from sag_api.core.config import settings
+    from sag_api.core.token_usage import TokenLedger, ledger_to_sse_usage, token_usage_scope
     from sag_api.services.revocation_guard import (
         REVOKED_IN_FLIGHT_REASON,
         capture_revocation_epoch_snapshot,
         is_version_or_project_revoked,
+    )
+
+    run_token_ledger = TokenLedger()
+    plan_router_tokens = getattr(plan, "router_token_summary", None)
+    if isinstance(plan_router_tokens, Mapping):
+        run_token_ledger.merge_summary(plan_router_tokens)
+    _principal_project_id = (
+        next(iter(principal.allowed_project_ids))
+        if principal is not None and len(principal.allowed_project_ids) == 1
+        else None
     )
 
     run_t0 = time.perf_counter()
@@ -2999,15 +3449,16 @@ async def generate_stream(
             include_project_sources=True,
         )
         if plan_route_decision is None:
-            routed = await route_query_async(
-                plan.query,
-                prior_turns=prior_turns if has_prior_turns else None,
-                has_thread_history=has_prior_turns,
-                has_sources=bool(sources),
-                web_enabled=not knowledge_only,
-                scoped=bool(plan.source_ids),
-                llm_client=llm if settings.decision_provider == "llm" else None,
-            )
+            with token_usage_scope(ledger=run_token_ledger, project_id=_principal_project_id):
+                routed = await route_query_async(
+                    plan.query,
+                    prior_turns=prior_turns if has_prior_turns else None,
+                    has_thread_history=has_prior_turns,
+                    has_sources=bool(sources),
+                    web_enabled=not knowledge_only,
+                    scoped=bool(plan.source_ids),
+                    llm_client=llm if settings.decision_provider == "llm" else None,
+                )
             plan_route_decision = routed.to_dict()
 
         route_mem_scope = str(plan_route_decision.get("memory_scope") or "")
@@ -3117,16 +3568,16 @@ async def generate_stream(
     )
     if (
         (op_plane_wanted and not operational_available)
-        or (
-            bool(getattr(settings, "operational_plane_enabled", False))
-            and question_scope == "application"
-            and not run_capability
-        )
+        or (question_scope == "application" and not operational_available)
     ) and not overall_degraded:
         overall_degraded = True
         overall_degraded_reason = (
             overall_degraded_reason
-            or ("missing_run_capability" if not run_capability else "operational_plane_unavailable")
+            or (
+                "missing_run_capability"
+                if (bool(getattr(settings, "operational_plane_enabled", False)) and not run_capability)
+                else "operational_plane_unavailable"
+            )
         )
 
     # Read-only regeneration ("Try again") MUST NEVER execute operational writes or
@@ -3532,8 +3983,14 @@ async def generate_stream(
                             "is disabled so current external information cannot be verified."
                         )
                     elif is_chitchat_turn:
+                        cap_honesty = (
+                            "Live workspace/task tools are enabled in this session so you may mention helping with both project documents and live tasks/members."
+                            if operational_available
+                            else "Live workspace/task tools are currently disabled in this session; ONLY mention capabilities actually available (searching/analyzing uploaded project documents and answering questions from them), and do NOT claim you can query live tasks, sprints, or members."
+                        )
                         offline_tail = (
-                            "This is a conversational greeting or assistant-identity turn; reply briefly and naturally."
+                            "This is a conversational greeting or assistant-identity turn; reply briefly and naturally. "
+                            + cap_honesty
                         )
                     elif flags.is_pure_math_or_transform:
                         offline_tail = (
@@ -3568,7 +4025,8 @@ async def generate_stream(
                         "Never invent private project facts, live records, browsing history or tool results. "
                         "This question needs live application data that is not provided in this turn. "
                         "Clearly explain that you cannot verify it because the required application "
-                        "data connection is unavailable. Do not ask the user to upload documents."
+                        "data connection is unavailable. Do not ask the user to upload documents. "
+                        "NEVER mention internal tool or code names such as `execute_code` or MCP in user-facing prose."
                     )
             if committed_proposal_note is not None:
                 scene_notes.append(committed_proposal_note)
@@ -3695,6 +4153,62 @@ async def generate_stream(
             )
             active_cognitive_tier: str = cognitive_plan.tier
             thinking_budget = resolve_cognitive_thinking_budget(channel_prof)
+
+            # Cortex v2 adapter (feature-flagged per channel, proposal gate already handled above;
+            # falls back cleanly to legacy ReAct with degraded=True on any unexpected error, I8).
+            cortex_started_flag: list[bool] = []
+            if (
+                settings.is_cortex_enabled_for_channel(channel_prof)
+                and cognitive_plan.tier != "tier0_instant"
+                and committed_proposal_note is None
+                and (bool(sources) or operational_available or bool(plan_session_citations))
+            ):
+                try:
+                    async for cortex_ev in _stream_cortex_run(
+                        session_factory,
+                        plan=plan,
+                        llm=llm,
+                        host_context=host_context,
+                        sources=sources,
+                        thread_id=thread_id,
+                        prior_turns=prior_turns,
+                        plan_route_decision=plan_route_decision,
+                        plan_session_citations=plan_session_citations,
+                        plan_audit_trace=plan_audit_trace,
+                        frozen_prompt_preview=frozen_prompt_preview,
+                        question_scope=question_scope,
+                        coarse_intent=coarse_intent,
+                        knowledge_only=knowledge_only,
+                        operational_available=operational_available,
+                        operational_catalog=op_catalog,
+                        operational_ipc=op_ipc,
+                        sandbox_runner=op_sandbox,
+                        channel_profile=channel_prof,
+                        thinking_budget=thinking_budget,
+                        empty_response=empty_response,
+                        overall_degraded=overall_degraded,
+                        overall_degraded_reason=overall_degraded_reason,
+                        tool_names=[tool.spec.name for tool in tools],
+                        tool_warnings=mcp_bundle.warnings,
+                        pre_trace=trace,
+                        started_flag=cortex_started_flag,
+                        run_token_ledger=run_token_ledger,
+                        evidence_capture=evidence_capture,
+                    ):
+                        yield cortex_ev
+                    terminal = True
+                    return
+                except Exception as cortex_exc:  # noqa: BLE001
+                    log.warning(
+                        "Cortex run failed (%s: %s); falling back to legacy ReAct with degraded=True",
+                        type(cortex_exc).__name__,
+                        cortex_exc,
+                    )
+                    overall_degraded = True
+                    overall_degraded_reason = (
+                        overall_degraded_reason or f"cortex_fallback:{type(cortex_exc).__name__}"
+                    )
+
             initial_enable_thinking = bool(
                 cognitive_plan.tier != "tier0_instant"
                 and cognitive_plan.enable_bounded_thinking
@@ -3720,8 +4234,10 @@ async def generate_stream(
 
             tool_schemas = [tool.spec.to_model_schema() for tool in tools]
 
+            escalation_directive_injected = False
+
             def transform_context(messages, _runtime_context):
-                nonlocal active_cognitive_tier
+                nonlocal active_cognitive_tier, escalation_directive_injected
                 if (
                     cognitive_plan.allow_auto_escalate
                     and host_context.escalate_to_gear2
@@ -3750,6 +4266,21 @@ async def generate_stream(
                     context_window_tokens=effective_window,
                     reserved_output_tokens=effective_reserved_output_tokens,
                 )
+                if (
+                    host_context.escalate_to_gear2
+                    and host_context.escalation_reasons
+                    and not escalation_directive_injected
+                    and fitted
+                    and isinstance(fitted[0], dict)
+                    and fitted[0].get("role") == "system"
+                ):
+                    directive = _format_escalation_directive(host_context.escalation_reasons)
+                    if directive:
+                        fitted[0] = {
+                            **fitted[0],
+                            "content": f"{fitted[0].get('content') or ''}{directive}",
+                        }
+                        escalation_directive_injected = True
                 host_context.evidence_token_budget = evidence_budget
                 had_citations = bool(citations)
                 if host_context.search_context_called or host_context.citation_numbers_by_call_id:
@@ -3842,6 +4373,8 @@ async def generate_stream(
                 output_payload: Mapping[str, Any] = payload
 
                 if event.type == EventType.RUN_STARTED:
+                    if cortex_started_flag:
+                        continue
                     session_context_meta: dict[str, Any] | None = None
                     if isinstance(plan_audit_trace, Mapping):
                         raw_latency = plan_audit_trace.get("latency_ms")
@@ -5289,8 +5822,31 @@ async def generate_stream(
                         "answer_disposition": answer_disposition,
                         "progressive_sentences_released": progressive_sentences_released,
                     }
+                    # Merge router/pre-turn tokens from run_token_ledger into legacy/Tier 0 usage
+                    merged_usage = payload.get("usage")
+                    router_sse_usage = ledger_to_sse_usage(run_token_ledger)
+                    if isinstance(merged_usage, Mapping) and router_sse_usage is not None:
+                        in_t = int(merged_usage.get("input_tokens", 0) or 0) + router_sse_usage["input_tokens"]
+                        out_t = int(merged_usage.get("output_tokens", 0) or 0) + router_sse_usage["output_tokens"]
+                        cache_t = int(merged_usage.get("cached_tokens", 0) or 0) + router_sse_usage["cached_tokens"]
+                        reas_t = int(merged_usage.get("reasoning_tokens", 0) or 0) + router_sse_usage["reasoning_tokens"]
+                        req_c = int(merged_usage.get("requests", 1) or 1) + router_sse_usage["requests"]
+                        merged_usage = {
+                            "requests": req_c,
+                            "input_tokens": in_t,
+                            "output_tokens": out_t,
+                            "cached_tokens": cache_t,
+                            "reasoning_tokens": reas_t,
+                            "total_tokens": max(
+                                int(merged_usage.get("total_tokens", 0) or 0) + router_sse_usage["total_tokens"],
+                                in_t + out_t,
+                            ),
+                        }
+                    elif merged_usage is None and router_sse_usage is not None:
+                        merged_usage = router_sse_usage
                     output_payload = {
                         **payload,
+                        **({"usage": merged_usage} if merged_usage is not None else {}),
                         "output": canonical_answer,
                         "message_id": message_id,
                         "reply_to_message_id": plan.user_message_id,

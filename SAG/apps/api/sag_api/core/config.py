@@ -289,6 +289,31 @@ class Settings(BaseSettings):
     search_citation_repair_enabled: bool = True
     search_synthesis_prompt_version: Literal["v1", "v2"] = "v2"
 
+    # ── Cortex v2 Cognitive Architecture (feature-flagged, safe fallback) ──
+    cortex_enabled: bool = False
+    # Comma-separated channels opted into Cortex: chat, meeting_voice, meeting_private_text, deep_research, *
+    cortex_channels: str = "chat"
+    cortex_extended_tools_enabled: bool = False
+    # Optional fast model override for narrow operators (frame, assess); None = reuse llm_model
+    cortex_fast_model: str | None = None
+    cortex_chat_coverage_threshold: float = Field(default=0.70, ge=0.0, le=1.0)
+    cortex_voice_coverage_threshold: float = Field(default=0.60, ge=0.0, le=1.0)
+    cortex_private_coverage_threshold: float = Field(default=0.70, ge=0.0, le=1.0)
+    cortex_deep_coverage_threshold: float = Field(default=0.80, ge=0.0, le=1.0)
+    cortex_marginal_gain_epsilon: float = Field(default=0.05, ge=0.0, le=0.5)
+    cortex_knowledge_map_ttl_seconds: int = Field(default=300, ge=5, le=3600)
+    cortex_operator_timeout_seconds: float = Field(default=18.0, ge=1.0, le=120.0)
+    cortex_probe_timeout_seconds: float = Field(default=18.0, ge=1.0, le=60.0)
+
+    # ── Reranker (SiliconFlow / OpenAI-compatible /rerank inside Cortex) ───
+    reranker_enabled: bool = False
+    reranker_provider: Literal["siliconflow", "openai_compatible", "disabled"] = "siliconflow"
+    reranker_base_url: str | None = None
+    reranker_api_key: str | None = None
+    reranker_model: str = Field(default="Qwen/Qwen3-Reranker-0.6B", min_length=1, max_length=200)
+    reranker_timeout_seconds: float = Field(default=8.0, ge=0.5, le=60.0)
+    reranker_max_candidates: int = Field(default=30, ge=1, le=100)
+
     # ── Operational CodeMode Plane (pydantic-monty + local MsgPack IPC) ────
     operational_plane_enabled: bool = False
     operational_ipc_transport: Literal["uds", "tcp_loopback"] = "uds"
@@ -587,13 +612,33 @@ class Settings(BaseSettings):
             raise ValueError("decision_base_url must be an HTTP(S) base URL without credentials")
         return normalized
 
-    @field_validator("decision_api_key", mode="before")
+    @field_validator("decision_api_key", "reranker_api_key", "cortex_fast_model", mode="before")
     @classmethod
     def _blank_decision_api_key_as_none(cls, value: object) -> object:
         if isinstance(value, str):
             stripped = value.strip()
             return stripped or None
         return value
+
+    @field_validator("reranker_base_url")
+    @classmethod
+    def _validate_reranker_base_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip().rstrip("/")
+        if not normalized:
+            return None
+        parsed = urlsplit(normalized)
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("reranker_base_url must be an HTTP(S) base URL without credentials")
+        return normalized
 
     @field_validator("siliconflow_base_url")
     @classmethod
@@ -882,6 +927,38 @@ class Settings(BaseSettings):
         if self.decision_provider == "llm":
             return self.llm_api_key
         return None
+
+    @property
+    def effective_reranker_base_url(self) -> str | None:
+        if self.reranker_provider == "disabled":
+            return None
+        if self.reranker_base_url:
+            return self.reranker_base_url
+        if self.reranker_provider == "siliconflow":
+            return self.siliconflow_base_url
+        return None
+
+    @property
+    def effective_reranker_api_key(self) -> str | None:
+        if self.reranker_provider == "disabled":
+            return None
+        if self.reranker_api_key:
+            return self.reranker_api_key
+        if self.reranker_provider == "siliconflow":
+            return self.siliconflow_api_key
+        return None
+
+    def is_cortex_enabled_for_channel(self, channel_profile: str | None) -> bool:
+        if not self.cortex_enabled:
+            return False
+        raw = (self.cortex_channels or "").strip()
+        if not raw:
+            return False
+        allowed = {tok.strip().lower() for tok in raw.split(",") if tok.strip()}
+        if "*" in allowed or "all" in allowed:
+            return True
+        norm_channel = (channel_profile or "chat").strip().lower() or "chat"
+        return norm_channel in allowed
 
     @model_validator(mode="after")
     def _validate_operational_ipc_config(self) -> Settings:
