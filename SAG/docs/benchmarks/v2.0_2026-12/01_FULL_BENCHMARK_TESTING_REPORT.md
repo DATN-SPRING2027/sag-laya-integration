@@ -3,7 +3,7 @@
 > **Phiên bản kiểm thử hàng tháng:** `v2.0_2026-12` (Baseline #1 — Chu kỳ kiểm thử 1 lần/tháng)  
 > **Kho lưu trữ trong SAG:** `SAG/docs/benchmarks/v2.0_2026-12/`  
 > **Liên kết PR nguồn:** SAG PR #108 (`fix/Tai-routing-tree-quality-gates`, CI PASS) · Dataset PR #25 (`feat/Tai-clean-benchmark-v2`, CI PASS, lưu 100% raw JSONL)  
-> **Sơ đồ tương tác đi kèm:** [01 Testing Pipeline](./diagrams/01_testing_pipeline_architecture.html) · [02 8-System Algorithms](./diagrams/02_rag_graphrag_sag_algorithms.html) · [03 Scoring Algorithm](./diagrams/03_scoring_verification_algorithm.html) · [04 DataViz Charts](./diagrams/04_benchmark_results_dataviz.html)  
+> **Sơ đồ tương tác đi kèm:** [01 Testing Pipeline](./diagrams/01_testing_pipeline_architecture.html) · [02 8-System Algorithms](./diagrams/02_rag_graphrag_sag_algorithms.html) · [03 Scoring Algorithm](./diagrams/03_scoring_verification_algorithm.html) · [04 DataViz Charts](./diagrams/04_benchmark_results_dataviz.html) · [05 Scoring Geometry Lab](./diagrams/05_scoring_geometry_interactive_lab.html)  
 > **Quy trình tái chạy hàng tháng (SOP):** [02_MONTHLY_TESTING_RUNBOOK_SOP.md](./02_MONTHLY_TESTING_RUNBOOK_SOP.md)
 
 
@@ -28,7 +28,7 @@ Bộ đo đạc **Clean RAG & SAG Benchmark v2** được xây dựng mới từ
 | Lỗi ở hệ thống đo cũ | Hậu quả khoa học | Biện pháp khắc phục triệt để trong Benchmark v2 |
 | :--- | :--- | :--- |
 | `flexible_k` (chia Precision cho số tài liệu thực trả về thay vì $K$) | Hệ thống trả về 1–2 doc có thể đạt Precision gần 100% dù bỏ sót tài liệu | Cố định tuyệt đối **Fixed-K BEIR/MTEB** tại `@1, @3, @5, @10`: $P@K = \frac{|\text{Rel} \cap \text{Top}_K|}{K}$, `flexible_k_used=False` bắt buộc |
-| Cắt cụt tài liệu nhiễu `[:900]` / `[:1200]` trong `run_all_datasets_sag.py` | Làm tài liệu nhiễu ngắn giả tạo, dễ bị đánh bại bởi dense/sparse | Đã gỡ bỏ hoàn toàn slicing; nạp **100% nguyên văn** mọi tài liệu trong corpus sạch (`benchmark_v2/metrics/loader.py`) |
+| Cắt cụt tài liệu nhiễu `[:900]` / `[:1200]` trong `run_all_datasets_sag.py` | Làm tài liệu nhiễu ngắn giả tạo, dễ bị đánh bại bởi dense/sparse | Đã gỡ bỏ hoàn toàn slicing; nạp **100% nguyên văn** mọi tài liệu trong corpus sạch (`benchmark_v2/data/loader.py`) |
 | Dựng corpus từ `evaluation/*.jsonl` hoặc gom chỉ 1 tài liệu gold | Rò rỉ trực tiếp nhãn đánh giá vào corpus, mất đa tài liệu multi-hop | Tách biệt tuyệt đối nguồn corpus và câu hỏi + kiểm định tự động `run_anti_leakage_gate()` (SHA-256 + overlap = 0) |
 | Citation backfill / Oracle post-hoc filtering / Cache replay | Điểm Citation và IR bị bóp méo, độ trễ bị giả thấp do replay cache | Cấm hoàn toàn (`post_hoc_harness_filtering=False`, `cache_replay_used=False`); chỉ chấm citation thực do LLM sinh ra |
 | Độ trễ bất nhất (`TTFT p95 > E2E p95`, trộn cold-start và lỗi) | Số liệu phần cứng vô nghĩa, không thể bảo vệ trước hội đồng | Ép bất biến chặt $0 \le t_{\text{ret}} \le t_{\text{TTFT}} \le t_{\text{E2E}}$ trên từng dòng (`strict_invariants=True`), tách riêng cold-start & warmup |
@@ -266,12 +266,13 @@ Trong quá trình đo đạc thực chiến trên Modal `L40S`, benchmark đã p
 
 ### 7.13 Bộ Sơ Đồ & Biểu Đồ Minh Họa Trực Quan (Lưu trong `diagrams/`)
 
-| STT | Tệp Sơ đồ (Mở trực tiếp trên trình duyệt) | Nội dung minh họa | Chuẩn thiết kế áp dụng |
+| STT | Tệp Sơ đồ (Mở trực tiếp trên trình duyệt) | Nội dung minh họa | Hình thức tương tác |
 | :-: | :--- | :--- | :--- |
-| 1 | [01_testing_pipeline_architecture.html](./diagrams/01_testing_pipeline_architecture.html) | Kiến trúc quy trình test hàng tháng & hạ tầng cô lập Modal `L40S` (có Inspector Drawer tương tác) | `diagram-design` + `system-architecture-diagram-craft` |
-| 2 | [02_rag_graphrag_sag_algorithms.html](./diagrams/02_rag_graphrag_sag_algorithms.html) | 4 tab so sánh thuật toán toàn bộ 8 hệ thống (`S0–S7` vs `SAG_prod` Zero-LLM-Ingest) | `diagram-design` + `system-architecture-diagram-craft` |
-| 3 | [03_scoring_verification_algorithm.html](./diagrams/03_scoring_verification_algorithm.html) | **Sơ đồ chuyên biệt Thuật toán Chấm điểm 5 tầng + Ví dụ tính tay Worked Trace** (`Fixed-K` vs `flexible_k`, Citation, Latency Invariant, Bootstrap CI) | `diagram-design` (`self_check.py` PASS) |
-| 4 | [04_benchmark_results_dataviz.html](./diagrams/04_benchmark_results_dataviz.html) | 4 biểu đồ tương tác: Macro vs Hard-4, Flat vs Deep Crossover, Pareto Efficiency, Heatmap 7×8 + bảng số liệu | `dataviz` (`validate_palette.js` PASS) |
+| 1 | [01_testing_pipeline_architecture.html](./diagrams/01_testing_pipeline_architecture.html) | Kiến trúc quy trình test hàng tháng & hạ tầng cô lập Modal `L40S` | Bấm từng khối xem đường dẫn mã nguồn & lệnh chạy |
+| 2 | [02_rag_graphrag_sag_algorithms.html](./diagrams/02_rag_graphrag_sag_algorithms.html) | 4 tab so sánh thuật toán toàn bộ 8 hệ thống (`S0–S7` vs `SAG_prod` Zero-LLM-Ingest) | Chuyển 4 tab kiến trúc & bảng đánh đổi |
+| 3 | [03_scoring_verification_algorithm.html](./diagrams/03_scoring_verification_algorithm.html) | **Sơ đồ chuyên biệt Thuật toán Chấm điểm 5 tầng + Ví dụ tính tay Worked Trace** (`Fixed-K` vs `flexible_k`, Citation, Latency Invariant, Bootstrap CI) | Sơ đồ tĩnh + ví dụ tính từng bước |
+| 4 | [04_benchmark_results_dataviz.html](./diagrams/04_benchmark_results_dataviz.html) | 4 biểu đồ thực đo: Macro vs Hard-4, Flat vs Deep Crossover, Pareto Efficiency, Heatmap 7×8 | Tooltip di chuột + bật/tắt bảng số liệu |
+| 5 | [05_scoring_geometry_interactive_lab.html](./diagrams/05_scoring_geometry_interactive_lab.html) | **Phòng thí nghiệm Vật lý & Hình học cho Thuật toán Chấm điểm:** Đòn bẩy `nDCG@5`, Địa hình núi `F1`, Tứ diện 3D & Đua p95, Mưa hạt `Sign-Flip`, Đa giác 5 trục | Kéo điểm trực tiếp, xoay 3D & mô phỏng thời gian thực |
 
 ## 8. Giới hạn trung thực, Ranh giới kiểm chứng & Hướng dẫn tái lập 100%
 

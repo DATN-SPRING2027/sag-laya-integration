@@ -24,4 +24,4 @@ Do mỗi chu kỳ đánh giá toàn diện (7 bộ dữ liệu × 8 hệ thống
 2. **Bất biến phần cứng & mô hình:** Chỉ so sánh trực tiếp 2 phiên bản tháng khi chạy trên cùng GPU (`NVIDIA L40S`), cùng bộ Embedder/Reranker/Generator, cùng `top_k=5`, cùng công thức Fixed-K BEIR/MTEB (`flexible_k=False`). Nếu nâng cấp model hoặc GPU, phải ghi rõ vào bảng chuyển đổi và không trộn thẳng bảng cũ.
 3. **Liên kết dữ liệu thô:**
    - Dữ liệu thô đầy đủ (`raw_measurements/*.jsonl`, `audit_*.jsonl`, ~29 MB) của `v2.0_2026-12` được lưu trên repository `DATN-SPRING2027/Dataset` (PR #25: `reports/benchmark_v2/`) và trên Modal Volume `sag-benchmark-v2-results`.
-   - Repository `SAG` lưu trọn bộ báo cáo kỹ thuật đầy đủ, SOP hàng tháng, 4 sơ đồ HTML/SVG trực quan tương tác, và bản chụp dữ liệu tổng hợp đã chứng thực (`metrics/`).
+   - Repository `SAG` lưu trọn bộ báo cáo kỹ thuật đầy đủ, SOP hàng tháng, 5 sơ đồ HTML/SVG trực quan tương tác, và bản chụp dữ liệu tổng hợp đã chứng thực (`metrics/`).

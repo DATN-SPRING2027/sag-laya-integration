@@ -1,0 +1,1240 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SAG Benchmark v2.0 — Phòng Thí Nghiệm Hình Học &amp; Vật Lý cho Thuật Toán Chấm Điểm</title>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Be+Vietnam+Pro:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Serif:ital@0;1&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --paper: #f5f5f5;
+    --card: #ffffff;
+    --ink: #2d3142;
+    --muted: #4f5d75;
+    --soft: #7a8399;
+    --rule: rgba(45, 49, 66, 0.12);
+    --rule-solid: #bfc0c0;
+    --accent: #eb6c36;
+    --accent-tint: rgba(235, 108, 54, 0.08);
+    --blue: #2e5aa8;
+    --teal: #0d9488;
+    --ok: #16803c;
+    --warn: #b45309;
+    --err: #c8372d;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--paper);
+    color: var(--ink);
+    font-family: 'Be Vietnam Pro', system-ui, -apple-system, sans-serif;
+    line-height: 1.55;
+    padding: 2rem 2rem 3rem;
+  }
+  .page { max-width: 1180px; margin: 0 auto; }
+  header { margin-bottom: 1.25rem; }
+  .eyebrow {
+    font-family: 'Geist Mono', monospace;
+    font-size: 0.72rem;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin-bottom: 0.4rem;
+  }
+  h1 {
+    font-family: 'Instrument Serif', 'Noto Serif', Georgia, serif;
+    font-size: 2rem;
+    font-weight: 400;
+    line-height: 1.18;
+    margin-bottom: 0.45rem;
+  }
+  .subtitle { color: var(--muted); font-size: 0.91rem; max-width: 86ch; }
+
+  .tabs {
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 0.45rem;
+    margin: 1.15rem 0 1.25rem;
+    border-bottom: 1px solid var(--rule);
+    padding-bottom: 0.75rem;
+    overflow-x: auto;
+  }
+  .tab-btn {
+    border: 1px solid var(--rule-solid);
+    background: var(--card);
+    color: var(--muted);
+    font-family: 'Be Vietnam Pro', sans-serif;
+    font-size: 0.8rem;
+    font-weight: 500;
+    padding: 0.45rem 0.78rem;
+    border-radius: 6px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .tab-btn:hover { border-color: var(--ink); color: var(--ink); }
+  .tab-btn.active {
+    background: var(--accent-tint);
+    border-color: var(--accent);
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  .panel { display: none; }
+  .panel.active { display: block; }
+
+  .card {
+    background: var(--card);
+    border: 1px solid var(--rule);
+    border-radius: 8px;
+    padding: 1.25rem;
+  }
+  .card-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.85rem;
+    padding-bottom: 0.9rem;
+    margin-bottom: 1rem;
+    border-bottom: 1px solid var(--rule);
+  }
+  .card-title { font-size: 0.98rem; font-weight: 600; color: var(--ink); }
+  .card-desc { font-size: 0.82rem; color: var(--muted); margin-top: 0.25rem; max-width: 72ch; }
+  .card-desc code {
+    font-family: 'Geist Mono', monospace;
+    font-size: 0.78rem;
+    background: var(--paper);
+    padding: 0.08rem 0.32rem;
+    border-radius: 3px;
+    color: var(--ink);
+  }
+
+  .btn-row { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; }
+  .btn {
+    border: 1px solid var(--rule-solid);
+    background: var(--card);
+    color: var(--ink);
+    font-family: 'Be Vietnam Pro', sans-serif;
+    font-size: 0.76rem;
+    font-weight: 500;
+    padding: 0.36rem 0.68rem;
+    border-radius: 5px;
+    cursor: pointer;
+  }
+  .btn:hover { border-color: var(--ink); }
+  .btn.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #ffffff;
+    font-weight: 600;
+  }
+  .btn.danger-on {
+    border-color: var(--err);
+    color: var(--err);
+    background: rgba(200, 55, 45, 0.07);
+    font-weight: 600;
+  }
+
+  .grid-lever { display: grid; grid-template-columns: 2fr 1fr; gap: 1rem; align-items: start; }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; align-items: start; }
+  .grid-radar { display: grid; grid-template-columns: 3fr 2fr; gap: 1rem; align-items: center; }
+  .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0.65rem; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.65rem; }
+  .grid-5 { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0.35rem; }
+
+  @media (max-width: 900px) {
+    .grid-lever, .grid-2, .grid-radar { grid-template-columns: 1fr; }
+    .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+
+  canvas.stage {
+    width: 100%;
+    display: block;
+    background: #fafafa;
+    border: 1px solid var(--rule);
+    border-radius: 6px;
+  }
+  canvas.grab { cursor: grab; touch-action: none; }
+  canvas.grab:active { cursor: grabbing; }
+  canvas.clicker { cursor: pointer; }
+
+  .sub-box {
+    background: var(--paper);
+    border: 1px solid var(--rule);
+    border-radius: 6px;
+    padding: 0.8rem;
+  }
+  .stack-sm > * + * { margin-top: 0.65rem; }
+  .stack-md > * + * { margin-top: 0.9rem; }
+
+  .meta-bar {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: 0.78rem;
+    color: var(--muted);
+  }
+  .mono { font-family: 'Geist Mono', monospace; }
+
+  .slider-row { display: flex; justify-content: space-between; font-size: 0.78rem; color: var(--muted); margin-bottom: 0.25rem; }
+  input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; }
+
+  .slot-btn {
+    border: 1px solid var(--rule-solid);
+    background: var(--card);
+    color: var(--ink);
+    border-radius: 5px;
+    padding: 0.42rem 0.2rem;
+    font-size: 0.74rem;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.1rem;
+  }
+  .slot-btn.hit { background: var(--accent); border-color: var(--accent); color: #ffffff; font-weight: 600; }
+  .slot-btn.empty { background: transparent; border-style: dashed; color: var(--soft); }
+
+  .rack-cell {
+    height: 30px;
+    border-radius: 4px;
+    border: 1px solid var(--rule-solid);
+    background: var(--card);
+    color: var(--muted);
+    font-family: 'Geist Mono', monospace;
+    font-size: 0.72rem;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .rack-cell.hit { background: var(--accent); border-color: var(--accent); color: #ffffff; font-weight: 600; }
+  .rack-cell.empty { background: transparent; border-style: dashed; color: var(--soft); }
+  .rack-cell.sawed {
+    background: rgba(200, 55, 45, 0.06);
+    border: 1px dashed var(--err);
+    color: var(--err);
+    text-decoration: line-through;
+  }
+
+  .stat-tile {
+    background: var(--paper);
+    border: 1px solid var(--rule);
+    border-radius: 6px;
+    padding: 0.65rem 0.75rem;
+  }
+  .stat-tile.accent { border-color: var(--accent); background: var(--accent-tint); }
+  .stat-tile.ok { border-color: var(--ok); background: rgba(22, 128, 60, 0.06); }
+  .stat-label { font-size: 0.73rem; color: var(--muted); }
+  .stat-val { font-family: 'Geist Mono', monospace; font-size: 1.02rem; font-weight: 600; color: var(--ink); margin-top: 0.15rem; }
+
+  .status-strip {
+    font-family: 'Geist Mono', monospace;
+    font-size: 0.76rem;
+    padding: 0.55rem 0.75rem;
+    border-radius: 6px;
+    border: 1px solid var(--rule);
+    background: var(--paper);
+    color: var(--ink);
+  }
+  .status-strip.err { border-color: var(--err); color: var(--err); background: rgba(200, 55, 45, 0.06); }
+
+  select.sys-sel {
+    font-family: 'Geist Mono', monospace;
+    font-size: 0.78rem;
+    padding: 0.34rem 0.55rem;
+    border: 1px solid var(--rule-solid);
+    border-radius: 5px;
+    background: var(--card);
+    color: var(--ink);
+  }
+  .dot-swatch { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+  .radar-row {
+    background: var(--paper);
+    border: 1px solid var(--rule);
+    border-radius: 6px;
+    padding: 0.58rem 0.75rem;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: 0.8rem;
+  }
+
+  footer {
+    margin-top: 1.75rem;
+    padding-top: 0.85rem;
+    border-top: 1px solid var(--rule);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 0.5rem;
+    font-family: 'Geist Mono', monospace;
+    font-size: 0.72rem;
+    color: var(--soft);
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <header>
+    <p class="eyebrow">SAG BENCHMARK V2.0 · RELEASE 2026-12 · INTERACTIVE SCORING GEOMETRY</p>
+    <h1>Physical, Geometric &amp; Coordinate Models of Benchmark v2 Scoring</h1>
+    <p class="subtitle">
+      5 mô hình trực quan tương tác giúp nhìn thẳng bản chất toán học của thuật toán chấm điểm: đòn bẩy logarit cho <code>nDCG@5</code>, địa hình núi <code>F1</code>, tứ diện 3D cho bất biến độ trễ, mưa hạt hoán vị dấu <code>Sign-Flip</code> và đa giác 5 trục cho toàn bộ 8 hệ thống thật.
+    </p>
+  </header>
+
+  <nav class="tabs" role="tablist" aria-label="Các mô hình hình học">
+    <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="lever">1 · Đòn Bẩy nDCG &amp; Fixed-K</button>
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="mountain">2 · Địa Hình Núi F1</button>
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="simplex">3 · Tứ Diện 3D &amp; Đua p95</button>
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="galton">4 · Mưa Hạt Sign-Flip</button>
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="radar">5 · Đa Giác 5 Trục (8 Hệ Thống)</button>
+  </nav>
+
+  <!-- ================= TAB 1: ARCHIMEDES LEVER & FIXED-K ================= -->
+  <section id="panel-lever" class="panel active" role="tabpanel">
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">Cân Đòn Bẩy Logarit Archimedes — Thứ hạng quyết định nDCG@5 như thế nào?</h2>
+          <p class="card-desc">
+            Mỗi hạng <i>i</i> có cánh tay đòn <code>L<sub>i</sub> = 1 / log<sub>2</sub>(i + 1)</code> (càng đứng đầu càng xa trục quay). Bên trái là mô-men lý tưởng <strong>IDCG</strong>, bên phải là hệ thống <strong>DCG</strong> — thanh cân nằm ngang hoàn toàn đúng lúc <strong>nDCG@5 = 100%</strong>.
+          </p>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn lever-preset" data-p="ideal">Thăng bằng 100%</button>
+          <button type="button" class="btn lever-preset" data-p="typical">Thực tế (#1, #3)</button>
+          <button type="button" class="btn lever-preset" data-p="deep">Tụt đáy (#4, #5)</button>
+          <button type="button" class="btn lever-preset" data-p="saw">Bẫy flexible_k (2 doc)</button>
+        </div>
+      </div>
+
+      <div class="grid-lever">
+        <div class="stack-sm">
+          <canvas id="cv-lever" class="stage clicker" style="height:295px" aria-label="Cân đòn bẩy logarit minh họa nDCG@5"></canvas>
+          <div class="meta-bar">
+            <span>Bấm trực tiếp vào 5 vị trí quả cân trên cánh tay phải (hoặc 5 nút bên cạnh) để thả / gỡ tài liệu chuẩn.</span>
+            <strong id="lever-eq" class="mono" style="color:var(--ink)"></strong>
+          </div>
+        </div>
+
+        <div class="stack-md">
+          <div class="sub-box stack-sm">
+            <div>
+              <div class="slider-row">
+                <span>Tổng tài liệu chuẩn |G|</span>
+                <strong id="lv-g-lbl" class="mono" style="color:var(--ink)">2 tài liệu</strong>
+              </div>
+              <input id="lv-g" type="range" min="1" max="4" value="2">
+            </div>
+            <div style="font-size:0.76rem;color:var(--muted)">5 ô xếp hạng (bấm xoay: Đúng → Nhiễu → Trống):</div>
+            <div id="lv-slots" class="grid-5"></div>
+          </div>
+
+          <div class="sub-box stack-sm">
+            <div class="meta-bar">
+              <strong style="color:var(--ink)">Khung 5 ô Precision@5</strong>
+              <button id="btn-saw" type="button" class="btn">Thử bật lỗi flexible_k</button>
+            </div>
+            <div id="lv-rack" class="grid-5"></div>
+            <p id="lv-prec-note" style="font-size:0.77rem;color:var(--muted)"></p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= TAB 2: F1 TOPOGRAPHIC MOUNTAIN ================= -->
+  <section id="panel-mountain" class="panel" role="tabpanel">
+    <div class="card stack-md">
+      <div class="card-head" style="margin-bottom:0">
+        <div>
+          <h2 class="card-title">Bản Đồ Địa Hình Núi F1 — Kéo trực tiếp điểm (Recall, Precision)</h2>
+          <p class="card-desc">
+            Độ cao địa hình là <code>F<sub>1</sub> = 2PR / (P + R)</code>. Giữ chuột kéo chấm cam để đối chiếu <strong>mái phẳng trung bình cộng</strong> với <strong>hẻm vực trung bình điều hòa F<sub>1</sub></strong> cùng bước nhảy thực đo <strong>S3 → SAG_prod (+12.57pp)</strong> trên câu đa tài liệu.
+          </p>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn mtn-preset" data-r="0.55" data-p="0.56">SAG_prod (|G|≥2)</button>
+          <button type="button" class="btn mtn-preset" data-r="0.39" data-p="0.49">S3_hybrid_rerank (|G|≥2)</button>
+          <button type="button" class="btn mtn-preset" data-r="0.15" data-p="1.00">Vực lệch trục (R=15%, P=100%)</button>
+          <button type="button" class="btn mtn-preset" data-r="0.88" data-p="0.90">Gần đỉnh (R=88%, P=90%)</button>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="stack-sm">
+          <div class="meta-bar">
+            <span>Bản đồ đường đồng mức F<sub>1</sub> (kéo chấm cam)</span>
+            <strong id="mtn-coords" class="mono" style="color:var(--ink)"></strong>
+          </div>
+          <canvas id="cv-mtn" class="stage grab" style="height:310px" aria-label="Bản đồ đường đồng mức F1 trên mặt phẳng Recall Precision"></canvas>
+        </div>
+        <div class="stack-sm">
+          <div class="meta-bar">
+            <span>Mặt cắt dọc tại Precision cố định (Núi F<sub>1</sub> vs Mái TB cộng)</span>
+            <strong id="mtn-gap" class="mono" style="color:var(--warn)"></strong>
+          </div>
+          <canvas id="cv-slice" class="stage" style="height:310px" aria-label="Mặt cắt so sánh trung bình điều hòa F1 và trung bình cộng"></canvas>
+        </div>
+      </div>
+
+      <div id="mtn-stats" class="grid-4"></div>
+    </div>
+  </section>
+
+  <!-- ================= TAB 3: 3D SIMPLEX & LIVE p95 RACE ================= -->
+  <section id="panel-simplex" class="panel" role="tabpanel">
+    <div class="grid-2">
+      <div class="card stack-sm">
+        <div class="card-head" style="margin-bottom:0">
+          <div>
+            <h2 class="card-title">Tứ Diện Đơn Hình 3D: 0 ≤ ret ≤ ttft ≤ e2e</h2>
+            <p class="card-desc">
+              Trong lập phương 3D <code>(t<sub>ret</sub>, t<sub>ttft</sub>, t<sub>e2e</sub>)</code>, mọi điểm hợp lệ vật lý bắt buộc nằm trong <strong>1/6 thể tích</strong> (khối tứ diện xanh). Kéo ngang để xoay hình 3D.
+            </p>
+          </div>
+        </div>
+        <canvas id="cv-simplex" class="stage grab" style="height:280px" aria-label="Khối tứ diện 3D biểu diễn vùng độ trễ hợp lệ"></canvas>
+        <div class="meta-bar">
+          <span>Kéo ngang trên hình để xoay góc nhìn 3D</span>
+          <button id="btn-illegal" type="button" class="btn">Bơm thử lỗi TTFT &gt; E2E</button>
+        </div>
+        <div id="simplex-note" class="status-strip"></div>
+      </div>
+
+      <div class="card stack-sm">
+        <div class="card-head" style="margin-bottom:0">
+          <div>
+            <h2 class="card-title">Đường Đua Nhân Quả Modal L40S (p95 thực đo)</h2>
+            <p class="card-desc">
+              3 pha nối đuôi bắt buộc: <strong>Truy hồi</strong> → <strong>Token đầu (TTFT)</strong> → <strong>Hoàn tất (E2E)</strong> ở tốc độ phát 2.2×.
+            </p>
+          </div>
+          <button id="btn-race" type="button" class="btn primary">Chạy đua p95</button>
+        </div>
+        <canvas id="cv-race" class="stage" style="height:280px" aria-label="Mô phỏng đường đua độ trễ p95 của SAG_prod, S3 và S7"></canvas>
+        <div class="grid-3">
+          <div class="stat-tile ok">
+            <div class="stat-label">SAG_prod p95</div>
+            <div class="stat-val" style="color:var(--ok)">3,259 ms</div>
+          </div>
+          <div class="stat-tile">
+            <div class="stat-label">S3_hybrid_rerank</div>
+            <div class="stat-val">6,017 ms</div>
+          </div>
+          <div class="stat-tile">
+            <div class="stat-label">S7_raptor_tree</div>
+            <div class="stat-val">6,732 ms</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= TAB 4: 2,000-PARTICLE SIGN-FLIP RAIN ================= -->
+  <section id="panel-galton" class="panel" role="tabpanel">
+    <div class="card stack-md">
+      <div class="card-head" style="margin-bottom:0">
+        <div>
+          <h2 class="card-title">Mưa Hạt Hoán Vị Dấu (Sign-Flip Permutation, B = 2,000)</h2>
+          <p class="card-desc">
+            Dưới giả thuyết bằng nhau (<code>H<sub>0</sub>: Δ = 0</code>), tung đồng xu lật dấu <code>±d<sub>q</sub></code> của từng câu hỏi 2,000 lần tạo ra chuông quanh vạch <code>0</code>. Tỷ lệ hạt rơi vượt ngoài tia laser <code>±|Δ|</code> chính là <strong>p-value 2 phía</strong>.
+          </p>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn galton-sc" data-sc="flat">Flat |G|=1 (Hòa)</button>
+          <button type="button" class="btn galton-sc" data-sc="deep">Deep |G|≥2 (Thắng)</button>
+          <button type="button" class="btn galton-sc" data-sc="mhop">Multi-Hop (Thắng)</button>
+          <button id="btn-rain" type="button" class="btn primary">Bắn lại 2,000 hạt</button>
+        </div>
+      </div>
+
+      <canvas id="cv-galton" class="stage" style="height:310px" aria-label="Mô phỏng 2000 hạt Sign-Flip Permutation tạo phân phối H0"></canvas>
+      <div id="galton-readout" class="grid-4"></div>
+    </div>
+  </section>
+
+  <!-- ================= TAB 5: 5-AXIS POLAR RADAR ================= -->
+  <section id="panel-radar" class="panel" role="tabpanel">
+    <div class="card stack-md">
+      <div class="card-head" style="margin-bottom:0">
+        <div>
+          <h2 class="card-title">Đa Giác 5 Trục — Vì sao Benchmark v2 KHÔNG gộp thành 1 điểm tổng?</h2>
+          <p class="card-desc">
+            Chọn 2 hệ thống bất kỳ trong 8 hệ thống thực đo trên NVIDIA L40S để chồng hình đa giác lên nhau và quan sát trực tiếp sự đánh đổi giữa chất lượng truy hồi, trích dẫn đa tài liệu, tốc độ đuôi p95 và chi phí LLM nạp dữ liệu.
+          </p>
+        </div>
+        <div class="btn-row">
+          <span class="dot-swatch" style="background:var(--accent)"></span>
+          <select id="rad-a" class="sys-sel" aria-label="Hệ thống A"></select>
+          <span style="font-size:0.78rem;color:var(--muted)">vs</span>
+          <span class="dot-swatch" style="background:var(--blue)"></span>
+          <select id="rad-b" class="sys-sel" aria-label="Hệ thống B"></select>
+        </div>
+      </div>
+
+      <div class="grid-radar">
+        <canvas id="cv-radar" class="stage" style="height:335px" aria-label="Biểu đồ đa giác 5 trục so sánh 8 hệ thống"></canvas>
+        <div id="radar-table" class="stack-sm"></div>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <span>SAG Monthly Benchmark · Release v2.0_2026-12 · Interactive Scoring Geometry</span>
+    <span>Source: Dataset/benchmark_v2/metrics/{ir.py, rag.py, stats.py} · 3,008 verified queries</span>
+  </footer>
+</div>
+
+<script>
+const C = {
+  bg: '#fafafa', card: '#ffffff', ink: '#2d3142', muted: '#4f5d75', soft: '#7a8399',
+  rule: 'rgba(45,49,66,0.14)', accent: '#eb6c36', blue: '#2e5aa8', teal: '#0d9488',
+  ok: '#16803c', warn: '#b45309', err: '#c8372d'
+};
+
+function setupCanvas(cv) {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const rect = cv.getBoundingClientRect();
+  const w = Math.max(300, Math.round(rect.width));
+  const h = Math.max(200, Math.round(rect.height));
+  if (cv.width !== w * dpr || cv.height !== h * dpr) {
+    cv.width = w * dpr;
+    cv.height = h * dpr;
+  }
+  const ctx = cv.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx, w, h };
+}
+
+let activeTab = 'lever';
+document.querySelectorAll('.tab-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    activeTab = btn.dataset.tab;
+    document.querySelectorAll('.tab-btn').forEach(b => {
+      const on = b.dataset.tab === activeTab;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'panel-' + activeTab));
+    requestAnimationFrame(() => {
+      if (activeTab === 'lever') drawLever();
+      if (activeTab === 'mountain') { drawMountain(); drawSlice(); }
+      if (activeTab === 'simplex') { drawSimplex(); drawRaceFrame(); }
+      if (activeTab === 'galton') { if (!galtonStarted) startGaltonRain(); else drawGalton(); }
+      if (activeTab === 'radar') drawRadar();
+    });
+  });
+});
+
+// ================= TAB 1: ARCHIMEDES LOGARITHMIC LEVER =================
+const WEIGHTS = [1, 2, 3, 4, 5].map(r => 1 / Math.log2(r + 1));
+let lvG = 2;
+let lvSlots = ['H', 'M', 'H', 'M', 'M'];
+let sawMode = false;
+let leverAngle = 0, leverVel = 0, leverAnimId = null;
+let leverHitBoxes = [];
+
+function computeLeverMetrics() {
+  let rem = lvG;
+  const capped = lvSlots.map(s => (s === 'H' && rem > 0 ? (rem--, 1) : 0));
+  const dcg = capped.reduce((a, h, i) => a + (h ? WEIGHTS[i] : 0), 0);
+  let idcg = 0;
+  for (let i = 0; i < Math.min(lvG, 5); i++) idcg += WEIGHTS[i];
+  const ndcg = idcg > 0 ? dcg / idcg : 0;
+  const returned = lvSlots.filter(s => s !== 'E').length;
+  const hits = capped.reduce((a, b) => a + b, 0);
+  return { capped, dcg, idcg, ndcg, hits, returned };
+}
+
+function updateLeverDOM() {
+  document.getElementById('lv-g-lbl').textContent = `${lvG} tài liệu`;
+  const m = computeLeverMetrics();
+  const box = document.getElementById('lv-slots');
+  box.innerHTML = '';
+  lvSlots.forEach((st, i) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'slot-btn ' + (st === 'H' ? 'hit' : st === 'E' ? 'empty' : '');
+    b.innerHTML = `<span class="mono">#${i + 1}</span><span>${st === 'H' ? 'Đúng' : st === 'M' ? 'Nhiễu' : 'Trống'}</span>`;
+    b.addEventListener('click', () => {
+      lvSlots[i] = st === 'H' ? 'M' : st === 'M' ? 'E' : 'H';
+      updateLeverDOM();
+      kickLeverAnim();
+    });
+    box.appendChild(b);
+  });
+
+  const fixedP = m.hits / 5;
+  const flexP = m.returned > 0 ? m.hits / m.returned : 0;
+  const sawBtn = document.getElementById('btn-saw');
+  sawBtn.textContent = sawMode ? 'Đang cưa ô trống (flexible_k)' : 'Thử bật lỗi flexible_k';
+  sawBtn.className = sawMode ? 'btn danger-on' : 'btn';
+
+  document.getElementById('lv-rack').innerHTML = lvSlots.map((s, i) => {
+    const hit = m.capped[i] === 1;
+    if (s === 'E' && sawMode) return `<div class="rack-cell sawed">cưa</div>`;
+    if (hit) return `<div class="rack-cell hit">HIT</div>`;
+    if (s === 'E') return `<div class="rack-cell empty">trống</div>`;
+    return `<div class="rack-cell">MISS</div>`;
+  }).join('');
+
+  const note = document.getElementById('lv-prec-note');
+  if (sawMode && m.returned < 5) {
+    note.innerHTML = `<strong style="color:var(--err)">Bóp méo:</strong> Cưa bỏ ${5 - m.returned} ô trống đẩy Precision ảo từ <strong>${(fixedP * 100).toFixed(0)}%</strong> lên <strong>${(flexP * 100).toFixed(0)}%</strong> (+${((flexP - fixedP) * 100).toFixed(0)}pp).`;
+  } else {
+    note.innerHTML = `Fixed P@5 = <strong>${m.hits}/5 = ${(fixedP * 100).toFixed(0)}%</strong> · luôn giữ nguyên mẫu số K = 5 cố định.`;
+  }
+  document.getElementById('lever-eq').textContent = `DCG ${m.dcg.toFixed(2)} / IDCG ${m.idcg.toFixed(2)} = nDCG@5 ${(m.ndcg * 100).toFixed(1)}%`;
+}
+
+function drawLever() {
+  const cv = document.getElementById('cv-lever');
+  const { ctx, w, h } = setupCanvas(cv);
+  const m = computeLeverMetrics();
+  ctx.clearRect(0, 0, w, h);
+
+  const cx = w * 0.5, cy = h * 0.62;
+  const halfSpan = Math.min(w * 0.41, 265);
+
+  ctx.save();
+  ctx.setLineDash([4, 4]);
+  ctx.strokeStyle = C.rule;
+  ctx.lineWidth = 1.2;
+  ctx.beginPath(); ctx.moveTo(cx - halfSpan - 18, cy); ctx.lineTo(cx + halfSpan + 18, cy); ctx.stroke();
+  ctx.restore();
+
+  ctx.fillStyle = '#d8dce3';
+  ctx.beginPath(); ctx.moveTo(cx, cy + 4); ctx.lineTo(cx - 24, cy + 56); ctx.lineTo(cx + 24, cy + 56); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = C.soft; ctx.font = '11px "Geist Mono", monospace'; ctx.textAlign = 'center';
+  ctx.fillText('TRỤC QUAY', cx, cy + 74);
+
+  const balanced = Math.abs(m.ndcg - 1) < 0.005;
+  ctx.font = '600 14px "Geist Mono", monospace';
+  ctx.fillStyle = balanced ? C.ok : C.accent;
+  ctx.fillText(`nDCG@5 = ${(m.ndcg * 100).toFixed(1)}%`, cx, 26);
+  ctx.font = '12px "Be Vietnam Pro", sans-serif';
+  ctx.fillStyle = C.muted;
+  ctx.fillText(balanced ? 'Cân bằng hoàn hảo: đặt đúng ở các cánh tay đòn lớn nhất' : 'Nghiêng về Lý tưởng (IDCG) do mất đòn bẩy ở hạng đầu', cx, 45);
+
+  ctx.font = '600 11px "Geist Mono", monospace';
+  ctx.textAlign = 'left'; ctx.fillStyle = C.blue; ctx.fillText(`LÝ TƯỞNG · IDCG = ${m.idcg.toFixed(2)}`, 16, 26);
+  ctx.textAlign = 'right'; ctx.fillStyle = C.accent; ctx.fillText(`HỆ THỐNG · DCG = ${m.dcg.toFixed(2)}`, w - 16, 26);
+
+  leverHitBoxes = [];
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(leverAngle);
+
+  ctx.strokeStyle = C.ink; ctx.lineWidth = 5; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(-halfSpan, 0); ctx.lineTo(halfSpan, 0); ctx.stroke();
+  ctx.fillStyle = C.card; ctx.strokeStyle = C.ink; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.arc(0, 0, 7, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+
+  const SLOT_FRACS = [0.94, 0.76, 0.58, 0.40, 0.22]; // evenly spaced (~48px pitch), #1 outermost -> #5 innermost
+  for (let i = 0; i < 5; i++) {
+    const dist = SLOT_FRACS[i] * (halfSpan - 12);
+    const lx = -dist, rx = dist;
+    const bh = Math.round(16 + WEIGHTS[i] * 32); // height scales directly with w_i = 1/log2(i+1)
+    ctx.strokeStyle = C.soft; ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.moveTo(lx, -5); ctx.lineTo(lx, 5); ctx.moveTo(rx, -5); ctx.lineTo(rx, 5); ctx.stroke();
+
+    if (i < Math.min(lvG, 5)) {
+      ctx.fillStyle = C.blue;
+      ctx.beginPath(); ctx.roundRect(lx - 15, -bh - 6, 30, bh, 5); ctx.fill();
+      ctx.fillStyle = '#ffffff'; ctx.font = '600 11px "Geist Mono", monospace'; ctx.textAlign = 'center';
+      ctx.fillText(`#${i + 1}`, lx, -bh / 2 - 2);
+    }
+
+    const hit = m.capped[i] === 1;
+    const empty = lvSlots[i] === 'E';
+    if (hit) {
+      ctx.fillStyle = C.accent;
+      ctx.beginPath(); ctx.roundRect(rx - 15, -bh - 6, 30, bh, 5); ctx.fill();
+      ctx.fillStyle = '#ffffff'; ctx.font = '600 11px "Geist Mono", monospace'; ctx.textAlign = 'center';
+      ctx.fillText(`#${i + 1}`, rx, -bh / 2 - 2);
+    } else {
+      ctx.save();
+      if (empty) ctx.setLineDash([3, 3]);
+      ctx.strokeStyle = C.soft; ctx.lineWidth = 1.4; ctx.fillStyle = empty ? 'transparent' : C.bg;
+      ctx.beginPath(); ctx.roundRect(rx - 15, -bh - 6, 30, bh, 5);
+      if (!empty) ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+      ctx.fillStyle = C.soft; ctx.font = '11px "Geist Mono", monospace'; ctx.textAlign = 'center';
+      ctx.fillText(empty ? '—' : `#${i + 1}`, rx, -bh / 2 - 2);
+    }
+
+    ctx.fillStyle = C.muted; ctx.font = '11px "Geist Mono", monospace'; ctx.textAlign = 'center';
+    ctx.fillText(WEIGHTS[i].toFixed(2), rx, 22);
+
+    const cos = Math.cos(leverAngle), sin = Math.sin(leverAngle);
+    const cyOff = -(bh / 2 + 6);
+    leverHitBoxes.push({ i, x: cx + rx * cos - cyOff * sin, y: cy + rx * sin + cyOff * cos, r: 22 });
+  }
+  ctx.restore();
+}
+
+function kickLeverAnim() {
+  if (leverAnimId) cancelAnimationFrame(leverAnimId);
+  const step = () => {
+    const m = computeLeverMetrics();
+    const target = -(1 - m.ndcg) * 0.27;
+    leverVel = (leverVel + (target - leverAngle) * 0.14) * 0.78;
+    leverAngle += leverVel;
+    drawLever();
+    if (Math.abs(target - leverAngle) > 0.001 || Math.abs(leverVel) > 0.001) {
+      leverAnimId = requestAnimationFrame(step);
+    } else {
+      leverAngle = target;
+      drawLever();
+      leverAnimId = null;
+    }
+  };
+  leverAnimId = requestAnimationFrame(step);
+}
+
+document.getElementById('cv-lever').addEventListener('click', ev => {
+  const rect = ev.currentTarget.getBoundingClientRect();
+  const x = ev.clientX - rect.left, y = ev.clientY - rect.top;
+  for (const box of leverHitBoxes) {
+    if (Math.hypot(x - box.x, y - box.y) <= box.r) {
+      const st = lvSlots[box.i];
+      lvSlots[box.i] = st === 'H' ? 'M' : st === 'M' ? 'E' : 'H';
+      updateLeverDOM();
+      kickLeverAnim();
+      break;
+    }
+  }
+});
+document.getElementById('lv-g').addEventListener('input', ev => { lvG = parseInt(ev.target.value, 10); updateLeverDOM(); kickLeverAnim(); });
+document.getElementById('btn-saw').addEventListener('click', () => { sawMode = !sawMode; updateLeverDOM(); });
+document.querySelectorAll('.lever-preset').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const p = btn.dataset.p;
+    lvG = 2; document.getElementById('lv-g').value = 2;
+    sawMode = (p === 'saw');
+    if (p === 'ideal') lvSlots = ['H', 'H', 'M', 'M', 'M'];
+    if (p === 'typical') lvSlots = ['H', 'M', 'H', 'M', 'M'];
+    if (p === 'deep') lvSlots = ['M', 'M', 'M', 'H', 'H'];
+    if (p === 'saw') lvSlots = ['H', 'H', 'E', 'E', 'E'];
+    updateLeverDOM();
+    kickLeverAnim();
+  });
+});
+
+// ================= TAB 2: F1 TOPOGRAPHIC MOUNTAIN =================
+let mtnR = 0.55, mtnP = 0.56, draggingMtn = false;
+const MTN_PAD = { l: 50, r: 22, t: 20, b: 44 };
+
+function drawMountain() {
+  const cv = document.getElementById('cv-mtn');
+  const { ctx, w, h } = setupCanvas(cv);
+  ctx.clearRect(0, 0, w, h);
+
+  const gw = w - MTN_PAD.l - MTN_PAD.r, gh = h - MTN_PAD.t - MTN_PAD.b;
+  const cols = 48, rows = 36, cw = gw / cols, ch = gh / rows;
+  for (let ix = 0; ix < cols; ix++) {
+    for (let iy = 0; iy < rows; iy++) {
+      const r = (ix + 0.5) / cols, p = 1 - (iy + 0.5) / rows;
+      const f1 = (r + p) > 0 ? (2 * r * p) / (r + p) : 0;
+      const band = Math.floor(f1 * 10) / 10;
+      const hue = 215 - band * 195;
+      ctx.fillStyle = `hsla(${hue}, ${50 + band * 28}%, 50%, ${(0.12 + band * 0.40).toFixed(2)})`;
+      ctx.fillRect(MTN_PAD.l + ix * cw, MTN_PAD.t + iy * ch, cw + 0.6, ch + 0.6);
+    }
+  }
+
+  [0.2, 0.4, 0.6, 0.8].forEach(f => {
+    ctx.beginPath();
+    const rStart = f / (2 - f);
+    for (let k = 0; k <= 50; k++) {
+      const r = rStart + (1 - rStart) * (k / 50);
+      const p = (f * r) / (2 * r - f);
+      const x = MTN_PAD.l + r * gw, y = MTN_PAD.t + (1 - p) * gh;
+      if (k === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = 'rgba(45,49,66,0.28)'; ctx.lineWidth = 1.2; ctx.stroke();
+    const midR = (rStart + 1) * 0.52, midP = (f * midR) / (2 * midR - f);
+    ctx.fillStyle = C.ink; ctx.font = '11px "Geist Mono", monospace'; ctx.textAlign = 'center';
+    ctx.fillText(f.toFixed(1), MTN_PAD.l + midR * gw, MTN_PAD.t + (1 - midP) * gh - 4);
+  });
+
+  ctx.strokeStyle = C.rule; ctx.lineWidth = 1.2; ctx.strokeRect(MTN_PAD.l, MTN_PAD.t, gw, gh);
+  ctx.fillStyle = C.muted; ctx.font = '11px "Geist Mono", monospace';
+  [0, 0.5, 1].forEach(v => {
+    ctx.textAlign = 'center'; ctx.fillText(`${Math.round(v * 100)}%`, MTN_PAD.l + v * gw, MTN_PAD.t + gh + 18);
+    ctx.textAlign = 'right'; ctx.fillText(`${Math.round(v * 100)}%`, MTN_PAD.l - 8, MTN_PAD.t + (1 - v) * gh + 4);
+  });
+  ctx.fillStyle = C.ink; ctx.font = '12px "Be Vietnam Pro", sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText('Recall (độ đầy đủ trích dẫn)', MTN_PAD.l + gw / 2, h - 8);
+
+  // Real benchmark vector S3 -> SAG_prod on |G|>=2
+  const s3x = MTN_PAD.l + 0.39 * gw, s3y = MTN_PAD.t + (1 - 0.49) * gh;
+  const sagx = MTN_PAD.l + 0.55 * gw, sagy = MTN_PAD.t + (1 - 0.56) * gh;
+  ctx.save(); ctx.setLineDash([4, 3]); ctx.strokeStyle = C.ink; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(s3x, s3y); ctx.lineTo(sagx, sagy); ctx.stroke(); ctx.restore();
+
+  ctx.fillStyle = C.blue; ctx.beginPath(); ctx.arc(s3x, s3y, 4.5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = C.ink; ctx.font = '11px "Geist Mono", monospace'; ctx.textAlign = 'right'; ctx.fillText('S3 (42.2%)', s3x - 7, s3y + 14);
+  ctx.fillStyle = C.ok; ctx.beginPath(); ctx.arc(sagx, sagy, 4.5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = C.ink; ctx.textAlign = 'left'; ctx.fillText('SAG (54.8%)', sagx + 8, sagy - 6);
+
+  const px = MTN_PAD.l + mtnR * gw, py = MTN_PAD.t + (1 - mtnP) * gh;
+  ctx.save(); ctx.setLineDash([3, 3]); ctx.strokeStyle = C.accent; ctx.lineWidth = 1.3;
+  ctx.beginPath(); ctx.moveTo(MTN_PAD.l, py); ctx.lineTo(MTN_PAD.l + gw, py); ctx.stroke(); ctx.restore();
+
+  ctx.fillStyle = C.accent; ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(px, py, 9, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+
+  const f1 = (mtnR + mtnP) > 0 ? (2 * mtnR * mtnP) / (mtnR + mtnP) : 0;
+  const arith = (mtnR + mtnP) / 2;
+  document.getElementById('mtn-coords').textContent = `R=${(mtnR * 100).toFixed(0)}% · P=${(mtnP * 100).toFixed(0)}% → F1=${(f1 * 100).toFixed(1)}%`;
+  document.getElementById('mtn-gap').textContent = `Sụt hẻm vực: −${((arith - f1) * 100).toFixed(1)}pp`;
+
+  document.getElementById('mtn-stats').innerHTML = `
+    <div class="stat-tile"><div class="stat-label">Recall (Trục X)</div><div class="stat-val">${(mtnR * 100).toFixed(1)}%</div></div>
+    <div class="stat-tile"><div class="stat-label">Precision (Trục Y)</div><div class="stat-val">${(mtnP * 100).toFixed(1)}%</div></div>
+    <div class="stat-tile accent"><div class="stat-label">Độ cao núi F1 (điều hòa)</div><div class="stat-val" style="color:var(--accent)">${(f1 * 100).toFixed(1)}%</div></div>
+    <div class="stat-tile"><div class="stat-label">Mái phẳng TB cộng (P+R)/2</div><div class="stat-val" style="color:var(--muted)">${(arith * 100).toFixed(1)}%</div></div>
+  `;
+}
+
+function drawSlice() {
+  const cv = document.getElementById('cv-slice');
+  const { ctx, w, h } = setupCanvas(cv);
+  ctx.clearRect(0, 0, w, h);
+
+  const pad = { l: 48, r: 22, t: 28, b: 44 };
+  const gw = w - pad.l - pad.r, gh = h - pad.t - pad.b;
+
+  [0, 0.25, 0.5, 0.75, 1].forEach(v => {
+    const y = pad.t + (1 - v) * gh;
+    ctx.strokeStyle = C.rule; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(pad.l + gw, y); ctx.stroke();
+    ctx.fillStyle = C.muted; ctx.font = '11px "Geist Mono", monospace'; ctx.textAlign = 'right';
+    ctx.fillText(`${Math.round(v * 100)}%`, pad.l - 8, y + 4);
+  });
+
+  ctx.beginPath();
+  for (let i = 0; i <= 60; i++) {
+    const r = i / 60, a = (r + mtnP) / 2;
+    const x = pad.l + r * gw, y = pad.t + (1 - a) * gh;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  for (let i = 60; i >= 0; i--) {
+    const r = i / 60, f1 = (r + mtnP) > 0 ? (2 * r * mtnP) / (r + mtnP) : 0;
+    ctx.lineTo(pad.l + r * gw, pad.t + (1 - f1) * gh);
+  }
+  ctx.closePath(); ctx.fillStyle = 'rgba(180, 83, 9, 0.14)'; ctx.fill();
+
+  ctx.save(); ctx.setLineDash([5, 4]); ctx.strokeStyle = C.soft; ctx.lineWidth = 1.8;
+  ctx.beginPath(); ctx.moveTo(pad.l, pad.t + (1 - mtnP / 2) * gh); ctx.lineTo(pad.l + gw, pad.t + (1 - (1 + mtnP) / 2) * gh); ctx.stroke(); ctx.restore();
+
+  ctx.strokeStyle = C.accent; ctx.lineWidth = 2.8;
+  ctx.beginPath();
+  for (let i = 0; i <= 60; i++) {
+    const r = i / 60, f1 = (r + mtnP) > 0 ? (2 * r * mtnP) / (r + mtnP) : 0;
+    const x = pad.l + r * gw, y = pad.t + (1 - f1) * gh;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+
+  const cx = pad.l + mtnR * gw;
+  const f1Now = (mtnR + mtnP) > 0 ? (2 * mtnR * mtnP) / (mtnR + mtnP) : 0;
+  const arNow = (mtnR + mtnP) / 2;
+  const yf = pad.t + (1 - f1Now) * gh, ya = pad.t + (1 - arNow) * gh;
+  ctx.strokeStyle = C.warn; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(cx, ya); ctx.lineTo(cx, yf); ctx.stroke();
+  ctx.fillStyle = C.soft; ctx.beginPath(); ctx.arc(cx, ya, 4.5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = C.accent; ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.arc(cx, yf, 7, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+
+  ctx.fillStyle = C.ink; ctx.font = '12px "Be Vietnam Pro", sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText(`Đường cắt tại P = ${(mtnP * 100).toFixed(0)}%`, pad.l, 16);
+  ctx.textAlign = 'center'; ctx.fillText('Recall chạy từ 0% → 100%', pad.l + gw / 2, h - 8);
+  ctx.fillStyle = C.muted; ctx.font = '11px "Geist Mono", monospace';
+  [0, 0.5, 1].forEach(v => ctx.fillText(`${Math.round(v * 100)}%`, pad.l + v * gw, pad.t + gh + 18));
+}
+
+function updateMtnFromPointer(ev) {
+  const cv = document.getElementById('cv-mtn');
+  const rect = cv.getBoundingClientRect();
+  mtnR = Math.max(0.01, Math.min(1, (ev.clientX - rect.left - MTN_PAD.l) / (rect.width - MTN_PAD.l - MTN_PAD.r)));
+  mtnP = Math.max(0.01, Math.min(1, 1 - (ev.clientY - rect.top - MTN_PAD.t) / (rect.height - MTN_PAD.t - MTN_PAD.b)));
+  drawMountain(); drawSlice();
+}
+const cvMtn = document.getElementById('cv-mtn');
+cvMtn.addEventListener('pointerdown', ev => { draggingMtn = true; cvMtn.setPointerCapture(ev.pointerId); updateMtnFromPointer(ev); });
+cvMtn.addEventListener('pointermove', ev => { if (draggingMtn) updateMtnFromPointer(ev); });
+cvMtn.addEventListener('pointerup', () => { draggingMtn = false; });
+document.querySelectorAll('.mtn-preset').forEach(btn => {
+  btn.addEventListener('click', () => { mtnR = parseFloat(btn.dataset.r); mtnP = parseFloat(btn.dataset.p); drawMountain(); drawSlice(); });
+});
+
+// ================= TAB 3: 3D SIMPLEX & LIVE p95 RACE =================
+let yaw = 0.62, draggingSimplex = false, lastSX = 0, showIllegal = false;
+
+function project3D(x, y, z, cx, cy, sc) {
+  const pitch = 0.42;
+  const rx = x * Math.cos(yaw) - y * Math.sin(yaw);
+  const ry = x * Math.sin(yaw) + y * Math.cos(yaw);
+  return { x: cx + rx * sc, y: cy + (ry * Math.sin(pitch) - z * Math.cos(pitch)) * sc };
+}
+
+function drawSimplex() {
+  const cv = document.getElementById('cv-simplex');
+  const { ctx, w, h } = setupCanvas(cv);
+  ctx.clearRect(0, 0, w, h);
+
+  const cx = w * 0.5, cy = h * 0.58, sc = Math.min(w, h) * 0.48;
+  const p = (x, y, z) => project3D(x - 0.5, y - 0.5, z - 0.5, cx, cy, sc);
+
+  const cvt = [p(0,0,0), p(1,0,0), p(1,1,0), p(0,1,0), p(0,0,1), p(1,0,1), p(1,1,1), p(0,1,1)];
+  ctx.strokeStyle = 'rgba(45,49,66,0.20)'; ctx.lineWidth = 1;
+  [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]].forEach(([a, b]) => {
+    ctx.beginPath(); ctx.moveTo(cvt[a].x, cvt[a].y); ctx.lineTo(cvt[b].x, cvt[b].y); ctx.stroke();
+  });
+
+  const V = [p(0,0,0), p(0,0,1), p(0,1,1), p(1,1,1)];
+  [[0,1,2],[0,2,3],[0,1,3],[1,2,3]].forEach((f, idx) => {
+    ctx.beginPath(); ctx.moveTo(V[f[0]].x, V[f[0]].y); ctx.lineTo(V[f[1]].x, V[f[1]].y); ctx.lineTo(V[f[2]].x, V[f[2]].y); ctx.closePath();
+    ctx.fillStyle = idx === 3 ? 'rgba(22,128,60,0.20)' : 'rgba(22,128,60,0.10)';
+    ctx.fill(); ctx.strokeStyle = C.ok; ctx.lineWidth = 1.5; ctx.stroke();
+  });
+
+  ctx.fillStyle = C.muted; ctx.font = '11px "Geist Mono", monospace'; ctx.textAlign = 'center';
+  const aR = p(1.12, 0, 0), aT = p(0, 1.12, 0), aE = p(0, 0, 1.14);
+  ctx.fillText('ret', aR.x, aR.y); ctx.fillText('ttft', aT.x, aT.y); ctx.fillText('e2e', aE.x, aE.y);
+
+  const ptOk = p(148 / 7000, 980 / 7000, 3259 / 7000);
+  ctx.fillStyle = C.blue; ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(ptOk.x, ptOk.y, 6, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  const okTxt = '3,008 dòng thật (hợp lệ)';
+  const lblX = ptOk.x + 28, lblY = ptOk.y - 2;
+  ctx.strokeStyle = C.blue; ctx.lineWidth = 1.1;
+  ctx.beginPath(); ctx.moveTo(ptOk.x + 7, ptOk.y); ctx.lineTo(lblX - 3, lblY); ctx.stroke();
+  ctx.font = '11px "Geist Mono", monospace';
+  const twOk = ctx.measureText(okTxt).width;
+  ctx.fillStyle = 'rgba(250,250,250,0.92)';
+  ctx.beginPath(); ctx.roundRect(lblX - 4, lblY - 10, twOk + 8, 17, 3); ctx.fill();
+  ctx.fillStyle = C.ink; ctx.textAlign = 'left';
+  ctx.fillText(okTxt, lblX, lblY + 2);
+
+  if (showIllegal) {
+    const ptBad = p(150 / 7000, 5200 / 7000, 2400 / 7000);
+    ctx.save(); ctx.setLineDash([3, 3]); ctx.strokeStyle = C.err; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(ptOk.x, ptOk.y); ctx.lineTo(ptBad.x, ptBad.y); ctx.stroke(); ctx.restore();
+    ctx.fillStyle = C.err; ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(ptBad.x, ptBad.y, 7, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = C.err; ctx.font = '600 11px "Geist Mono", monospace';
+    ctx.fillText('VI PHẠM (TTFT > E2E)', ptBad.x + 9, ptBad.y + 4);
+  }
+
+  const note = document.getElementById('simplex-note');
+  note.className = showIllegal ? 'status-strip err' : 'status-strip';
+  note.textContent = showIllegal
+    ? 'VI PHẠM: (ret=150, ttft=5200, e2e=2400) nằm ngoài tứ diện → verify_100pct_accuracy.py chặn lập tức.'
+    : 'Thể tích vùng hợp lệ = 1/6 hình lập phương · 3,008 / 3,008 lượt đo nằm 100% bên trong.';
+}
+
+const cvSimp = document.getElementById('cv-simplex');
+cvSimp.addEventListener('pointerdown', ev => { draggingSimplex = true; lastSX = ev.clientX; cvSimp.setPointerCapture(ev.pointerId); });
+cvSimp.addEventListener('pointermove', ev => { if (!draggingSimplex) return; yaw += (ev.clientX - lastSX) * 0.012; lastSX = ev.clientX; drawSimplex(); });
+cvSimp.addEventListener('pointerup', () => { draggingSimplex = false; });
+document.getElementById('btn-illegal').addEventListener('click', ev => {
+  showIllegal = !showIllegal;
+  ev.currentTarget.textContent = showIllegal ? 'Ẩn điểm lỗi' : 'Bơm thử lỗi TTFT > E2E';
+  ev.currentTarget.className = showIllegal ? 'btn danger-on' : 'btn';
+  drawSimplex();
+});
+
+const RACERS = [
+  { name: 'SAG_prod', ret: 148, ttft: 980, e2e: 3259, color: C.accent },
+  { name: 'S3_hybrid_rerank', ret: 195, ttft: 1450, e2e: 6017, color: C.blue },
+  { name: 'S7_raptor_tree', ret: 230, ttft: 1620, e2e: 6732, color: C.teal }
+];
+let raceElapsed = 6732, raceAnimId = null;
+
+function drawRaceFrame() {
+  const cv = document.getElementById('cv-race');
+  const { ctx, w, h } = setupCanvas(cv);
+  ctx.clearRect(0, 0, w, h);
+
+  const padL = 20, padR = 24, maxMs = 7000, trackW = w - padL - padR;
+  const mapT = ms => padL + (Math.min(ms, maxMs) / maxMs) * trackW;
+
+  ctx.fillStyle = C.muted; ctx.font = '11px "Geist Mono", monospace'; ctx.textAlign = 'center';
+  [0, 2000, 4000, 6000].forEach(ms => {
+    const x = mapT(ms);
+    ctx.strokeStyle = C.rule; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(x, 28); ctx.lineTo(x, h - 28); ctx.stroke();
+    ctx.fillText(`${ms / 1000}s`, x, h - 10);
+  });
+
+  ctx.textAlign = 'right'; ctx.fillStyle = C.ink; ctx.font = '600 11px "Geist Mono", monospace';
+  ctx.fillText(`t = ${Math.round(raceElapsed)} ms`, w - padR, 18);
+  ctx.textAlign = 'left'; ctx.fillStyle = C.muted; ctx.font = '11px "Be Vietnam Pro", sans-serif';
+  ctx.fillText('Chấm tròn = TTFT (Token đầu) · Thanh đậm = Hoàn tất E2E', padL, 18);
+
+  RACERS.forEach((r, idx) => {
+    const y = 66 + idx * 72;
+    ctx.fillStyle = C.ink; ctx.font = '600 11.5px "Geist Mono", monospace'; ctx.textAlign = 'left';
+    ctx.fillText(r.name, padL, y - 10);
+    const done = raceElapsed >= r.e2e;
+    ctx.fillStyle = done ? C.ok : C.muted; ctx.textAlign = 'right';
+    ctx.fillText(done ? `XONG (${r.e2e} ms)` : raceElapsed >= r.ttft ? 'Đang sinh token...' : raceElapsed >= r.ret ? 'Prefill LLM...' : 'Đang truy hồi...', w - padR, y - 10);
+
+    ctx.fillStyle = '#f0f2f5'; ctx.strokeStyle = C.rule; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.roundRect(padL, y, trackW, 24, 6); ctx.fill(); ctx.stroke();
+
+    ctx.fillStyle = C.soft;
+    ctx.beginPath(); ctx.roundRect(padL, y + 2, Math.max(3, mapT(Math.min(raceElapsed, r.ret)) - padL), 20, 4); ctx.fill();
+
+    if (raceElapsed > r.ret) {
+      ctx.fillStyle = r.color; ctx.globalAlpha = 0.35;
+      ctx.fillRect(mapT(r.ret), y + 2, mapT(Math.min(raceElapsed, r.ttft)) - mapT(r.ret), 20);
+      ctx.globalAlpha = 1;
+    }
+    if (raceElapsed > r.ttft) {
+      ctx.fillStyle = r.color;
+      ctx.fillRect(mapT(r.ttft), y + 2, mapT(Math.min(raceElapsed, r.e2e)) - mapT(r.ttft), 20);
+      ctx.fillStyle = '#ffffff'; ctx.strokeStyle = C.ink; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(mapT(r.ttft), y + 12, 6, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    }
+  });
+}
+
+document.getElementById('btn-race').addEventListener('click', () => {
+  if (raceAnimId) cancelAnimationFrame(raceAnimId);
+  raceElapsed = 0;
+  const start = performance.now();
+  const step = now => {
+    raceElapsed = (now - start) * 2.2;
+    if (raceElapsed >= 6732) { raceElapsed = 6732; drawRaceFrame(); raceAnimId = null; return; }
+    drawRaceFrame();
+    raceAnimId = requestAnimationFrame(step);
+  };
+  raceAnimId = requestAnimationFrame(step);
+});
+
+// ================= TAB 4: 2,000-PARTICLE SIGN-FLIP RAIN =================
+const GALTON_SC = {
+  flat: { title: 'Flat 1-Doc (|G|=1, n=231): SAG vs S3', delta: -3.97, se: 2.91, lo: -9.65, hi: 1.72, realP: 0.174 },
+  deep: { title: 'Deep Multi-Doc (|G|≥2, n=88): SAG vs S3', delta: 12.57, se: 3.76, lo: 5.35, hi: 20.12, realP: 0.0010 },
+  mhop: { title: 'Multi-Hop (n=77): SAG vs S3', delta: 13.72, se: 4.15, lo: 5.58, hi: 21.86, realP: 0.0030 }
+};
+let galtonKey = 'deep', galtonStarted = false, galtonBins = [], galtonDrops = [], galtonDone = 0, galtonExtreme = 0, galtonAnimId = null;
+const G_MIN = -24, G_MAX = 24, G_BINS = 48;
+
+function randNormal() {
+  let u = 0, v = 0;
+  while (u === 0) u = Math.random();
+  while (v === 0) v = Math.random();
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+}
+
+function startGaltonRain() {
+  if (galtonAnimId) cancelAnimationFrame(galtonAnimId);
+  galtonStarted = true;
+  galtonBins = new Array(G_BINS).fill(0);
+  galtonDrops = [];
+  galtonDone = 0;
+  galtonExtreme = 0;
+  const sc = GALTON_SC[galtonKey];
+  const step = () => {
+    const batch = Math.min(40, 2000 - galtonDone);
+    for (let k = 0; k < batch; k++) {
+      const val = randNormal() * sc.se;
+      const bi = Math.floor(((val - G_MIN) / (G_MAX - G_MIN)) * G_BINS);
+      if (bi >= 0 && bi < G_BINS) galtonBins[bi]++;
+      const ext = Math.abs(val) >= Math.abs(sc.delta);
+      if (ext) galtonExtreme++;
+      if (k < 6) galtonDrops.push({ val, y: 26 + Math.random() * 20, vy: 5 + Math.random() * 4, ext });
+      galtonDone++;
+    }
+    galtonDrops.forEach(d => { d.y += d.vy; d.vy += 0.35; });
+    galtonDrops = galtonDrops.filter(d => d.y < 210);
+    drawGalton();
+    if (galtonDone < 2000 || galtonDrops.length > 0) galtonAnimId = requestAnimationFrame(step);
+    else galtonAnimId = null;
+  };
+  galtonAnimId = requestAnimationFrame(step);
+}
+
+function drawGalton() {
+  const cv = document.getElementById('cv-galton');
+  const { ctx, w, h } = setupCanvas(cv);
+  const sc = GALTON_SC[galtonKey];
+  ctx.clearRect(0, 0, w, h);
+
+  const ox = 42, cw = w - 84, baseH = 212, ciY = 258;
+  const mapX = v => ox + ((v - G_MIN) / (G_MAX - G_MIN)) * cw;
+  const binW = cw / G_BINS, maxBin = Math.max(45, ...galtonBins);
+
+  ctx.fillStyle = C.ink; ctx.font = '600 12px "Be Vietnam Pro", sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText(sc.title, ox, 20);
+  ctx.textAlign = 'right'; ctx.font = '11px "Geist Mono", monospace'; ctx.fillStyle = C.muted;
+  ctx.fillText(`Số lần lật dấu: ${galtonDone} / 2,000`, w - ox, 20);
+
+  galtonBins.forEach((cnt, i) => {
+    if (!cnt) return;
+    const bc = G_MIN + ((i + 0.5) / G_BINS) * (G_MAX - G_MIN);
+    const ext = Math.abs(bc) >= Math.abs(sc.delta);
+    const bh = (cnt / maxBin) * 145;
+    ctx.fillStyle = ext ? C.err : C.blue;
+    ctx.globalAlpha = ext ? 0.85 : 0.32;
+    ctx.fillRect(ox + i * binW + 0.8, baseH - bh, Math.max(2, binW - 1.6), bh);
+    ctx.globalAlpha = 1;
+  });
+
+  galtonDrops.forEach(d => {
+    const px = mapX(Math.max(G_MIN, Math.min(G_MAX, d.val)));
+    ctx.fillStyle = d.ext ? C.err : C.blue;
+    ctx.beginPath(); ctx.arc(px, d.y, 3, 0, Math.PI * 2); ctx.fill();
+  });
+
+  ctx.strokeStyle = C.rule; ctx.lineWidth = 1.2;
+  ctx.beginPath(); ctx.moveTo(ox, baseH); ctx.lineTo(ox + cw, baseH); ctx.stroke();
+  [-20, -10, 0, 10, 20].forEach(v => {
+    ctx.fillStyle = v === 0 ? C.ink : C.muted;
+    ctx.font = `${v === 0 ? '600 ' : ''}11px "Geist Mono", monospace`;
+    ctx.textAlign = 'center';
+    ctx.fillText(`${v > 0 ? '+' : ''}${v}pp`, mapX(v), baseH + 18);
+  });
+
+  const x0 = mapX(0);
+  ctx.save(); ctx.setLineDash([4, 3]); ctx.strokeStyle = C.ink; ctx.lineWidth = 1.4;
+  ctx.beginPath(); ctx.moveTo(x0, 34); ctx.lineTo(x0, baseH); ctx.moveTo(x0, baseH + 24); ctx.lineTo(x0, 286); ctx.stroke(); ctx.restore();
+
+  const xObs = mapX(sc.delta), xMir = mapX(-sc.delta);
+  ctx.strokeStyle = C.accent; ctx.lineWidth = 2.2;
+  ctx.beginPath(); ctx.moveTo(xObs, 34); ctx.lineTo(xObs, ciY); ctx.stroke();
+  ctx.save(); ctx.setLineDash([3, 3]); ctx.strokeStyle = C.accent; ctx.globalAlpha = 0.5;
+  ctx.beginPath(); ctx.moveTo(xMir, 50); ctx.lineTo(xMir, baseH); ctx.stroke(); ctx.restore();
+
+  ctx.fillStyle = C.accent; ctx.font = '600 11px "Geist Mono", monospace';
+  ctx.textAlign = sc.delta >= 0 ? 'left' : 'right';
+  ctx.fillText(`Δ=${sc.delta >= 0 ? '+' : ''}${sc.delta}pp`, xObs + (sc.delta >= 0 ? 6 : -6), 46);
+
+  const sig = sc.lo > 0 || sc.hi < 0;
+  const ciCol = sig ? C.ok : C.muted;
+  ctx.strokeStyle = ciCol; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(mapX(sc.lo), ciY); ctx.lineTo(mapX(sc.hi), ciY); ctx.stroke();
+  ctx.fillStyle = ciCol; ctx.beginPath(); ctx.arc(xObs, ciY, 6, 0, Math.PI * 2); ctx.fill();
+  ctx.font = '11px "Geist Mono", monospace'; ctx.textAlign = 'center';
+  ctx.fillText(`95% CI [${sc.lo > 0 ? '+' : ''}${sc.lo}, ${sc.hi > 0 ? '+' : ''}${sc.hi}]pp`, xObs, ciY + 22);
+
+  const simP = (galtonExtreme + 1) / (galtonDone + 1);
+  document.getElementById('galton-readout').innerHTML = `
+    <div class="stat-tile"><div class="stat-label">Hạt vượt laser (2 đuôi)</div><div class="stat-val">${galtonExtreme} / ${galtonDone}</div></div>
+    <div class="stat-tile"><div class="stat-label">p-value mô phỏng</div><div class="stat-val">${simP.toFixed(4)}</div></div>
+    <div class="stat-tile"><div class="stat-label">p-value thực đo (v2.0)</div><div class="stat-val">${sc.realP.toFixed(4)}</div></div>
+    <div class="stat-tile ${sig ? 'ok' : ''}"><div class="stat-label">Kết luận W / T / L</div><div class="stat-val" style="color:${sig ? 'var(--ok)' : 'var(--muted)'}">${sig ? 'SAG THẮNG (W)' : 'HÒA (Tie)'}</div></div>
+  `;
+}
+
+document.querySelectorAll('.galton-sc').forEach(btn => btn.addEventListener('click', () => { galtonKey = btn.dataset.sc; startGaltonRain(); }));
+document.getElementById('btn-rain').addEventListener('click', startGaltonRain);
+
+// ================= TAB 5: 5-AXIS POLAR RADAR (8 REAL SYSTEMS) =================
+const SYSTEMS = [
+  { id: 'SAG_prod',        macro: 80.45, hard4: 67.86, mdoc: 54.76, e2e: 3259, tok: 0 },
+  { id: 'S3_hybrid_rerank',macro: 81.21, hard4: 68.01, mdoc: 42.19, e2e: 6017, tok: 0 },
+  { id: 'S2_hybrid_rrf',   macro: 74.26, hard4: 58.60, mdoc: 37.71, e2e: 5859, tok: 0 },
+  { id: 'S0_bm25',         macro: 72.70, hard4: 60.47, mdoc: 37.77, e2e: 5396, tok: 0 },
+  { id: 'S4_vanilla_rag',  macro: 70.78, hard4: 50.67, mdoc: 35.18, e2e: 5455, tok: 0 },
+  { id: 'S7_raptor_tree',  macro: 70.39, hard4: 50.86, mdoc: 45.55, e2e: 6732, tok: 701647 },
+  { id: 'S6_hipporag_ppr', macro: 69.55, hard4: 49.30, mdoc: 33.85, e2e: 5976, tok: 1640170 },
+  { id: 'S5_graphrag',     macro: 64.18, hard4: 43.80, mdoc: 29.97, e2e: 5722, tok: 2183850 }
+];
+const AXES = [
+  { label: 'Macro nDCG@5', norm: s => s.macro / 100, fmt: s => s.macro.toFixed(2) + '%' },
+  { label: 'Hard-4 nDCG@5', norm: s => s.hard4 / 80, fmt: s => s.hard4.toFixed(2) + '%' },
+  { label: 'Multi-Doc Cit F1', norm: s => s.mdoc / 65, fmt: s => s.mdoc.toFixed(2) + '%' },
+  { label: 'Tốc độ E2E p95', norm: s => Math.max(0.15, (7500 - s.e2e) / 5000), fmt: s => s.e2e.toLocaleString() + ' ms' },
+  { label: 'Tiết kiệm Ingest LLM', norm: s => Math.max(0.08, 1 - s.tok / 2300000), fmt: s => s.tok === 0 ? '0 tok' : (s.tok / 1e6).toFixed(2) + 'M tok' }
+];
+const selA = document.getElementById('rad-a'), selB = document.getElementById('rad-b');
+SYSTEMS.forEach(s => { selA.add(new Option(s.id, s.id)); selB.add(new Option(s.id, s.id)); });
+selA.value = 'SAG_prod'; selB.value = 'S3_hybrid_rerank';
+
+function drawRadar() {
+  const cv = document.getElementById('cv-radar');
+  const { ctx, w, h } = setupCanvas(cv);
+  ctx.clearRect(0, 0, w, h);
+
+  const sysA = SYSTEMS.find(s => s.id === selA.value);
+  const sysB = SYSTEMS.find(s => s.id === selB.value);
+  const cx = w * 0.5, cy = h * 0.53, R = Math.min(w * 0.31, h * 0.35), N = AXES.length;
+
+  [0.25, 0.5, 0.75, 1].forEach(lvl => {
+    ctx.beginPath();
+    for (let i = 0; i < N; i++) {
+      const ang = -Math.PI / 2 + (i * 2 * Math.PI) / N;
+      const x = cx + Math.cos(ang) * R * lvl, y = cy + Math.sin(ang) * R * lvl;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.closePath(); ctx.strokeStyle = C.rule; ctx.lineWidth = 1; ctx.stroke();
+  });
+
+  AXES.forEach((ax, i) => {
+    const ang = -Math.PI / 2 + (i * 2 * Math.PI) / N;
+    ctx.strokeStyle = C.rule; ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.cos(ang) * R, cy + Math.sin(ang) * R); ctx.stroke();
+    ctx.fillStyle = C.ink; ctx.font = '12px "Be Vietnam Pro", sans-serif';
+    ctx.textAlign = Math.cos(ang) > 0.25 ? 'left' : Math.cos(ang) < -0.25 ? 'right' : 'center';
+    ctx.fillText(ax.label, cx + Math.cos(ang) * (R + 22), cy + Math.sin(ang) * (R + 18) + 4);
+  });
+
+  function poly(sys, col) {
+    ctx.beginPath();
+    AXES.forEach((ax, i) => {
+      const ang = -Math.PI / 2 + (i * 2 * Math.PI) / N;
+      const v = Math.max(0.05, Math.min(1, ax.norm(sys)));
+      const x = cx + Math.cos(ang) * R * v, y = cy + Math.sin(ang) * R * v;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.closePath(); ctx.fillStyle = col; ctx.globalAlpha = 0.18; ctx.fill();
+    ctx.globalAlpha = 1; ctx.strokeStyle = col; ctx.lineWidth = 2.4; ctx.stroke();
+    AXES.forEach((ax, i) => {
+      const ang = -Math.PI / 2 + (i * 2 * Math.PI) / N;
+      const v = Math.max(0.05, Math.min(1, ax.norm(sys)));
+      ctx.fillStyle = col; ctx.beginPath(); ctx.arc(cx + Math.cos(ang) * R * v, cy + Math.sin(ang) * R * v, 4.5, 0, Math.PI * 2); ctx.fill();
+    });
+  }
+  poly(sysB, C.blue);
+  poly(sysA, C.accent);
+
+  document.getElementById('radar-table').innerHTML = AXES.map(ax => {
+    const va = ax.norm(sysA), vb = ax.norm(sysB);
+    const wA = va > vb + 0.015, wB = vb > va + 0.015;
+    return `
+      <div class="radar-row">
+        <span style="color:var(--muted)">${ax.label}</span>
+        <div class="mono" style="display:flex;gap:0.55rem;align-items:center">
+          <span style="font-weight:${wA ? '700' : '400'};color:${wA ? 'var(--accent)' : 'var(--ink)'}">${ax.fmt(sysA)}</span>
+          <span style="color:var(--soft)">vs</span>
+          <span style="font-weight:${wB ? '700' : '400'};color:${wB ? 'var(--blue)' : 'var(--ink)'}">${ax.fmt(sysB)}</span>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+selA.addEventListener('change', drawRadar);
+selB.addEventListener('change', drawRadar);
+
+updateLeverDOM();
+kickLeverAnim();
+window.addEventListener('resize', () => {
+  if (activeTab === 'lever') drawLever();
+  if (activeTab === 'mountain') { drawMountain(); drawSlice(); }
+  if (activeTab === 'simplex') { drawSimplex(); drawRaceFrame(); }
+  if (activeTab === 'galton') drawGalton();
+  if (activeTab === 'radar') drawRadar();
+});
+</script>
+</body>
+</html>
