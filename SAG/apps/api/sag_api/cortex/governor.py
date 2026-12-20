@@ -28,18 +28,18 @@ def resolve_channel_profile(channel_profile: str | None) -> ChannelProfileSpec:
     if norm == "meeting_voice":
         return ChannelProfileSpec(
             channel="meeting_voice",
-            deadline_total_s=8.0,
-            deadline_first_claim_s=2.5,
+            deadline_total_s=float(getattr(settings, "cortex_voice_deadline_seconds", 30.0)),
+            deadline_first_claim_s=4.0,
             max_pivot_rounds=1,
             max_parallel_probes=4,
-            max_total_probe_cost=6.0,
+            max_total_probe_cost=8.0,
             coverage_threshold=float(getattr(settings, "cortex_voice_coverage_threshold", 0.60)),
             marginal_gain_epsilon=eps,
         )
     if norm == "meeting_private_text":
         return ChannelProfileSpec(
             channel="meeting_private_text",
-            deadline_total_s=15.0,
+            deadline_total_s=float(getattr(settings, "cortex_private_deadline_seconds", 35.0)),
             deadline_first_claim_s=None,
             max_pivot_rounds=2,
             max_parallel_probes=4,

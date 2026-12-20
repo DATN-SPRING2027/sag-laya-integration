@@ -3086,6 +3086,8 @@ async def _stream_cortex_run(
                 user_scoped_source_ids=plan.source_ids or (),
                 user_name=getattr(plan, "user_name", None),
                 channel_profile=channel_profile,
+                speech_mode=getattr(plan, "speech_mode", "brief") or "brief",
+                needs_clarification=bool(getattr(plan, "needs_clarification", False)),
                 operational_available=operational_available,
                 web_enabled=not knowledge_only,
                 thinking_budget=thinking_budget,
@@ -3150,6 +3152,18 @@ async def _stream_cortex_run(
                 yield _next_ev(
                     EventType.MESSAGE_DELTA.value,
                     {"role": "assistant", "delta": tok},
+                    turn=int(item.get("turn") or 2),
+                )
+        elif ev_kind == "cortex.spoken_sentence":
+            sentence_txt = str(item.get("sentence") or "").strip()
+            if sentence_txt:
+                yield _next_ev(
+                    "spoken.sentence",
+                    {
+                        "sentence": sentence_txt,
+                        "index": int(item.get("index") or 0),
+                        "speech_mode": str(item.get("speech_mode") or "brief"),
+                    },
                     turn=int(item.get("turn") or 2),
                 )
         elif ev_kind == "cortex.answer_done":
@@ -3251,6 +3265,51 @@ async def _stream_cortex_run(
     eff_degraded = bool(overall_degraded or res.degraded)
     eff_degraded_reason = overall_degraded_reason or res.degraded_reason
     all_steps = [*pre_trace, *res.steps]
+    if host_context.pending_proposal is not None:
+        prop_pids = list(host_context.pending_proposal.get("project_ids") or [])
+        if not prop_pids and host_context.operational_project_id:
+            prop_pids = [host_context.operational_project_id.lower()]
+        all_steps.append(
+            {
+                "kind": "operational_proposal",
+                "status": "pending",
+                "proposal_id": host_context.pending_proposal.get("proposal_id"),
+                "expires_at": host_context.pending_proposal.get("expires_at"),
+                "summary": host_context.pending_proposal.get("summary"),
+                "writes": list(host_context.pending_proposal.get("writes") or []),
+                "preflight": list(host_context.pending_proposal.get("preflight") or []),
+                "project_ids": prop_pids,
+                "operational_scope": host_context.pending_proposal.get("operational_scope") or "project",
+            }
+        )
+    if host_context.committed_writes:
+        commit_pids = sorted(
+            {
+                str(pid).strip().lower()
+                for cw in host_context.committed_writes
+                for pid in (cw.get("project_ids") or [])
+                if isinstance(pid, str) and pid.strip()
+            }
+        )
+        if not commit_pids and host_context.operational_project_id:
+            commit_pids = [host_context.operational_project_id.lower()]
+        commit_scope = (
+            "actor_personal"
+            if not commit_pids
+            and all(
+                cw.get("operational_scope") == "actor_personal"
+                for cw in host_context.committed_writes
+            )
+            else "project"
+        )
+        all_steps.append(
+            {
+                "kind": "operational_write_receipt",
+                "writes": list(host_context.committed_writes),
+                "project_ids": commit_pids,
+                "operational_scope": commit_scope,
+            }
+        )
     session_step = _build_session_audit_step(
         plan_audit_trace,
         used_session_citations=used_session_citations if res.answer_status == "answered" else None,
@@ -3313,6 +3372,9 @@ async def _stream_cortex_run(
         "degraded": eff_degraded,
         "degraded_reason": eff_degraded_reason,
     }
+    if channel_profile == "meeting_voice":
+        completed_payload["spoken_script"] = res.spoken_script
+        completed_payload["speech_mode"] = res.speech_mode
     if sse_usage is not None:
         completed_payload["usage"] = sse_usage
     yield _next_ev(
@@ -5868,6 +5930,16 @@ async def generate_stream(
                         "degraded": overall_degraded,
                         "degraded_reason": overall_degraded_reason,
                     }
+                    if channel_prof == "meeting_voice":
+                        from sag_api.cortex.reasoner import clean_spoken_text_for_tts
+
+                        non_cortex_speech_mode = getattr(plan, "speech_mode", "brief") or "brief"
+                        output_payload["speech_mode"] = non_cortex_speech_mode
+                        output_payload["spoken_script"] = (
+                            ""
+                            if non_cortex_speech_mode == "visual_only"
+                            else clean_spoken_text_for_tts(canonical_answer)
+                        )
                     terminal = True
                 elif event.type in (EventType.RUN_FAILED, EventType.RUN_CANCELLED):
                     if host_context.operational_degraded:

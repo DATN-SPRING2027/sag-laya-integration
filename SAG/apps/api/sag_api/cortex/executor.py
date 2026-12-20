@@ -96,7 +96,11 @@ class ProbeExecutor:
         semantic_sem = asyncio.Semaphore(min(3, max(1, self.governor.budget.max_parallel_probes)))
 
         while pending:
-            if self.governor.is_budget_exhausted(reserve_for_synthesis_s=1.5):
+            has_unfetched_round1 = (
+                not any(it.namespace != "session" for it in self.ledger.items)
+                and any(p.round_index <= 1 for p in pending.values())
+            )
+            if not has_unfetched_round1 and self.governor.is_budget_exhausted(reserve_for_synthesis_s=1.5):
                 for leftover in pending.values():
                     leftover.status = ProbeStatus.SKIPPED
                     leftover.error = "budget_exhausted"
@@ -148,7 +152,7 @@ class ProbeExecutor:
                                 )
                         else:
                             if probe.kind == ProbeKind.DELEGATE_REACT:
-                                timeout_s = min(35.0, max(18.0, self.governor.remaining_seconds() - 3.0))
+                                timeout_s = min(35.0, max(25.0, self.governor.remaining_seconds() - 2.0))
                             else:
                                 timeout_s = self.governor.per_probe_timeout_seconds()
                             res = await asyncio.wait_for(

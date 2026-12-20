@@ -82,6 +82,9 @@ def _detect_deterministic_gaps_for_slot(
     if slot.plane == Plane.OPS:
         has_ops = any(it.namespace == "ops" for it in items)
         if not has_ops:
+            # Session chat/voice context [S#] must NEVER satisfy a live operational slot
+            slot.coverage = 0.0
+            slot.status = SlotStatus.OPEN
             gaps.append(Gap(slot_id=slot.id, type=GapType.OPS_MISSING, detail="No operational record fetched"))
         return gaps
 

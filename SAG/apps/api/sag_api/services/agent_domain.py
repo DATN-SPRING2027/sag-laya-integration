@@ -1370,6 +1370,9 @@ class AskPlan:
     router_token_summary: dict[str, Any] | None = None
     session_citations: list[dict[str, Any]] = field(default_factory=list)
     channel_profile: str | None = None
+    speech_mode: str = "brief"
+    needs_clarification: bool = False
+    active_screen_sharer: str | None = None
     meeting_title: str | None = None
     meeting_participants: list[str] = field(default_factory=list)
     pending_proposal: dict[str, Any] | None = None

@@ -297,6 +297,9 @@ class CognitiveState(BaseModel):
 
     run_id: str = ""
     channel_profile: str = "chat"
+    speech_mode: str = "brief"
+    needs_clarification: bool = False
+    spoken_script: str = ""
     phase: CortexPhase = CortexPhase.FRAMING
     frame: QuestionFrame
     knowledge_map: KnowledgeMap = Field(default_factory=KnowledgeMap)

@@ -74,6 +74,8 @@ class CortexResult:
     degraded_reason: str | None
     steps: list[dict[str, Any]] = field(default_factory=list)
     streamed_live: bool = False
+    spoken_script: str = ""
+    speech_mode: str = "brief"
 
 
 def _qualifies_for_fast_path(
@@ -165,6 +167,8 @@ class CortexController:
         user_scoped_source_ids: Sequence[str] = (),
         user_name: str | None = None,
         channel_profile: str | None = None,
+        speech_mode: str = "brief",
+        needs_clarification: bool = False,
         operational_available: bool = False,
         web_enabled: bool = False,
         thinking_budget: int = 0,
@@ -200,7 +204,7 @@ class CortexController:
                 )
             )
         )
-        run_probe0 = has_sources and not looks_pure_ops
+        run_probe0 = has_sources and not looks_pure_ops and not needs_clarification
 
         t_frame = time.perf_counter()
         frame_coro = build_question_frame(
@@ -315,6 +319,8 @@ class CortexController:
         state = CognitiveState(
             run_id=run_id or uuid4().hex,
             channel_profile=eff_channel,
+            speech_mode=(speech_mode or "brief").strip().lower() or "brief",
+            needs_clarification=bool(needs_clarification),
             phase=CortexPhase.FRAMING,
             frame=frame,
             budget=governor.budget,
@@ -586,7 +592,15 @@ class CortexController:
             use_llm_assess=False,
         )
 
-        if infra_search_unavailable:
+        if needs_clarification:
+            state.phase = CortexPhase.FAST_PATH
+            state.used_fast_path = True
+            state.record_trace(
+                CortexPhase.FAST_PATH,
+                "clarification_direct_turn",
+                details={"needs_clarification": True},
+            )
+        elif infra_search_unavailable:
             _record_thought(
                 "replan_error",
                 build_assessment_thought(
@@ -830,11 +844,19 @@ class CortexController:
             s.sag_source_config_id: {"id": s.id, "name": s.name}
             for s in self.host_context.sources
         }
-        if not ledger.items:
+        has_pending_proposal = self.host_context.pending_proposal is not None
+        if not ledger.items and not state.needs_clarification and not has_pending_proposal:
+            from sag_api.cortex.reasoner import clean_spoken_text_for_tts
+
             state.phase = CortexPhase.PARTIAL_DONE
             state.answer_status = "no_answer"
             state.no_answer_reason = "empty_evidence"
             state.answer_markdown = empty_response
+            state.spoken_script = (
+                ""
+                if eff_channel != "meeting_voice" or state.speech_mode == "visual_only"
+                else clean_spoken_text_for_tts(empty_response)
+            )
             state.verification_meta = {
                 "status": "rejected",
                 "verified": False,
@@ -856,6 +878,8 @@ class CortexController:
                 degraded=state.budget.degraded,
                 degraded_reason=state.budget.degraded_reasons[0] if state.budget.degraded_reasons else None,
                 steps=steps,
+                spoken_script=state.spoken_script,
+                speech_mode=state.speech_mode,
             )
 
         verdict = None
@@ -869,6 +893,17 @@ class CortexController:
             def _emit_token(tok: str) -> None:
                 self._emit({"event": "cortex.delta", "delta": tok, "turn": answer_turn})
 
+            def _emit_spoken_sentence(sentence: str, idx: int) -> None:
+                self._emit(
+                    {
+                        "event": "cortex.spoken_sentence",
+                        "sentence": sentence,
+                        "index": idx,
+                        "speech_mode": state.speech_mode,
+                        "turn": answer_turn,
+                    }
+                )
+
             if allow_live_stream:
                 self._emit({"event": "cortex.answer_start", "turn": answer_turn})
 
@@ -880,6 +915,11 @@ class CortexController:
                 user_name=user_name,
                 thinking_budget=thinking_budget,
                 on_token_delta=_emit_token if allow_live_stream else None,
+                on_spoken_sentence=_emit_spoken_sentence
+                if (allow_live_stream and eff_channel == "meeting_voice")
+                else None,
+                operational_evidence=self.host_context.operational_evidence,
+                pending_proposal=self.host_context.pending_proposal,
             )
             streamed_live = streamed_live or did_stream
             reason_ms = round((time.perf_counter() - t_reason) * 1000)
@@ -893,6 +933,7 @@ class CortexController:
                 operational_evidence=self.host_context.operational_evidence,
                 session_citations=session_citations,
                 empty_response=empty_response,
+                pending_proposal=self.host_context.pending_proposal,
             )
             # If verification rejected claims AND budget permits 1 more pivot, loop back to Pivot!
             if (
@@ -998,6 +1039,12 @@ class CortexController:
             max((int(c["n"]) for c in citations if isinstance(c.get("n"), int)), default=0),
         )
         trace_export = export_investigation_trace(state, ledger)
+        if eff_channel == "meeting_voice" and verdict.answer_status == "no_answer":
+            from sag_api.cortex.reasoner import _format_voice_answer
+
+            state.spoken_script = (
+                "" if state.speech_mode == "visual_only" else _format_voice_answer(verdict.answer, speech_mode=state.speech_mode)
+            )
         return CortexResult(
             answer=verdict.answer,
             answer_status=verdict.answer_status,
@@ -1013,6 +1060,8 @@ class CortexController:
             degraded_reason=state.budget.degraded_reasons[0] if state.budget.degraded_reasons else None,
             steps=steps,
             streamed_live=streamed_live,
+            spoken_script=state.spoken_script,
+            speech_mode=state.speech_mode,
         )
 
     async def _run_initial_probe_safe(
