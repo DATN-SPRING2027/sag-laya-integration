@@ -6,10 +6,12 @@ from sag_api.core.errors import NotFoundError
 from sag_api.tools.base import Tool
 from sag_api.tools.builtin import (
     ExpandEvidenceTool,
+    FindExactTool,
     GetEntityTool,
     GetTimeTool,
     ListDocumentsTool,
     OpenWebPageTool,
+    OutlineDocumentTool,
     ReadSectionTool,
     SearchContextTool,
     WebSearchTool,
@@ -52,6 +54,8 @@ registry.register(ExpandEvidenceTool())
 registry.register(ReadSectionTool())
 registry.register(ListDocumentsTool())
 registry.register(GetEntityTool())
+registry.register(FindExactTool())
+registry.register(OutlineDocumentTool())
 registry.register(GetTimeTool())
 registry.register(WebSearchTool())
 registry.register(OpenWebPageTool())

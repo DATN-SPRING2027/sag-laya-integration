@@ -66,6 +66,8 @@ class StreamingStructuredLLMClient(StructuredLLMClient, Protocol):
         messages: list[Message],
         *,
         response_format: dict[str, Any] | None = None,
+        enable_thinking: bool | None = None,
+        thinking_budget: int | None = None,
     ) -> AsyncIterator[str]: ...
 
 
@@ -702,10 +704,18 @@ class LLMClient:
         messages: list[Message],
         *,
         response_format: dict[str, Any] | None = None,
+        enable_thinking: bool | None = None,
+        thinking_budget: int | None = None,
     ) -> AsyncIterator[str]:
         """Stream plain text completion deltas without the Agent/tool protocol."""
 
         self._ensure_configured()
+        thinking_override: tuple[bool, int | None] | None = None
+        if enable_thinking is not None:
+            thinking_override = (
+                bool(enable_thinking),
+                int(thinking_budget) if thinking_budget is not None else None,
+            )
         stream = None
         latest_raw_usage: Any = None
         collected_parts: list[str] = []
@@ -715,6 +725,7 @@ class LLMClient:
                 messages,
                 stream=True,
                 response_format=response_format,
+                thinking_override=thinking_override,
             )
             async for chunk in stream:
                 raw_usage = _attr(chunk, "usage")

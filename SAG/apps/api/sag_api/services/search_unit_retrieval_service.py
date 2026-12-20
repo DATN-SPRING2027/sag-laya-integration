@@ -575,6 +575,357 @@ async def grep_search_unit_blocks(
         raise ServiceUnavailableError("Canonical literal search is unavailable") from error
 
 
+async def grep_search_unit_sections(
+    session: AsyncSession,
+    sources: list[SearchableSource],
+    pattern: str,
+    *,
+    principal: VerifiedPrincipal,
+    limit: int = 12,
+    document_filters: Sequence[str] = (),
+    max_chars_per_section: int = 2400,
+) -> list[RetrievedSection]:
+    """Literal ACL- and supersession-safe grep hydrated into verified, citable RetrievedSections."""
+    cleaned_pattern = (pattern or "").strip()
+    if not cleaned_pattern or not sources:
+        return []
+    cap = max(1, min(30, int(limit)))
+    raw_blocks = await grep_search_unit_blocks(
+        session,
+        sources,
+        cleaned_pattern,
+        principal=principal,
+        limit=max(cap * 4, 32),
+    )
+    if not raw_blocks:
+        return []
+
+    from sag_api.services.context_expansion_service import _build_section_from_blocks
+
+    source_by_id = {str(s.id): s for s in sources}
+    ver_ids = sorted({str(b.document_version_id) for b in raw_blocks if b.document_version_id})
+    doc_rows = (
+        await session.execute(
+            select(DocumentVersion, Document)
+            .join(Document, Document.id == DocumentVersion.document_id)
+            .where(DocumentVersion.id.in_(ver_ids))
+        )
+    ).all()
+    ver_doc_map: dict[str, tuple[DocumentVersion, Document]] = {
+        str(ver.id): (ver, doc) for ver, doc in doc_rows
+    }
+
+    norm_doc_filters = tuple(
+        unicodedata.normalize("NFC", str(f)).strip().casefold()
+        for f in (document_filters or ())
+        if str(f or "").strip()
+    )
+
+    # Group contiguous/nearby matching blocks per version so table rows or multi-line clauses stay readable.
+    blocks_by_ver: dict[str, list[CanonicalBlock]] = defaultdict(list)
+    for blk in raw_blocks:
+        vid = str(blk.document_version_id)
+        pair = ver_doc_map.get(vid)
+        if pair is None:
+            continue
+        _ver, doc = pair
+        if norm_doc_filters:
+            fname = unicodedata.normalize("NFC", str(doc.filename or "")).casefold()
+            if not any(flt in fname for flt in norm_doc_filters):
+                continue
+        blocks_by_ver[vid].append(blk)
+
+    if not blocks_by_ver:
+        return []
+
+    # Resolve covering SearchUnit ids where available so follow-up expand_evidence works on grep hits.
+    matched_vids = sorted(blocks_by_ver)
+    principal_partitions = sorted(principal.allowed_partition_ids)
+    su_from = aliased(CanonicalBlock)
+    su_to = aliased(CanonicalBlock)
+    su_rows = (
+        await session.execute(
+            select(SearchUnit.id, SearchUnit.document_version_id, su_from.ordinal, su_to.ordinal)
+            .join(su_from, su_from.id == SearchUnit.block_from_id)
+            .join(su_to, su_to.id == SearchUnit.block_to_id)
+            .where(
+                SearchUnit.document_version_id.in_(matched_vids),
+                SearchUnit.security_partition_id.in_(principal_partitions),
+            )
+        )
+    ).all()
+    su_ranges_by_ver: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
+    for su_id, su_vid, lo_ord, hi_ord in su_rows:
+        su_ranges_by_ver[str(su_vid)].append((int(lo_ord), int(hi_ord), str(su_id)))
+
+    sections: list[RetrievedSection] = []
+    for vid in matched_vids:
+        ver, doc = ver_doc_map[vid]
+        source = source_by_id.get(str(doc.source_id or ""))
+        if source is None:
+            continue
+        ordered = sorted(blocks_by_ver[vid], key=lambda b: int(b.ordinal))
+        clusters: list[list[CanonicalBlock]] = []
+        for blk in ordered:
+            if clusters and int(blk.ordinal) - int(clusters[-1][-1].ordinal) <= 2:
+                clusters[-1].append(blk)
+            else:
+                clusters.append([blk])
+
+        ver_su_ranges = su_ranges_by_ver.get(vid, ())
+        for cluster in clusters:
+            lo = int(cluster[0].ordinal)
+            hi = int(cluster[-1].ordinal)
+            covering_su_id: str | None = None
+            for su_lo, su_hi, su_id in ver_su_ranges:
+                if su_lo <= lo and hi <= su_hi:
+                    covering_su_id = su_id
+                    break
+                if su_lo <= hi and lo <= su_hi and covering_su_id is None:
+                    covering_su_id = su_id
+            section, _ = _build_section_from_blocks(
+                cluster,
+                doc=doc,
+                ver=ver,
+                source=source,
+                unit_id=covering_su_id or f"grep:{vid}:{lo}-{hi}",
+                max_chars=max_chars_per_section,
+            )
+            sections.append(
+                section.model_copy(
+                    update={
+                        "score": 1.0,
+                        "rank": len(sections) + 1,
+                        "evidence_role": "EXACT_MATCH",
+                    }
+                )
+            )
+            if len(sections) >= cap:
+                return sections
+    return sections
+
+
+async def query_unit_lineage(
+    session: AsyncSession,
+    sources: list[SearchableSource],
+    *,
+    principal: VerifiedPrincipal,
+    unit_ids: Sequence[str] = (),
+    version_ids: Sequence[str] = (),
+    limit: int = 12,
+) -> tuple[list[dict[str, Any]], list[RetrievedSection]]:
+    """Query ACL-scoped SUPERSEDES / CONTRADICTS edges and hydrate counterpart sections."""
+    clean_unit_ids = sorted({str(u).strip() for u in (unit_ids or ()) if str(u).strip()})
+    clean_version_ids = sorted({str(v).strip() for v in (version_ids or ()) if str(v).strip()})
+    if not sources or (not clean_unit_ids and not clean_version_ids):
+        return [], []
+    if not principal.tenant_id or not principal.allowed_partition_ids:
+        return [], []
+
+    current_versions = await _load_current_ready_versions(
+        session,
+        sources,
+        principal,
+        include_superseded=True,
+    )
+    if not current_versions:
+        return [], []
+
+    allowed_vids = sorted(current_versions)
+    allowed_partitions = sorted(principal.allowed_partition_ids)
+    src_su = aliased(SearchUnit)
+    tgt_su = aliased(SearchUnit)
+    src_b_from = aliased(CanonicalBlock)
+    src_b_to = aliased(CanonicalBlock)
+    tgt_b_from = aliased(CanonicalBlock)
+    tgt_b_to = aliased(CanonicalBlock)
+
+    match_clauses: list[Any] = []
+    if clean_unit_ids:
+        match_clauses.append(KnowledgeGraphEdge.source_unit_id.in_(clean_unit_ids))
+        match_clauses.append(KnowledgeGraphEdge.target_unit_id.in_(clean_unit_ids))
+    if clean_version_ids:
+        match_clauses.append(src_su.document_version_id.in_(clean_version_ids))
+        match_clauses.append(tgt_su.document_version_id.in_(clean_version_ids))
+
+    try:
+        rows = (
+            await session.execute(
+                select(
+                    KnowledgeGraphEdge.id,
+                    KnowledgeGraphEdge.edge_type,
+                    KnowledgeGraphEdge.source_unit_id,
+                    KnowledgeGraphEdge.target_unit_id,
+                    src_su.document_version_id,
+                    src_su.security_partition_id,
+                    src_b_from.ordinal,
+                    src_b_to.ordinal,
+                    tgt_su.document_version_id,
+                    tgt_su.security_partition_id,
+                    tgt_b_from.ordinal,
+                    tgt_b_to.ordinal,
+                )
+                .join(src_su, src_su.id == KnowledgeGraphEdge.source_unit_id)
+                .join(tgt_su, tgt_su.id == KnowledgeGraphEdge.target_unit_id)
+                .join(src_b_from, src_b_from.id == src_su.block_from_id)
+                .join(src_b_to, src_b_to.id == src_su.block_to_id)
+                .join(tgt_b_from, tgt_b_from.id == tgt_su.block_from_id)
+                .join(tgt_b_to, tgt_b_to.id == tgt_su.block_to_id)
+                .where(
+                    KnowledgeGraphEdge.edge_type.in_(("SUPERSEDES", "CONTRADICTS")),
+                    src_su.document_version_id.in_(allowed_vids),
+                    tgt_su.document_version_id.in_(allowed_vids),
+                    src_su.security_partition_id.in_(allowed_partitions),
+                    tgt_su.security_partition_id.in_(allowed_partitions),
+                    or_(*match_clauses),
+                )
+                .limit(max(1, min(40, int(limit) * 2)))
+            )
+        ).all()
+    except SQLAlchemyError as error:
+        log.warning("lineage query unavailable error_type=%s", type(error).__name__)
+        raise ServiceUnavailableError("Knowledge lineage query is unavailable") from error
+
+    if not rows:
+        return [], []
+
+    from sag_api.services.context_expansion_service import _build_section_from_blocks
+
+    source_by_id = {str(s.id): s for s in sources}
+    involved_vids = sorted({str(r[4]) for r in rows} | {str(r[8]) for r in rows})
+    ver_doc_rows = (
+        await session.execute(
+            select(DocumentVersion, Document)
+            .join(Document, Document.id == DocumentVersion.document_id)
+            .where(DocumentVersion.id.in_(involved_vids))
+        )
+    ).all()
+    ver_doc_map: dict[str, tuple[DocumentVersion, Document]] = {
+        str(v.id): (v, d) for v, d in ver_doc_rows
+    }
+
+    edges: list[dict[str, Any]] = []
+    hydrated_sections: list[RetrievedSection] = []
+    seen_counterparts: set[tuple[str, str]] = set()
+    query_unit_set = set(clean_unit_ids)
+    query_ver_set = set(clean_version_ids)
+
+    for (
+        edge_id,
+        edge_type,
+        src_uid,
+        tgt_uid,
+        sv_raw,
+        s_part,
+        s_from_ord,
+        s_to_ord,
+        tv_raw,
+        t_part,
+        t_from_ord,
+        t_to_ord,
+    ) in rows:
+        sv_id, tv_id = str(sv_raw), str(tv_raw)
+        if (
+            sv_id not in current_versions
+            or tv_id not in current_versions
+            or current_versions[sv_id].partition_id != str(s_part)
+            or current_versions[tv_id].partition_id != str(t_part)
+            or current_versions[sv_id].tenant_id != current_versions[tv_id].tenant_id
+            or current_versions[sv_id].project_id != current_versions[tv_id].project_id
+        ):
+            continue
+        src_pair = ver_doc_map.get(sv_id)
+        tgt_pair = ver_doc_map.get(tv_id)
+        if src_pair is None or tgt_pair is None:
+            continue
+        e_type = str(edge_type)
+        edges.append(
+            {
+                "edge_id": str(edge_id),
+                "edge_type": e_type,
+                "source_unit_id": str(src_uid),
+                "target_unit_id": str(tgt_uid),
+                "source_version_id": sv_id,
+                "target_version_id": tv_id,
+                "source_document": str(src_pair[1].filename),
+                "target_document": str(tgt_pair[1].filename),
+            }
+        )
+
+        # Prioritize non-seed counterparts first so caller gets the superseding/conflicting peer.
+        endpoints = [
+            (
+                str(src_uid),
+                sv_id,
+                min(int(s_from_ord), int(s_to_ord)),
+                max(int(s_from_ord), int(s_to_ord)),
+                "AUTHORITY_OVERRIDE" if e_type == "SUPERSEDES" else "LINEAGE_SUPERSEDED",
+                False,
+                "ACTIVE_CONFLICT" if e_type == "CONTRADICTS" else None,
+            ),
+            (
+                str(tgt_uid),
+                tv_id,
+                min(int(t_from_ord), int(t_to_ord)),
+                max(int(t_from_ord), int(t_to_ord)),
+                "LINEAGE_SUPERSEDED",
+                e_type == "SUPERSEDES",
+                "SUPERSEDED_BY_UNIT" if e_type == "SUPERSEDES" else "ACTIVE_CONFLICT",
+            ),
+        ]
+        endpoints.sort(
+            key=lambda ep: (
+                ep[0] in query_unit_set or (bool(query_ver_set) and ep[1] in query_ver_set)
+            )
+        )
+        for ep_uid, ep_vid, lo, hi, ep_role, ep_superseded, ep_conflict in endpoints:
+            key = (ep_vid, ep_uid)
+            if key in seen_counterparts or len(hydrated_sections) >= max(1, int(limit)):
+                continue
+            seen_counterparts.add(key)
+            ver, doc = ver_doc_map[ep_vid]
+            source = source_by_id.get(str(doc.source_id or ""))
+            if source is None:
+                continue
+            blks = list(
+                (
+                    await session.scalars(
+                        select(CanonicalBlock)
+                        .where(
+                            CanonicalBlock.document_version_id == ep_vid,
+                            CanonicalBlock.ordinal >= lo,
+                            CanonicalBlock.ordinal <= hi,
+                        )
+                        .order_by(CanonicalBlock.ordinal.asc())
+                    )
+                ).all()
+            )
+            if not blks:
+                continue
+            sec, _ = _build_section_from_blocks(
+                blks,
+                doc=doc,
+                ver=ver,
+                source=source,
+                unit_id=ep_uid,
+            )
+            hydrated_sections.append(
+                sec.model_copy(
+                    update={
+                        "score": 0.95 if ep_role == "AUTHORITY_OVERRIDE" else 0.85,
+                        "rank": len(hydrated_sections) + 1,
+                        "is_superseded": bool(ep_superseded),
+                        "conflict_status": ep_conflict,
+                        "evidence_role": ep_role,
+                        "propagation_trace": (
+                            f"{e_type}: {src_pair[1].filename} -> {tgt_pair[1].filename}",
+                        ),
+                    }
+                )
+            )
+    return edges, hydrated_sections
+
+
 async def _load_current_ready_versions_checked(
     session: AsyncSession,
     sources: list[SearchableSource],
