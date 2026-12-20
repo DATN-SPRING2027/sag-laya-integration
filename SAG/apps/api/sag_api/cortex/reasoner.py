@@ -14,6 +14,7 @@ updated_at is NEVER consulted.
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -63,8 +64,244 @@ _SEMVER_RE = re.compile(
 )
 _NUMBERED_OR_BULLET_LINE_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
 _INLINE_CITE_REF_RE = re.compile(r"\[(\d+|[RS]\d+)\]", re.IGNORECASE)
+_SPOKEN_CITE_STRIP_RE = re.compile(r"\[\s*(?:[RS]?\d+(?:\s*[,;、]\s*[RS]?\d+)*)\s*\](?!\()", re.IGNORECASE)
+_SPOKEN_SENTENCE_SPLIT_RE = re.compile(r"(?<!\b[A-ZĐ])(?<!\d)([.!?…]+)(?!\d)\s+")
+_SPOKEN_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _THINK_OPEN_TAG = "<think>"
 _THINK_CLOSE_TAG = "</think>"
+_SPOKEN_OPEN = "<spoken>"
+_SPOKEN_CLOSE = "</spoken>"
+_VISUAL_OPEN = "<visual>"
+_VISUAL_CLOSE = "</visual>"
+
+
+def clean_spoken_text_for_tts(raw: str) -> str:
+    """Strip citations/markdown/table-separators/XML artifacts from <spoken> text while preserving Vietnamese prose."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    text = re.sub(r"</?(?:spoken|visual|think)>", " ", text, flags=re.IGNORECASE)
+    # Remove Markdown table separator sequences like |:---|:---:|---|
+    text = re.sub(r"(?:^|\s)\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?", " ", text)
+    text = re.sub(r":?-{3,}:?", " ", text)
+    text = _SPOKEN_CITE_STRIP_RE.sub("", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"[*_`~#>|]+", " ", text)
+    text = re.sub(r"\s+([.,!?;:])", r"\1", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+class DualChannelStreamParser:
+    """Single-pass incremental parser splitting <spoken>...</spoken> and <visual>...</visual>.
+
+    - Emits complete spoken sentences via ``on_spoken_sentence(sentence, idx)`` as soon as
+      each sentence completes inside ``<spoken>`` — BEFORE ``<visual>`` even finishes!
+    - Emits visual Markdown tokens live via ``on_visual_delta(tok)``.
+    - Falls back cleanly to plain prose when an LLM omits XML tags (never drops text).
+    """
+
+    def __init__(
+        self,
+        *,
+        speech_mode: str = "brief",
+        on_spoken_sentence: Callable[[str, int], Any] | None = None,
+        on_visual_delta: Callable[[str], Any] | None = None,
+    ) -> None:
+        self.speech_mode = (speech_mode or "brief").strip().lower()
+        self._on_spoken_sentence = on_spoken_sentence
+        self._on_visual_delta = on_visual_delta
+        self._think_filter = _StreamingThinkTagFilter()
+        self._mode: str = "init"  # init | spoken | between | visual | plain
+        self._buf: str = ""
+        self._spoken_pending: str = ""
+        self._spoken_sentences: list[str] = []
+        self._visual_parts: list[str] = []
+        self.used_dual_tags: bool = False
+
+    def _emit_spoken_sentence(self, raw_sentence: str) -> None:
+        if self.speech_mode == "visual_only":
+            return
+        cleaned = clean_spoken_text_for_tts(raw_sentence)
+        if not cleaned or len(cleaned) < 2:
+            return
+        idx = len(self._spoken_sentences)
+        self._spoken_sentences.append(cleaned)
+        if self._on_spoken_sentence is not None:
+            self._on_spoken_sentence(cleaned, idx)
+
+    def _drain_spoken_sentences(self, *, flush_all: bool = False) -> None:
+        while self._spoken_pending:
+            m = _SPOKEN_SENTENCE_SPLIT_RE.search(self._spoken_pending)
+            if not m:
+                break
+            end = m.end(1)
+            candidate = self._spoken_pending[:end].strip()
+            self._spoken_pending = self._spoken_pending[m.end() :]
+            if candidate:
+                self._emit_spoken_sentence(candidate)
+        if flush_all and self._spoken_pending.strip():
+            rem = self._spoken_pending.strip()
+            self._spoken_pending = ""
+            self._emit_spoken_sentence(rem)
+
+    def _emit_visual(self, text: str) -> None:
+        if not text:
+            return
+        self._visual_parts.append(text)
+        if self._on_visual_delta is not None:
+            self._on_visual_delta(text)
+
+    @staticmethod
+    def _partial_tag_hold(low_buf: str, target_tag: str) -> int:
+        for k in range(min(len(target_tag) - 1, len(low_buf)), 0, -1):
+            if low_buf.endswith(target_tag[:k]):
+                return k
+        return 0
+
+    def feed(self, raw_token: str) -> None:
+        clean = self._think_filter.feed(raw_token)
+        if not clean:
+            return
+        self._buf += clean
+        self._process_buf(eof=False)
+
+    def finish(self) -> tuple[str, str]:
+        tail = self._think_filter.flush()
+        if tail:
+            self._buf += tail
+        self._process_buf(eof=True)
+        self._drain_spoken_sentences(flush_all=True)
+        spoken_script = "" if self.speech_mode == "visual_only" else " ".join(self._spoken_sentences).strip()
+        visual_markdown = "".join(self._visual_parts).strip()
+        return spoken_script, visual_markdown
+
+    def _process_buf(self, *, eof: bool) -> None:
+        while self._buf:
+            low = self._buf.lower()
+            if self._mode == "init":
+                stripped = self._buf.lstrip()
+                if not stripped:
+                    if eof:
+                        self._buf = ""
+                    return
+                low_s = stripped.lower()
+                if low_s.startswith(_SPOKEN_OPEN):
+                    self.used_dual_tags = True
+                    self._buf = stripped[len(_SPOKEN_OPEN) :]
+                    self._mode = "spoken"
+                    continue
+                if low_s.startswith(_VISUAL_OPEN):
+                    self.used_dual_tags = True
+                    self._buf = stripped[len(_VISUAL_OPEN) :]
+                    self._mode = "visual"
+                    continue
+                if not eof and (
+                    _SPOKEN_OPEN.startswith(low_s) or _VISUAL_OPEN.startswith(low_s)
+                ):
+                    return
+                # LLM did not start with <spoken>/<visual> -> check if <spoken> appears shortly
+                sp_idx = low.find(_SPOKEN_OPEN)
+                if sp_idx != -1:
+                    self.used_dual_tags = True
+                    self._buf = self._buf[sp_idx + len(_SPOKEN_OPEN) :]
+                    self._mode = "spoken"
+                    continue
+                if not eof and len(stripped) < 16:
+                    return
+                self._mode = "plain"
+                continue
+
+            if self._mode == "spoken":
+                close_idx = low.find(_SPOKEN_CLOSE)
+                if close_idx != -1:
+                    self._spoken_pending += self._buf[:close_idx]
+                    self._drain_spoken_sentences(flush_all=True)
+                    self._buf = self._buf[close_idx + len(_SPOKEN_CLOSE) :]
+                    self._mode = "between"
+                    continue
+                hold = 0 if eof else self._partial_tag_hold(low, _SPOKEN_CLOSE)
+                emit_end = len(self._buf) - hold
+                if emit_end > 0:
+                    self._spoken_pending += self._buf[:emit_end]
+                    self._buf = self._buf[emit_end:]
+                    self._drain_spoken_sentences(flush_all=eof)
+                return
+
+            if self._mode == "between":
+                vis_idx = low.find(_VISUAL_OPEN)
+                if vis_idx != -1:
+                    self._buf = self._buf[vis_idx + len(_VISUAL_OPEN) :]
+                    self._mode = "visual"
+                    continue
+                if eof:
+                    rem = self._buf.strip()
+                    self._buf = ""
+                    if rem:
+                        self._emit_visual(rem)
+                    return
+                # Wait briefly for <visual> tag after </spoken>
+                stripped = self._buf.lstrip()
+                if not stripped:
+                    return
+                low_s = stripped.lower()
+                if _VISUAL_OPEN.startswith(low_s):
+                    self._buf = stripped
+                    return
+                # Non-tag content directly after </spoken> -> treat as visual markdown
+                self._mode = "visual"
+                continue
+
+            if self._mode == "visual":
+                close_idx = low.find(_VISUAL_CLOSE)
+                if close_idx != -1:
+                    self._emit_visual(self._buf[:close_idx])
+                    self._buf = self._buf[close_idx + len(_VISUAL_CLOSE) :]
+                    # Ignore anything trailing after </visual>
+                    self._buf = ""
+                    return
+                hold = 0 if eof else self._partial_tag_hold(low, _VISUAL_CLOSE)
+                emit_end = len(self._buf) - hold
+                if emit_end > 0:
+                    self._emit_visual(self._buf[:emit_end])
+                    self._buf = self._buf[emit_end:]
+                return
+
+            if self._mode == "plain":
+                self._emit_visual(self._buf)
+                self._buf = ""
+                return
+
+
+def verify_spoken_sentence_safety(
+    sentence: str,
+    *,
+    operational_evidence: Mapping[str, Mapping[str, Any]] | None = None,
+    allow_cjk: bool = False,
+) -> bool:
+    """Wave 3.5 <2ms voice grounding gate before streaming a spoken sentence into TTS."""
+    clean = clean_spoken_text_for_tts(sentence)
+    if not clean:
+        return False
+    if not allow_cjk and _SPOKEN_CJK_RE.search(clean):
+        return False
+    if operational_evidence:
+        op_map = {
+            str(k): str(v.get("summary") or "")
+            for k, v in operational_evidence.items()
+            if str(k).strip()
+        }
+        if op_map:
+            refs_tag = ", ".join(sorted(op_map.keys()))
+            ok, mismatches = verify_operational_numeric_claims(
+                answer=f"{clean} [{refs_tag}]",
+                operational_evidence_by_ref=op_map,
+                check_all_sentences=True,
+            )
+            if not ok:
+                log.warning("Wave 3.5 voice gate held spoken sentence with unverified numbers: %s", mismatches[:2])
+                return False
+    return True
 
 
 class _StreamingThinkTagFilter:
@@ -441,25 +678,80 @@ class _ReasonComposePayload(BaseModel):
     unanswered_slots: list[str] = Field(default_factory=list)
 
 
-def _format_voice_answer(text: str) -> str:
-    """Keep meeting_voice output concise (<= 2 spoken sentences, no numbered/bulleted lists)."""
+def _format_voice_answer(text: str, *, speech_mode: str = "brief") -> str:
+    """Fallback spoken-brief extractor when an LLM omits <spoken>...</spoken> tags."""
+    if speech_mode == "visual_only":
+        return ""
     kept_lines: list[str] = []
     for line in (text or "").splitlines():
         stripped = line.strip()
-        if not stripped or _NUMBERED_OR_BULLET_LINE_RE.match(stripped):
+        if (
+            not stripped
+            or _NUMBERED_OR_BULLET_LINE_RE.match(stripped)
+            or stripped.startswith("|")
+            or stripped.startswith("#")
+            or re.fullmatch(r"[\s|:-]+", stripped)
+        ):
             continue
         kept_lines.append(stripped)
-    merged = " ".join(kept_lines).strip() or " ".join((text or "").split()).strip()
-    # Split into at most 2 sentences
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", merged) if s.strip()]
-    return " ".join(sentences[:2]) if sentences else merged
+    merged = " ".join(kept_lines).strip()
+    if not merged:
+        # Strip pure Markdown table separator lines before fallback join
+        non_sep = [
+            ln.strip()
+            for ln in (text or "").splitlines()
+            if ln.strip() and not re.fullmatch(r"[\s|:-]+", ln.strip()) and not ln.strip().startswith("#")
+        ]
+        merged = " ".join(non_sep).strip()
+    cleaned = clean_spoken_text_for_tts(merged)
+    max_sents = 5 if speech_mode == "deep" else 3
+    max_chars = 680 if speech_mode == "deep" else 380
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", cleaned) if s.strip()]
+    out = " ".join(sentences[:max_sents]) if sentences else cleaned
+    if len(out) > max_chars:
+        cut = out[:max_chars].rsplit(" ", 1)[0].rstrip(" ,;:-")
+        out = (cut + ".") if cut and cut[-1] not in ".!?" else cut
+    return out
 
 
-def _channel_composer_instruction(channel_profile: str) -> str:
+def _channel_composer_instruction(
+    channel_profile: str,
+    *,
+    speech_mode: str = "brief",
+    needs_clarification: bool = False,
+) -> str:
     if channel_profile == "meeting_voice":
+        if speech_mode == "visual_only":
+            spoken_directive = (
+                "Inside <spoken></spoken>: leave COMPLETELY EMPTY because the user requested visual-only output."
+            )
+        elif needs_clarification:
+            spoken_directive = (
+                "Inside <spoken>...</spoken>: the spoken request was ambiguous or partially garbled. "
+                "Ask ONE crisp, polite clarifying question in natural Vietnamese (<= 22 words) without guessing or mutating data. "
+                "Do NOT dump tables or IDs into <spoken>."
+            )
+        elif speech_mode == "deep":
+            spoken_directive = (
+                "Inside <spoken>...</spoken>: deliver a structured spoken briefing of 3 to 5 natural Vietnamese sentences "
+                "(~65-110 words) highlighting key conclusions, trade-offs/risks, and actionable next steps."
+            )
+        else:
+            spoken_directive = (
+                "Inside <spoken>...</spoken>: act as a sharp executive Speech Director. Deliver 1 to 3 concise, natural "
+                "spoken sentences (~25-55 words, 6-12 seconds aloud) focusing on the bottom-line insight, blocker, or decision — "
+                "NEVER read bullet lists, table rows, raw task keys (like DATN-KI8-1), Markdown, URLs, or [1]/[R1] citations aloud, "
+                "and NEVER open with robotic filler like 'Dưới đây là...' or 'Dựa trên tài liệu...'."
+            )
         return (
-            "Channel: MEETING VOICE. Write at most 2 crisp spoken sentences (conclusion first + 1 key supporting detail), "
-            "no bullet lists, no tables, natural tone, with exact [n]/[R#]/[S#] citations."
+            "Channel: MEETING VOICE (DUAL-CHANNEL STREAM).\n"
+            "You MUST output EXACTLY two XML blocks in order:\n"
+            "<spoken>...</spoken>\n"
+            "<visual>...</visual>\n"
+            f"- {spoken_directive}\n"
+            "- Inside <visual>...</visual>: provide the complete, rich Markdown answer (tables, KPI breakdown, exact details) "
+            "with exact [n]/[R#]/[S#] citations after EVERY factual claim, number, date, or rule.\n"
+            "- Every fact or number spoken in <spoken> MUST be 100% consistent with verified evidence in <visual>."
         )
     if channel_profile == "meeting_private_text":
         return (
@@ -480,6 +772,9 @@ async def reason_and_compose(
     user_name: str | None = None,
     thinking_budget: int = 0,
     on_token_delta: Callable[[str], Any] | None = None,
+    on_spoken_sentence: Callable[[str, int], Any] | None = None,
+    operational_evidence: Mapping[str, Mapping[str, Any]] | None = None,
+    pending_proposal: Mapping[str, Any] | None = None,
 ) -> tuple[list[Claim], str, bool]:
     """Combined Claims + Compose operator (I3) guided by deterministic ConflictResolver (R4).
 
@@ -549,15 +844,37 @@ async def reason_and_compose(
     if extra_items:
         extra_lines = [f"[{it.ref}] {it.document_name}: {it.content[:700]}" for it in extra_items[:6]]
         extra_block = "\n\n[Additional Verified Evidence]\n" + "\n\n".join(extra_lines)
+    if pending_proposal:
+        prop_summary = str(pending_proposal.get("summary") or "").strip()
+        prop_writes = pending_proposal.get("writes") or []
+        writes_preview = ", ".join(
+            f"{w.get('name')}({json.dumps(w.get('args') or {}, ensure_ascii=False)[:160]})"
+            for w in prop_writes[:5]
+            if isinstance(w, Mapping)
+        )
+        extra_block += (
+            "\n\n[Staged Operational Proposal Pending Human Confirmation]\n"
+            f"- Proposal ID: {pending_proposal.get('proposal_id')}\n"
+            f"- Summary: {prop_summary}\n"
+            f"- Staged writes: {writes_preview}\n"
+            "INSTRUCTION: Inform the user clearly that the draft proposal is staged and waiting for their "
+            "explicit confirmation (do NOT claim the write has already been executed)."
+        )
 
     addr = f' The user\'s display name is "{user_name}".' if user_name else ""
-    channel_rule = _channel_composer_instruction(state.channel_profile)
+    speech_mode = getattr(state, "speech_mode", "brief") or "brief"
+    needs_clarification = bool(getattr(state, "needs_clarification", False))
+    channel_rule = _channel_composer_instruction(
+        state.channel_profile,
+        speech_mode=speech_mode,
+        needs_clarification=needs_clarification,
+    )
 
-    # ── Live token-by-token streaming path (eliminates burst pop on UI!) ──
+    # ── Live token-by-token streaming path (supports BOTH chat prose AND meeting_voice dual-channel!) ──
     stream_complete_fn = getattr(llm, "stream_complete", None)
+    is_meeting_voice = state.channel_profile == "meeting_voice"
     if (
-        on_token_delta is not None
-        and state.channel_profile != "meeting_voice"
+        (on_token_delta is not None or (is_meeting_voice and on_spoken_sentence is not None))
         and callable(stream_complete_fn)
     ):
         stream_sys = (
@@ -565,10 +882,15 @@ async def reason_and_compose(
             "Answer in the SAME language as the user's Question using ONLY the Verified Evidence below.\n"
             f"{channel_rule}\n"
             "Strict rules:\n"
-            "1. Output clean Markdown prose directly (NO JSON wrapper, NO <think> tags).\n"
-            "2. Attach exact bracketed citations [n] (or [R#] for operational data, [S#] for session memory) "
-            "immediately after EVERY factual claim, number, date, test ID, risk score, or rule.\n"
-            "3. NEVER cite a SUPERSEDED source as active policy; follow [Deterministic Conflict & Lineage Rulings] strictly.\n"
+            + (
+                "1. Output ONLY `<spoken>...</spoken>` followed by `<visual>...</visual>` (NO JSON wrapper, NO <think> tags).\n"
+                if is_meeting_voice
+                else "1. Output clean Markdown prose directly (NO JSON wrapper, NO <think> tags).\n"
+            )
+            + "2. Attach exact bracketed citations [n] (or [R#] for operational data, [S#] for session memory) "
+            "immediately after EVERY factual claim, number, date, test ID, risk score, or rule"
+            + (" inside `<visual>` (NEVER read citations aloud inside `<spoken>`).\n" if is_meeting_voice else ".\n")
+            + "3. NEVER cite a SUPERSEDED source as active policy; follow [Deterministic Conflict & Lineage Rulings] strictly.\n"
             "4. Preserve exact numbers, currency units, counts, test IDs, risk scores, and comparison directions.\n"
             "5. If some slots are answered and another slot has NO evidence in the ledger, answer every verified slot completely "
             "with [n] and add one explicit sentence (WITHOUT [n]) stating that the available documents do not contain information "
@@ -592,22 +914,68 @@ async def reason_and_compose(
             }
         )
         state.budget.llm_calls += 1
-        tag_filter = _StreamingThinkTagFilter()
-        streamed_parts: list[str] = []
         try:
             from sag_api.core.token_usage import token_usage_scope
 
-            with token_usage_scope(component="cortex_stream_compose"):
-                async for raw_tok in stream_complete_fn(stream_msgs, enable_thinking=False):
-                    clean_tok = tag_filter.feed(str(raw_tok or ""))
-                    if clean_tok:
-                        streamed_parts.append(clean_tok)
-                        on_token_delta(clean_tok)
-                tail = tag_filter.flush()
-                if tail:
-                    streamed_parts.append(tail)
-                    on_token_delta(tail)
-            answer_markdown = strip_think_tags("".join(streamed_parts)).strip()
+            if is_meeting_voice:
+                verified_spoken_sentences: list[str] = []
+
+                def _gated_spoken_emit(sent: str, idx: int) -> None:
+                    if not verify_spoken_sentence_safety(
+                        sent,
+                        operational_evidence=operational_evidence,
+                        allow_cjk=False,
+                    ):
+                        return
+                    verified_spoken_sentences.append(sent)
+                    if on_spoken_sentence is not None:
+                        on_spoken_sentence(sent, idx)
+
+                parser = DualChannelStreamParser(
+                    speech_mode=speech_mode,
+                    on_spoken_sentence=_gated_spoken_emit,
+                    on_visual_delta=on_token_delta,
+                )
+                with token_usage_scope(component="cortex_voice_dual_stream"):
+                    async for raw_tok in stream_complete_fn(stream_msgs, enable_thinking=False):
+                        parser.feed(str(raw_tok or ""))
+                parsed_spoken, parsed_visual = parser.finish()
+                answer_markdown = strip_think_tags(parsed_visual).strip()
+                if not answer_markdown and parsed_spoken:
+                    answer_markdown = parsed_spoken
+                if speech_mode == "visual_only":
+                    state.spoken_script = ""
+                elif parser.used_dual_tags:
+                    state.spoken_script = " ".join(verified_spoken_sentences).strip()
+                else:
+                    fallback_spoken = _format_voice_answer(answer_markdown, speech_mode=speech_mode)
+                    if verify_spoken_sentence_safety(
+                        fallback_spoken,
+                        operational_evidence=operational_evidence,
+                        allow_cjk=False,
+                    ):
+                        state.spoken_script = fallback_spoken
+                        if fallback_spoken and on_spoken_sentence is not None:
+                            on_spoken_sentence(fallback_spoken, 0)
+                    else:
+                        state.spoken_script = ""
+            else:
+                tag_filter = _StreamingThinkTagFilter()
+                streamed_parts: list[str] = []
+                with token_usage_scope(component="cortex_stream_compose"):
+                    async for raw_tok in stream_complete_fn(stream_msgs, enable_thinking=False):
+                        clean_tok = tag_filter.feed(str(raw_tok or ""))
+                        if clean_tok:
+                            streamed_parts.append(clean_tok)
+                            if on_token_delta is not None:
+                                on_token_delta(clean_tok)
+                    tail = tag_filter.flush()
+                    if tail:
+                        streamed_parts.append(tail)
+                        if on_token_delta is not None:
+                            on_token_delta(tail)
+                answer_markdown = strip_think_tags("".join(streamed_parts)).strip()
+
             if answer_markdown:
                 claims = _extract_claims_from_streamed_prose(
                     answer_markdown, state, ledger, resolutions
@@ -616,11 +984,13 @@ async def reason_and_compose(
                 state.answer_markdown = answer_markdown
                 state.record_trace(
                     CortexPhase.REASONING,
-                    "reason_compose_stream",
+                    "reason_compose_voice_dual_stream" if is_meeting_voice else "reason_compose_stream",
                     details={
                         "claim_count": len(claims),
                         "resolution_count": len(resolutions),
                         "answer_chars": len(answer_markdown),
+                        "spoken_chars": len(state.spoken_script),
+                        "speech_mode": speech_mode,
                         "streamed_live": True,
                     },
                 )
@@ -766,7 +1136,17 @@ async def reason_and_compose(
             answer_markdown = ""
 
     if state.channel_profile == "meeting_voice" and answer_markdown:
-        answer_markdown = _format_voice_answer(answer_markdown)
+        # Buffered fallback path: parse <spoken>/<visual> tags if present, else synthesize clean spoken brief
+        if "<spoken>" in answer_markdown.lower() or "<visual>" in answer_markdown.lower():
+            fallback_parser = DualChannelStreamParser(speech_mode=speech_mode)
+            fallback_parser.feed(answer_markdown)
+            sp, vis = fallback_parser.finish()
+            state.spoken_script = sp if verify_spoken_sentence_safety(sp, operational_evidence=operational_evidence) else ""
+            answer_markdown = vis or sp or answer_markdown
+        else:
+            sp = _format_voice_answer(answer_markdown, speech_mode=speech_mode)
+            state.spoken_script = sp if verify_spoken_sentence_safety(sp, operational_evidence=operational_evidence) else ""
+            answer_markdown = _format_voice_answer(answer_markdown, speech_mode=speech_mode) if not answer_markdown.strip() else answer_markdown
 
     state.claims = claims
     state.answer_markdown = answer_markdown
@@ -802,6 +1182,7 @@ async def verify_answer(
     operational_evidence: Mapping[str, Mapping[str, Any]] | None = None,
     session_citations: Sequence[Mapping[str, Any]] = (),
     empty_response: str = "",
+    pending_proposal: Mapping[str, Any] | None = None,
 ) -> VerificationOutcome:
     """Phase 7 Verifier: 0ms deterministic gate + operational numeric check + LLM claim repair."""
     answer = (state.answer_markdown or "").strip()
@@ -812,6 +1193,30 @@ async def verify_answer(
             no_answer_reason="empty_evidence",
             partial=False,
             verification_meta={"status": "rejected", "verified": False, "degraded": False, "reason": "empty_answer"},
+            failed_claim_gaps=[],
+        )
+
+    if (
+        (bool(getattr(state, "needs_clarification", False)) and not any(it.namespace != "session" for it in ledger.items))
+        or (pending_proposal is not None and not operational_evidence)
+    ):
+        from sag_api.services.claim_repair_service import _strip_prose_citation_brackets
+
+        clean_direct = _strip_prose_citation_brackets(answer).strip() or answer
+        return VerificationOutcome(
+            answer=clean_direct,
+            answer_status="answered",
+            no_answer_reason=None,
+            partial=False,
+            verification_meta={
+                "status": "clarification_verified"
+                if bool(getattr(state, "needs_clarification", False))
+                else "proposal_verified",
+                "verified": True,
+                "degraded": False,
+                "reason": None,
+                "replaced": False,
+            },
             failed_claim_gaps=[],
         )
 
@@ -961,18 +1366,60 @@ async def verify_answer(
             failed_claim_gaps=[],
         )
 
-    # Full LLM claim audit + surgical repair
+    # Full LLM claim audit + surgical repair (bounded per channel so voice/private never stall >20s)
     state.budget.llm_calls += 1
-    repair_out = await audit_and_repair_grounded_answer(
-        llm,
-        query=state.frame.original_query,
-        answer=answer,
-        evidence_by_n=ev_by_n,
-        evidence_meta_by_n=ev_meta_by_n,
-        session_evidence_by_ref=sess_ev_by_ref,
-        operational_evidence_by_ref=op_ev_by_ref,
-        structured_meta_by_n=struct_meta_by_n,
+    audit_timeout_s = (
+        18.0
+        if state.channel_profile in {"meeting_voice", "meeting_private_text"}
+        else 35.0
     )
+    try:
+        repair_out = await asyncio.wait_for(
+            audit_and_repair_grounded_answer(
+                llm,
+                query=state.frame.original_query,
+                answer=answer,
+                evidence_by_n=ev_by_n,
+                evidence_meta_by_n=ev_meta_by_n,
+                session_evidence_by_ref=sess_ev_by_ref,
+                operational_evidence_by_ref=op_ev_by_ref,
+                structured_meta_by_n=struct_meta_by_n,
+            ),
+            timeout=audit_timeout_s,
+        )
+    except TimeoutError:
+        log.warning("Cortex verify_answer claim audit timed out after %.1fs; degrading gracefully", audit_timeout_s)
+        state.budget.mark_degraded("claim_audit_timeout")
+        # Fall back to deterministic verified status only when valid citations exist; fail closed otherwise
+        if (ev_by_n or op_ev_by_ref or sess_ev_by_ref) and op_nums_ok and not pre_check.invalid_citation_numbers:
+            return VerificationOutcome(
+                answer=answer,
+                answer_status="answered",
+                no_answer_reason=None,
+                partial=False,
+                verification_meta={
+                    "status": "verified_timeout_degraded",
+                    "verified": True,
+                    "degraded": True,
+                    "reason": "claim_audit_timeout",
+                    "replaced": False,
+                },
+                failed_claim_gaps=[],
+            )
+        return VerificationOutcome(
+            answer=empty_response,
+            answer_status="no_answer",
+            no_answer_reason="claim_audit_timeout",
+            partial=False,
+            verification_meta={
+                "status": "rejected",
+                "verified": False,
+                "degraded": True,
+                "reason": "claim_audit_timeout",
+                "replaced": True,
+            },
+            failed_claim_gaps=[],
+        )
     if repair_out.degraded:
         state.budget.mark_degraded(repair_out.degraded_reason or "entailment_verifier_failed")
 

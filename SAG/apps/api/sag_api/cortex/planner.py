@@ -265,7 +265,11 @@ def build_investigation_dag(
             ProbeSpec(
                 id=_new_id("ops"),
                 kind=ProbeKind.DELEGATE_REACT,
-                args={"goal": combined_goal, "max_turns": 2},
+                args={
+                    "goal": combined_goal,
+                    "max_turns": 3 if frame.risk == RiskLevel.WRITE else 2,
+                    "expect_write": frame.risk == RiskLevel.WRITE,
+                },
                 target_slots=[s.id for s in ops_slots],
                 cost_estimate=_PROBE_COSTS[ProbeKind.DELEGATE_REACT],
                 round_index=round_index,

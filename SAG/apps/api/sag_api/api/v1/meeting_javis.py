@@ -37,6 +37,11 @@ from sag_api.core.principal_assertion import (
     require_bff_service_token,
     required_bff_header,
 )
+from sag_api.cortex.meeting_attention import (
+    MeetingAttentionDecision,
+    MeetingAttentionInput,
+    evaluate_meeting_turn,
+)
 from sag_api.generation import LLMClient, build_prompt_preview
 from sag_api.sag import EngineManager
 from sag_api.schemas.meeting_javis import (
@@ -190,6 +195,22 @@ _MEETING_GREETING_RE = re.compile(
     r"ban\s+la\s+ai|who\s+are\s+you|cam\s+on(?:\s+nhe|\s+nha|\s+ban)?|thanks|thank\s+you)[.?!,\s]*$",
     re.IGNORECASE,
 )
+_MEETING_SOCIAL_OR_CAPABILITY_RE = re.compile(
+    r"^(?:(?:xin\s+)?chao|hello|hi|hey|cam\s+on|thanks|thank\s+you|javis\s+oi|jarvis\s+oi|ban\s+oi)"
+    r"[\s,!.:-]*(?:javis|jarvis|ban|tro\s+ly)?[\s,!.:-]*"
+    r"(?:hom\s+nay\s+)?(?:ban|em|javis|jarvis)?\s*"
+    r"(?:la\s+ai|co\s+the\s+lam\s+gi|lam\s+duoc\s+(?:nhung\s+)?gi|giup\s+(?:duoc\s+)?gi|"
+    r"ho\s+tro\s+(?:duoc\s+)?gi|what\s+can\s+you\s+do|how\s+can\s+you\s+help|"
+    r"nhieu\s+nhe|nhieu\s+nha|rat\s+ro|giai\s+thich\s+de\s+hieu|tot\s+qua|hay\s+qua|ok\s+nhe|ok\s+roi)"
+    r".*$",
+    re.IGNORECASE,
+)
+_MEETING_SUBSTANTIVE_WORK_RE = re.compile(
+    r"\b(?:task|tasks|cong\s+viec|dau\s+viec|nhiem\s+vu|tai\s+lieu|document|file|doc|policy|"
+    r"chinh\s+sach|quy\s+dinh|sprint|milestone|deadline|tien\s+do|loi|error|bug|kms|api|"
+    r"du\s+an|project|thanh\s+vien|member|tao\s+|cap\s+nhat|xoa\s+|kiem\s+tra|tom\s+tat|phan\s+tich|liet\s+ke|dem\s+|so\s+sanh)\b",
+    re.IGNORECASE,
+)
 _CJK_OUTPUT_RE = re.compile(r"[\u4e00-\u9fff]")
 
 
@@ -206,6 +227,7 @@ def _fast_meeting_route_decision(
 ) -> dict[str, Any]:
     """Sub-millisecond deterministic meeting router keeping the unified hybrid cognitive plane open."""
     q = " ".join((query or "").strip().split())
+    q_norm = _strip_vietnamese_accents(q)
     base_flags = {
         "needs_retrieval": True,
         "needs_time": False,
@@ -213,7 +235,15 @@ def _fast_meeting_route_decision(
         "is_pure_math_or_transform": False,
         "needs_clarification": False,
     }
-    if len(q) <= 48 and _MEETING_GREETING_RE.match(_strip_vietnamese_accents(q)):
+    is_pure_social_or_cap = (
+        (len(q) <= 48 and bool(_MEETING_GREETING_RE.match(q_norm)))
+        or (
+            len(q) <= 140
+            and bool(_MEETING_SOCIAL_OR_CAPABILITY_RE.match(q_norm))
+            and not _MEETING_SUBSTANTIVE_WORK_RE.search(q_norm)
+        )
+    )
+    if is_pure_social_or_cap:
         return {
             "coarse_intent": "CHAT",
             "question_scope": "general",
@@ -320,7 +350,10 @@ def _build_rolling_session_evidence(
         evidence_items: list[dict[str, Any]] = []
         for idx, item in enumerate(utterances, start=1):
             ref = f"S{idx}"
-            formatted = f"[{item.speaker_name} ({item.speaker_id}) @ {item.ts_ms}ms]: {item.text}"
+            src_tag = "[CHAT] " if getattr(item, "source", "voice") == "chat" else ""
+            ov = getattr(item, "overlapped_with", None) or []
+            ov_tag = f" [overlap:{','.join(ov[:3])}]" if ov else ""
+            formatted = f"{src_tag}[{item.speaker_name} ({item.speaker_id}) @ {item.ts_ms}ms{ov_tag}]: {item.text}"
             digest = hashlib.sha256(formatted.encode("utf-8")).hexdigest()
             evidence_items.append(
                 {
@@ -389,6 +422,30 @@ def _sse(event: str, data: dict[str, Any]) -> dict[str, str]:
 
 
 @router.post(
+    "/evaluate-turn",
+    response_model=MeetingAttentionDecision,
+    summary="Evaluate whether a live meeting utterance addresses Javis (MeetingAttentionBrain)",
+)
+async def evaluate_meeting_javis_turn(
+    body: MeetingAttentionInput,
+    _context: MeetingJavisContext = Depends(require_meeting_javis_context),
+    llm: LLMClient = Depends(get_llm),
+) -> MeetingAttentionDecision:
+    if not llm.configured:
+        return MeetingAttentionDecision(
+            action="HUMAN_TO_HUMAN",
+            confidence=0.0,
+            reason="attention_llm_unconfigured",
+            degraded=True,
+        )
+    return await evaluate_meeting_turn(
+        llm,
+        body,
+        timeout_seconds=float(getattr(settings, "meeting_attention_timeout_seconds", 5.0)),
+    )
+
+
+@router.post(
     "/ask",
     summary="Stream grounded JARVIS voice turn synthesis for an active Continuum meeting",
 )
@@ -422,6 +479,9 @@ async def ask_meeting_javis(
         if body.scope == "PRIVATE" and body.channel_profile != "default"
         else body.channel_profile
     )
+    plan.speech_mode = body.speech_mode
+    plan.needs_clarification = body.needs_clarification
+    plan.active_screen_sharer = (body.active_screen_sharer or "").strip() or None
     plan.meeting_title = (body.meeting_title or "").strip() or None
     plan.meeting_participants = [
         p.strip() for p in (body.participants or []) if isinstance(p, str) and p.strip()

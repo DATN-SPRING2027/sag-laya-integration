@@ -455,6 +455,7 @@ class ProbeAPI:
         operational_ipc: Any = None,
         sandbox_runner: Any = None,
         max_turns: int = 4,
+        expect_write: bool = False,
     ) -> ProbeResult:
         """Delegate narrow operational read/compute/write-proposal tasks to AgentRuntime + ExecuteCodeTool."""
         if self._delegate_react_fn is not None:
@@ -515,6 +516,13 @@ class ProbeAPI:
             if self.ctx.operational_project_id
             else ""
         )
+        write_directive = (
+            " Đây là yêu cầu THAO TÁC GHI (tạo/cập nhật): BẮT BUỘC gọi công cụ ghi tương ứng "
+            "(ví dụ `continuum_create_task` với các tham số đã có, không cần bỏ qua chỉ vì thiếu assignee tùy chọn) "
+            "để hệ thống tạo đề xuất xác nhận (proposal) cho người dùng duyệt."
+            if expect_write
+            else ""
+        )
         messages = [
             {
                 "role": "system",
@@ -525,7 +533,8 @@ class ProbeAPI:
                     "BẮT BUỘC gọi kèm `continuum_list_project_members` để ánh xạ `assigneeId` sang tên đầy đủ `fullName` "
                     "và TỰ TÍNH SẴN bằng Python mọi tổng số, số chưa hoàn thành, phân bổ theo trạng thái/người phụ trách, "
                     "tỷ lệ % (`round(..., 2)`), và danh sách task ưu tiên cao nhất rồi in rõ kết quả có cấu trúc); "
-                    "mọi thao tác ghi phải đi qua `execute_code` để tự động tạo đề xuất xác nhận (proposal). "
+                    "mọi thao tác ghi phải đi qua `execute_code` để tự động tạo đề xuất xác nhận (proposal)."
+                    f"{write_directive} "
                     "Gắn đúng mã `[R#]` cho mỗi số liệu lấy từ kết quả công cụ. Không dùng top-level `return`.\n"
                     f"[Operational tools]\n{sig_lines}"
                 ),
@@ -537,7 +546,7 @@ class ProbeAPI:
             model=llm,
             tools=(_wrap(exec_tool), _wrap(search_tool)),
             initial_tool_choice="required",
-            max_turns=max(1, min(2, int(max_turns))),
+            max_turns=max(1, min(3 if expect_write else 2, int(max_turns))),
             finalize_on_max_turns=False,
         )
         final_output = ""
@@ -547,19 +556,23 @@ class ProbeAPI:
             async for ev in handle:
                 if ev.type == EventType.TOOL_COMPLETED:
                     # Cortex synthesizes the final prose answer from EvidenceLedger, so once
-                    # execute_code has successfully populated new operational records, exit
-                    # immediately instead of burning a throwaway turn-2 prose generation.
+                    # execute_code has satisfied the goal (or staged a proposal for write goals),
+                    # exit immediately instead of burning a throwaway prose turn.
                     ev_name = str(ev.payload.get("name") or "")
                     ev_details = ev.payload.get("details") or {}
                     had_err = bool(
                         isinstance(ev_details, Mapping)
                         and (ev_details.get("error") or ev_details.get("failed"))
                     )
-                    if (
-                        ev_name == "execute_code"
-                        and not had_err
-                        and len(self.ctx.operational_evidence) > before_count
-                    ):
+                    done_early = (
+                        self.ctx.pending_proposal is not None
+                        if expect_write
+                        else (
+                            len(self.ctx.operational_evidence) > before_count
+                            or self.ctx.pending_proposal is not None
+                        )
+                    )
+                    if ev_name == "execute_code" and not had_err and done_early:
                         break
                 elif ev.type == EventType.RUN_COMPLETED:
                     final_output = str(ev.payload.get("output") or "")
@@ -682,6 +695,7 @@ class ProbeAPI:
                 operational_ipc=operational_ipc,
                 sandbox_runner=sandbox_runner,
                 max_turns=int(args.get("max_turns") or 4),
+                expect_write=bool(args.get("expect_write", False)),
             )
         if kind == ProbeKind.KNOWN_CONFLICTS:
             return await self.known_conflicts(project_id=args.get("project_id"))

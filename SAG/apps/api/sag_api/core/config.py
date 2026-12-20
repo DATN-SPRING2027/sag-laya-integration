@@ -292,7 +292,7 @@ class Settings(BaseSettings):
     # ── Cortex v2 Cognitive Architecture (feature-flagged, safe fallback) ──
     cortex_enabled: bool = False
     # Comma-separated channels opted into Cortex: chat, meeting_voice, meeting_private_text, deep_research, *
-    cortex_channels: str = "chat"
+    cortex_channels: str = "chat,meeting_voice,meeting_private_text"
     cortex_extended_tools_enabled: bool = False
     # Optional fast model override for narrow operators (frame, assess); None = reuse llm_model
     cortex_fast_model: str | None = None
@@ -304,6 +304,7 @@ class Settings(BaseSettings):
     cortex_knowledge_map_ttl_seconds: int = Field(default=300, ge=5, le=3600)
     cortex_operator_timeout_seconds: float = Field(default=18.0, ge=1.0, le=120.0)
     cortex_probe_timeout_seconds: float = Field(default=18.0, ge=1.0, le=60.0)
+    meeting_attention_timeout_seconds: float = Field(default=7.5, ge=0.5, le=20.0)
 
     # ── Reranker (SiliconFlow / OpenAI-compatible /rerank inside Cortex) ───
     reranker_enabled: bool = False
