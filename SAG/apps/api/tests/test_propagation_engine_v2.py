@@ -417,17 +417,23 @@ def test_soft_alias_bridges_middle_name_even_without_heading_anchor() -> None:
 @pytest.mark.asyncio
 async def test_get_entity_neighbor_twin_bug_excludes_same_doc_stale_build_and_forbidden_partition() -> None:
     """Twin-bug fix in tools/builtin.py: excludes same-doc edges, stale KnowledgeGraphBuild, and forbidden partitions."""
+    from datetime import timedelta
+
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
     from sag_api.db.base import Base
     from sag_api.db.models import (
+        Document,
+        DocumentVersion,
         KnowledgeGraphBuild,
         KnowledgeUnit,
         KnowledgeUnitEdge,
         ProjectSearchState,
+        Source,
         TreeManifest,
         TypedEntityLink,
     )
+    from sag_api.enums import DocumentStatus
     from sag_api.tools.builtin import _load_cross_doc_entity_neighbors
 
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
@@ -482,6 +488,40 @@ async def test_get_entity_neighbor_twin_bug_excludes_same_doc_stale_build_and_fo
                     ),
                 ]
             )
+            session.add(Source(id="src-1", name="Test KB", sag_source_config_id="cfg-1"))
+            await session.flush()
+            for vid in ("ver-seed", "ver-stale", "ver-secret", "ver-other", "ver-typed"):
+                did = f"doc-{vid}"
+                session.add(
+                    Document(
+                        id=did,
+                        source_id="src-1",
+                        tenant_id="t1",
+                        project_id="proj-1",
+                        filename=f"{vid}.md",
+                        storage_path=f"/tmp/{vid}.md",
+                        status=DocumentStatus.READY,
+                        is_active=True,
+                    )
+                )
+            await session.flush()
+            for vid in ("ver-seed", "ver-stale", "ver-secret", "ver-other", "ver-typed"):
+                session.add(
+                    DocumentVersion(
+                        id=vid,
+                        document_id=f"doc-{vid}",
+                        version_no=1,
+                        file_hash=f"fh-{vid}",
+                        status="READY",
+                        search_status="SEARCH_READY",
+                        search_ready_at=now,
+                        valid_from=now - timedelta(minutes=1),
+                        valid_to=far_future,
+                        authority_tier=1,
+                        knowledge_eligible=True,
+                    )
+                )
+            await session.flush()
             session.add_all(
                 [
                     KnowledgeUnit(

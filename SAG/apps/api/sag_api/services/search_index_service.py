@@ -41,6 +41,7 @@ from sag_api.core.error_taxonomy import ErrorLayer, ErrorStage
 from sag_api.core.errors import ApiError, is_retryable_error
 from sag_api.core.logging import get_logger
 from sag_api.core.sanitizer import sanitize_error_message
+from sag_api.db.base import new_id
 from sag_api.db.models.routing_rag import (
     CanonicalBlock,
     DocumentVersion,
@@ -356,6 +357,7 @@ PAYLOAD_INDEX_FIELDS = [
     ("authority_tier", "integer"),
     ("effective_from_ts", "integer"),
     ("scope_tags", "keyword"),
+    ("knowledge_eligible", "bool"),
 ]
 
 _VERIFIED_CLIENT_COLLECTIONS: WeakKeyDictionary[Any, set[tuple[str, int, str]]] = WeakKeyDictionary()
@@ -1115,6 +1117,8 @@ def build_qdrant_payload(
     effective_from_ts = int(effective_from_utc.timestamp()) if effective_from_utc else None
     authority_tier = getattr(version, "authority_tier", None)
     scope_tags = normalize_scope_tags(getattr(version, "scope_tags_json", None))
+    raw_knowledge_eligible = getattr(version, "knowledge_eligible", None)
+    knowledge_eligible = raw_knowledge_eligible if isinstance(raw_knowledge_eligible, bool) else False
 
     return {
         "_sag_id": unit.id,
@@ -1136,6 +1140,7 @@ def build_qdrant_payload(
         "valid_from_iso": valid_from_iso,
         "valid_to_iso": valid_to_iso,
         "authority_tier": authority_tier,
+        "knowledge_eligible": knowledge_eligible,
         "effective_from": effective_from_iso,
         "effective_from_ts": effective_from_ts,
         "scope_tags": scope_tags,
@@ -1658,6 +1663,7 @@ def build_mutated_version_entries(
         cur_from = _as_utc(v.valid_from)
         cur_to = _as_utc(v.valid_to)
         eff_from = _as_utc(getattr(v, "effective_from", None))
+        raw_eligible = getattr(v, "knowledge_eligible", None)
         entries.append(
             {
                 "version_id": str(v.id),
@@ -1665,6 +1671,7 @@ def build_mutated_version_entries(
                 "valid_to": cur_to,
                 "is_superseded": bool(cur_to is not None and cur_to < _MAX_VALID_TO),
                 "authority_tier": getattr(v, "authority_tier", None),
+                "knowledge_eligible": raw_eligible if isinstance(raw_eligible, bool) else False,
                 "effective_from": eff_from,
                 "scope_tags": normalize_scope_tags(getattr(v, "scope_tags_json", None)),
             }
@@ -1673,7 +1680,7 @@ def build_mutated_version_entries(
 
 
 def _build_temporal_payload_patch(entry: dict[str, Any]) -> dict[str, Any]:
-    """Build the 10-key Qdrant set_payload patch for temporal validity & authority metadata."""
+    """Build the Qdrant set_payload patch for temporal validity, authority & eligibility metadata."""
     valid_from_utc = _as_utc(entry.get("valid_from"))
     valid_to_utc = _as_utc(entry.get("valid_to"))
     effective_from_utc = _as_utc(entry.get("effective_from"))
@@ -1685,7 +1692,7 @@ def _build_temporal_payload_patch(entry: dict[str, Any]) -> dict[str, Any]:
     effective_from_iso = effective_from_utc.isoformat() if effective_from_utc else None
     effective_from_ts = int(effective_from_utc.timestamp()) if effective_from_utc else None
 
-    return {
+    patch: dict[str, Any] = {
         "valid_from": valid_from_iso,
         "valid_to": valid_to_iso,
         "valid_from_ts": valid_from_ts,
@@ -1697,6 +1704,10 @@ def _build_temporal_payload_patch(entry: dict[str, Any]) -> dict[str, Any]:
         "effective_from_ts": effective_from_ts,
         "scope_tags": normalize_scope_tags(entry.get("scope_tags")),
     }
+    if "knowledge_eligible" in entry:
+        raw_eligible = entry.get("knowledge_eligible")
+        patch["knowledge_eligible"] = raw_eligible if isinstance(raw_eligible, bool) else False
+    return patch
 
 
 async def sync_version_temporal_payloads_to_qdrant(
@@ -2350,7 +2361,18 @@ async def run_search_indexing_stage(
         )
         versions_to_sync: list[dict[str, Any]] = []
         if isinstance(temporal_info, dict) and temporal_info.get("mutated_versions"):
-            versions_to_sync = list(temporal_info["mutated_versions"])
+            versions_to_sync = [dict(entry) for entry in temporal_info["mutated_versions"]]
+            for entry in versions_to_sync:
+                if "knowledge_eligible" in entry and isinstance(entry["knowledge_eligible"], bool):
+                    continue
+                vid = str(entry.get("version_id") or "").strip()
+                if vid == str(document_version.id):
+                    raw_el = getattr(document_version, "knowledge_eligible", None)
+                    entry["knowledge_eligible"] = raw_el if isinstance(raw_el, bool) else False
+                elif vid:
+                    ver_row = await session.get(DocumentVersion, vid)
+                    raw_el = getattr(ver_row, "knowledge_eligible", None) if ver_row is not None else None
+                    entry["knowledge_eligible"] = raw_el if isinstance(raw_el, bool) else False
         else:
             versions_to_sync = build_mutated_version_entries([document_version])
             superseded_version_id = (
@@ -2372,6 +2394,7 @@ async def run_search_indexing_stage(
                             "valid_to": _as_utc(document_version.valid_from),
                             "is_superseded": True,
                             "authority_tier": None,
+                            "knowledge_eligible": False,
                             "effective_from": None,
                             "scope_tags": [],
                         }
@@ -2414,7 +2437,7 @@ async def run_search_indexing_stage(
                 from sag_api.enums import JobStatus, JobType
 
                 reconcile_job = Job(
-                    id=str(uuid.uuid4()),
+                    id=new_id(),
                     type=JobType.RECONCILE_SEARCH_INDEX,
                     status=JobStatus.QUEUED,
                     source_id=doc.source_id if doc else None,

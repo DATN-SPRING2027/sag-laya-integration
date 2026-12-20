@@ -121,6 +121,8 @@ async def enqueue_tree_rebuild_for_version(
     *,
     reason: str,
 ) -> Job | None:
+    from sag_api.services.revocation_guard import BLOCKED_VERSION_STATUSES
+
     now = datetime.now(UTC)
     scope = await session.execute(
         select(Document.tenant_id, Document.project_id)
@@ -131,6 +133,8 @@ async def enqueue_tree_rebuild_for_version(
             DocumentVersion.knowledge_status == "DATA_READY",
             DocumentVersion.search_status.in_(("READY", "SEARCH_READY")),
             DocumentVersion.search_ready_at.is_not(None),
+            DocumentVersion.knowledge_eligible.is_(True),
+            DocumentVersion.status.notin_(BLOCKED_VERSION_STATUSES),
             DocumentVersion.valid_from <= now,
             DocumentVersion.valid_to > now,
         )
@@ -181,6 +185,8 @@ async def _search_unit_assignments(
         for version_id, version_units in units_by_version.items()
     }
 
+    from sag_api.services.revocation_guard import BLOCKED_VERSION_STATUSES
+
     block_from = aliased(CanonicalBlock)
     block_to = aliased(CanonicalBlock)
     now = datetime.now(UTC)
@@ -204,6 +210,8 @@ async def _search_unit_assignments(
                 DocumentVersion.knowledge_status == "DATA_READY",
                 DocumentVersion.search_status.in_(("READY", "SEARCH_READY")),
                 DocumentVersion.search_ready_at.is_not(None),
+                DocumentVersion.knowledge_eligible.is_(True),
+                DocumentVersion.status.notin_(BLOCKED_VERSION_STATUSES),
                 DocumentVersion.valid_from <= now,
                 DocumentVersion.valid_to > now,
             )

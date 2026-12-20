@@ -420,11 +420,12 @@
     "sync": "Sync"
   },
   "SourceMcp": {
-    "title": "Mount as MCP",
-    "description": "Connect this source to an MCP host such as Claude Desktop or Cursor and search its content directly with these read-only tools:",
+    "title": "Gắn làm MCP",
+    "description": "Kết nối nguồn dữ liệu này tới Claude Desktop hoặc Cursor qua CodeMode (search_tools + execute_code) để gọi các khả năng tri thức chỉ đọc bên dưới:",
     "http": "HTTP (Streamable HTTP)",
-    "stdio": "stdio (configuration snippet)",
-    "configuration": "Configuration"
+    "stdio": "stdio (đoạn cấu hình)",
+    "configuration": "Cấu hình",
+    "underlyingCapabilities": "Năng lực tri thức bên dưới ({count})"
   },
   "DocumentList": {
     "requeued": "Added back to the processing queue",
@@ -874,14 +875,18 @@
     "scopeDescription": "Includes all sources by default. External clients can still narrow queries by source_id.",
     "allKnowledge": "Entire knowledge base",
     "sourceCount": "{count, plural, one {# source} other {# sources}}",
-    "toolCount": "{count, plural, one {# tool} other {# tools}}",
+    "toolCount": "{count, plural, one {# công cụ} other {# công cụ}}",
+    "codemodeBadge": "CodeMode",
+    "underlyingToolCount": "{count, plural, one {# khả năng tri thức} other {# khả năng tri thức}}",
     "connectionDescription": "Choose a transport supported by your client and copy the complete configuration.",
     "connectionAria": "Knowledge MCP connection type",
     "localCommand": "Local command",
     "mcpConfig": "MCP configuration",
     "tokenNote": "The current access token is included when copied. {note}",
     "availableTools": "Available tools",
-    "toolsDescription": "Read-only knowledge capabilities available to external clients."
+    "toolsDescription": "Các meta-tool CodeMode mở cho máy khách MCP (`search_tools` + `execute_code`).",
+    "underlyingTools": "Năng lực tri thức bên dưới",
+    "underlyingToolsDescription": "Các hàm tri thức SAG chỉ đọc được gọi bên trong `execute_code`."
   },
   "DshService": {
     "title": "DeepSeek Harness",

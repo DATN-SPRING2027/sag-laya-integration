@@ -1148,6 +1148,7 @@ async def _verify_knowledge_inputs(session, candidate, *, candidate_manifest: di
         return  # Existing published snapshots retain their original verification contract.
     from sag_api.db.models import KnowledgeUnit
     from sag_api.services.knowledge_service import knowledge_lock
+    from sag_api.services.revocation_guard import BLOCKED_VERSION_STATUSES
 
     await knowledge_lock(session, "project-input:" + candidate.tenant_id + ":" + candidate.project_id)
     now = datetime.now(UTC)
@@ -1160,6 +1161,8 @@ async def _verify_knowledge_inputs(session, candidate, *, candidate_manifest: di
                Document.tenant_id == candidate.tenant_id, Document.project_id == candidate.project_id,
                DocumentVersion.search_status.in_(("READY", "SEARCH_READY")),
                DocumentVersion.search_ready_at.is_not(None),
+               DocumentVersion.knowledge_eligible.is_(True),
+               DocumentVersion.status.notin_(BLOCKED_VERSION_STATUSES),
                DocumentVersion.valid_from <= now, DocumentVersion.valid_to > now)
         .order_by(KnowledgeUnit.id).with_for_update())).all()
     if [list(row) for row in rows] != expected:

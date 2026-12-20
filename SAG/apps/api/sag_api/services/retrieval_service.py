@@ -9,6 +9,7 @@ import threading
 import time
 import unicodedata
 from collections.abc import AsyncIterator, Sequence
+from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
@@ -1905,15 +1906,233 @@ def _build_search_citations(
     return build_citations(sections, refs)
 
 
+STREAM_PROGRESS_LABELS: dict[str, str] = {
+    "searching_knowledge": "Searching authorized knowledge",
+    "selecting_evidence": "Selecting evidence",
+    "generating_answer": "Generating grounded answer",
+    "verifying_answer": "Verifying answer",
+    "finalizing": "Finalizing response",
+}
+
+
+def finalize_stream_timings(
+    *,
+    retrieval_ms: float = 0.0,
+    first_progress_ms: float | None = None,
+    first_raw_provider_token_ms: float | None = None,
+    first_verified_answer_ms: float | None = None,
+    e2e_ms: float = 0.0,
+    cancellation_ms: float | None = None,
+) -> dict[str, float | None]:
+    """Build canonical separated latency telemetry enforcing strict physical monotonicity.
+
+    Guarantees ``0 <= retrieval_ms <= first_verified_answer_ms <= e2e_ms`` whenever a verified
+    answer delta is emitted, and ``0 <= first_progress_ms <= e2e_ms`` whenever progress is emitted.
+    """
+    ret = max(0.0, round(float(retrieval_ms), 2))
+    e2e = max(ret, round(float(e2e_ms), 2))
+    prog = (
+        None
+        if first_progress_ms is None
+        else max(0.0, min(e2e, round(float(first_progress_ms), 2)))
+    )
+    raw_tok = (
+        None
+        if first_raw_provider_token_ms is None
+        else max(ret, min(e2e, round(float(first_raw_provider_token_ms), 2)))
+    )
+    ver_ans = (
+        None
+        if first_verified_answer_ms is None
+        else max(ret, round(float(first_verified_answer_ms), 2))
+    )
+    if ver_ans is not None:
+        if raw_tok is not None and ver_ans < raw_tok:
+            ver_ans = raw_tok
+        if ver_ans > e2e:
+            e2e = ver_ans
+    cancel = (
+        None
+        if cancellation_ms is None
+        else max(0.0, round(float(cancellation_ms), 2))
+    )
+    return {
+        "retrieval_ms": ret,
+        "first_progress_ms": prog,
+        "first_raw_provider_token_ms": raw_tok,
+        "first_verified_answer_ms": ver_ans,
+        "e2e_ms": e2e,
+        "cancellation_ms": cancel,
+    }
+
+
+def _section_evidence_maps(
+    sections: Sequence[RetrievedSection],
+) -> tuple[dict[int, str], dict[int, str], dict[int, dict[str, Any]]]:
+    ev_by_n: dict[int, str] = {}
+    meta_by_n: dict[int, str] = {}
+    struct_by_n: dict[int, dict[str, Any]] = {}
+    for idx, sec in enumerate(sections, 1):
+        ev_by_n[idx] = str(sec.content or "")
+        meta_parts = [
+            str(sec.document_name or "").strip(),
+            str(sec.heading or "").strip(),
+            str(getattr(sec, "effective_from", "") or "").strip(),
+        ]
+        meta_by_n[idx] = " ".join(p for p in meta_parts if p)
+        struct_by_n[idx] = {
+            "authority_tier": getattr(sec, "authority_tier", None),
+            "is_superseded": bool(getattr(sec, "is_superseded", False)),
+            "conflict_status": getattr(sec, "conflict_status", None),
+            "evidence_role": getattr(sec, "evidence_role", None),
+        }
+    return ev_by_n, meta_by_n, struct_by_n
+
+
+def _validate_or_repair_search_answer(
+    query: str,
+    parsed_answer: str,
+    pack_sections: Sequence[RetrievedSection],
+) -> tuple[str | None, dict[str, Any]]:
+    """Validate [n] citations; if omitted on an answered draft, run W35-07 deterministic attachment."""
+    validated = _validated_answer(parsed_answer or "", len(pack_sections))
+    if validated is not None:
+        return validated, {"repaired": False, "reason": "already_cited"}
+
+    if not getattr(settings, "search_citation_repair_enabled", True):
+        return None, {"repaired": False, "reason": "repair_disabled"}
+
+    raw_text = (parsed_answer or "").strip()
+    if not raw_text:
+        return None, {"repaired": False, "reason": "empty_answer"}
+
+    from sag_api.services.claim_repair_service import attach_deterministic_citations
+
+    ev_by_n, meta_by_n, _ = _section_evidence_maps(pack_sections)
+    repaired, repair_info = attach_deterministic_citations(
+        query=query,
+        answer=raw_text,
+        evidence_by_n=ev_by_n,
+        evidence_meta_by_n=meta_by_n,
+    )
+    if repaired is None:
+        return None, repair_info
+    revalidated = _validated_answer(repaired, len(pack_sections))
+    if revalidated is None:
+        return None, {"repaired": False, "reason": "repaired_validation_failed"}
+    return revalidated, repair_info
+
+
+_JSON_ANSWERABILITY_RE = re.compile(r'"answerability"\s*:\s*"([^"]+)"')
+_JSON_ANSWER_KEY_RE = re.compile(r'"answer"\s*:\s*"')
+_PROGRESSIVE_SENTENCE_BOUNDARY_RE = re.compile(r"(?:[.!?。！？](?:\s+|$)|\n+)")
+
+
+class _IncrementalJsonAnswerExtractor:
+    """Incrementally extract complete unescaped sentences from streamed JSON ``{"answerability":"answered","answer":"..."}``."""
+
+    def __init__(self) -> None:
+        self._raw = ""
+        self._answerability: str | None = None
+        self._scan_pos: int | None = None
+        self._escape = False
+        self._unicode_buf: str | None = None
+        self._done = False
+        self._pending = ""
+
+    @property
+    def answerability(self) -> str | None:
+        return self._answerability
+
+    def feed(self, chunk: str) -> list[str]:
+        if not chunk:
+            return []
+        self._raw += chunk
+        if self._answerability is None:
+            m_ans = _JSON_ANSWERABILITY_RE.search(self._raw)
+            if m_ans:
+                self._answerability = m_ans.group(1).strip().lower()
+        if self._answerability != "answered" or self._done:
+            return []
+
+        if self._scan_pos is None:
+            m_key = _JSON_ANSWER_KEY_RE.search(self._raw)
+            if not m_key:
+                return []
+            self._scan_pos = m_key.end()
+
+        while self._scan_pos < len(self._raw) and not self._done:
+            ch = self._raw[self._scan_pos]
+            self._scan_pos += 1
+            if self._unicode_buf is not None:
+                self._unicode_buf += ch
+                if len(self._unicode_buf) == 4:
+                    try:
+                        self._pending += chr(int(self._unicode_buf, 16))
+                    except ValueError:
+                        pass
+                    self._unicode_buf = None
+                continue
+            if self._escape:
+                self._escape = False
+                if ch == "n":
+                    self._pending += "\n"
+                elif ch == "t":
+                    self._pending += "\t"
+                elif ch == "r":
+                    self._pending += "\r"
+                elif ch == "u":
+                    self._unicode_buf = ""
+                else:
+                    self._pending += ch
+                continue
+            if ch == "\\":
+                self._escape = True
+                continue
+            if ch == '"':
+                self._done = True
+                break
+            self._pending += ch
+
+        return self._pop_complete_sentences()
+
+    def _pop_complete_sentences(self) -> list[str]:
+        emitted: list[str] = []
+        while self._pending:
+            m = _PROGRESSIVE_SENTENCE_BOUNDARY_RE.search(self._pending)
+            if not m:
+                break
+            end_idx = m.end()
+            # Never split inside an unclosed citation bracket like "[1"
+            prefix = self._pending[:end_idx]
+            if prefix.rfind("[") > prefix.rfind("]"):
+                break
+            # If the next non-space char after a period is '[' (e.g. "foo. [1]" or "v1.2"), hold if needed
+            if m.end() == len(self._pending) and not self._done and prefix.endswith("."):
+                # Wait for whitespace or closing quote so we never split "99.9%" or "3.5" mid-number
+                break
+            emitted.append(prefix)
+            self._pending = self._pending[end_idx:]
+        return emitted
+
+
 @dataclass(frozen=True, slots=True)
 class SearchAnswerUpdate:
-    kind: Literal["delta", "completed"]
+    kind: Literal["progress", "delta", "completed"]
     text: str
     status: Literal["answered", "extractive_fallback", "no_answer"] = "answered"
     no_answer_reason: str | None = None
     citations: list[dict[str, Any]] | None = None
     degraded: bool = False
     degraded_reason: str | None = None
+    phase: str | None = None
+    elapsed_ms: float | None = None
+    verified: bool = True
+    verification_tier: str | None = None
+    answer_disposition: str | None = None
+    revoked_by_security_guard: bool = False
+    citation_repair: dict[str, Any] | None = None
+    timings: dict[str, float | None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1924,6 +2143,107 @@ class SearchAnswer:
     no_answer_reason: str | None = None
     degraded: bool = False
     degraded_reason: str | None = None
+    answer_disposition: str = "answered"
+    revoked_by_security_guard: bool = False
+    citation_repair: dict[str, Any] | None = None
+    timings: dict[str, float | None] | None = None
+
+
+async def _verify_post_gen_search_authorization(
+    sections: list[RetrievedSection],
+    sources: list[SearchSource] | None,
+    *,
+    principal: Any | None = None,
+    session: Any | None = None,
+    verify_live_revocation: bool | None = None,
+    epoch_snapshot: dict[str, int] | None = None,
+) -> bool:
+    """Fail-closed post-generation / pre-emit live authorization gate (W35-02 / GAP-SEC-02)."""
+    from sag_api.core.db import SessionLocal
+    from sag_api.db.models import Source
+    from sag_api.services.revocation_guard import (
+        is_version_or_project_revoked,
+        verify_live_evidence_authorization,
+    )
+
+    version_ids = sorted(
+        {
+            str(s.document_version_id).strip()
+            for s in sections
+            if getattr(s, "document_version_id", None)
+        }
+    )
+    source_ids = sorted(
+        {
+            str(s.source_id).strip()
+            for s in sections
+            if getattr(s, "source_id", None)
+        }
+        | {
+            str(src.id).strip()
+            for src in (sources or ())
+            if getattr(src, "id", None)
+        }
+    )
+    project_ids = sorted(
+        {
+            str(s.project_id).strip()
+            for s in sections
+            if getattr(s, "project_id", None)
+        }
+        | {
+            str(getattr(src, "project_id", "") or "").strip()
+            for src in (sources or ())
+            if getattr(src, "project_id", None)
+        }
+    )
+    if not version_ids and not source_ids:
+        return True
+
+    # Always check explicit local/Redis version revocations first.
+    if version_ids and await is_version_or_project_revoked(version_ids=version_ids):
+        return False
+
+    run_live_db = (
+        bool(verify_live_revocation)
+        if verify_live_revocation is not None
+        else bool(
+            principal is not None
+            or session is not None
+            or any(isinstance(src, Source) for src in (sources or ()))
+        )
+    )
+    if not run_live_db:
+        return True
+
+    if session is not None:
+        res = await verify_live_evidence_authorization(
+            session,
+            principal,
+            version_ids,
+            source_ids,
+            project_ids=project_ids,
+            epoch_snapshot=epoch_snapshot,
+        )
+        return res.authorized
+
+    try:
+        async with SessionLocal() as db_session:
+            res = await verify_live_evidence_authorization(
+                db_session,
+                principal,
+                version_ids,
+                source_ids,
+                project_ids=project_ids,
+                epoch_snapshot=epoch_snapshot,
+            )
+            return res.authorized
+    except Exception as error:  # noqa: BLE001 - mandatory fail-closed boundary
+        log.warning(
+            "Post-generation search authorization failed; failing closed (%s)",
+            type(error).__name__,
+        )
+        return False
 
 
 async def synthesize_search_answer(
@@ -1932,8 +2252,15 @@ async def synthesize_search_answer(
     *,
     llm: Any | None,
     sources: list[SearchSource] | None = None,
+    principal: Any | None = None,
+    session: Any | None = None,
+    verify_live_revocation: bool | None = None,
 ) -> SearchAnswer:
     """Answer the actual question from selected evidence; never summarize the raw candidate pool."""
+    from sag_api.services.revocation_guard import (
+        REVOKED_IN_FLIGHT_REASON,
+        capture_revocation_epoch_snapshot,
+    )
 
     verified_sections = await resolve_traceable_evidence(sections, sources or []) if sources is not None else sections
     pack = build_evidence_pack(query, verified_sections)
@@ -1943,8 +2270,31 @@ async def synthesize_search_answer(
     citations = _build_search_citations(pack.sections, sources or [])
     if len(citations) != len(pack.sections) or any(not citation.get("source_id") for citation in citations):
         return SearchAnswer(no_answer_text(query=query), [], "no_answer", "weak_evidence")
+
+    project_ids = sorted(
+        {
+            str(s.project_id).strip()
+            for s in pack.sections
+            if getattr(s, "project_id", None)
+        }
+        | {
+            str(getattr(src, "project_id", "") or "").strip()
+            for src in (sources or ())
+            if getattr(src, "project_id", None)
+        }
+    )
+    epoch_snapshot = await capture_revocation_epoch_snapshot(project_ids)
     fallback = fallback_search_answer(query, pack.sections)
     if llm is None or not getattr(llm, "configured", False):
+        if not await _verify_post_gen_search_authorization(
+            pack.sections,
+            sources,
+            principal=principal,
+            session=session,
+            verify_live_revocation=verify_live_revocation,
+            epoch_snapshot=epoch_snapshot,
+        ):
+            return SearchAnswer(no_answer_text(query=query), [], "no_answer", REVOKED_IN_FLIGHT_REASON)
         return SearchAnswer(
             fallback,
             _citations_used_by_answer(fallback, citations),
@@ -1960,6 +2310,15 @@ async def synthesize_search_answer(
             answer = await llm.complete(pack.messages, response_format={"type": "json_object"})
     except Exception as error:  # noqa: BLE001
         log.warning("Search synthesis failed; returning extractive fallback (%s)", type(error).__name__)
+        if not await _verify_post_gen_search_authorization(
+            pack.sections,
+            sources,
+            principal=principal,
+            session=session,
+            verify_live_revocation=verify_live_revocation,
+            epoch_snapshot=epoch_snapshot,
+        ):
+            return SearchAnswer(no_answer_text(query=query), [], "no_answer", REVOKED_IN_FLIGHT_REASON)
         return SearchAnswer(
             fallback,
             _citations_used_by_answer(fallback, citations),
@@ -1967,21 +2326,88 @@ async def synthesize_search_answer(
             degraded=True,
             degraded_reason=f"llm_error:{type(error).__name__}",
         )
+    t_start = time.perf_counter()
     answerability, parsed_answer = _parse_structured_search_answer(answer)
     if answerability == "insufficient_evidence":
-        return SearchAnswer(no_answer_text(query=query), [], "no_answer", "insufficient_evidence")
+        return SearchAnswer(
+            no_answer_text(query=query),
+            [],
+            "no_answer",
+            "insufficient_evidence",
+            answer_disposition="pure_abstention",
+        )
     if answerability is None:
+        if not await _verify_post_gen_search_authorization(
+            pack.sections,
+            sources,
+            principal=principal,
+            session=session,
+            verify_live_revocation=verify_live_revocation,
+            epoch_snapshot=epoch_snapshot,
+        ):
+            return SearchAnswer(
+                no_answer_text(query=query),
+                [],
+                "no_answer",
+                REVOKED_IN_FLIGHT_REASON,
+                answer_disposition="pure_abstention",
+                revoked_by_security_guard=True,
+            )
         return SearchAnswer(
             fallback,
             _citations_used_by_answer(fallback, citations),
             "extractive_fallback",
             degraded=True,
             degraded_reason="invalid_structured_output",
+            answer_disposition="answered",
         )
-    validated = _validated_answer(parsed_answer or "", len(pack.sections))
+    validated, repair_info = _validate_or_repair_search_answer(query, parsed_answer or "", pack.sections)
     if validated is None:
-        return SearchAnswer(no_answer_text(query=query), [], "no_answer", "weak_evidence")
-    return SearchAnswer(validated, _citations_used_by_answer(validated, citations), "answered")
+        return SearchAnswer(
+            no_answer_text(query=query),
+            [],
+            "no_answer",
+            "weak_evidence",
+            answer_disposition="pure_abstention",
+            citation_repair=repair_info,
+        )
+    from sag_api.services.claim_repair_service import classify_answer_disposition
+
+    ev_by_n, _, _ = _section_evidence_maps(pack.sections)
+    disp = classify_answer_disposition(query=query, answer=validated, evidence_by_n=ev_by_n)
+    if disp.disposition in {"pure_abstention", "cited_abstention"}:
+        return SearchAnswer(
+            no_answer_text(query=query),
+            [],
+            "no_answer",
+            "insufficient_evidence",
+            answer_disposition=disp.disposition,
+            citation_repair=repair_info,
+        )
+    if not await _verify_post_gen_search_authorization(
+        pack.sections,
+        sources,
+        principal=principal,
+        session=session,
+        verify_live_revocation=verify_live_revocation,
+        epoch_snapshot=epoch_snapshot,
+    ):
+        return SearchAnswer(
+            no_answer_text(query=query),
+            [],
+            "no_answer",
+            REVOKED_IN_FLIGHT_REASON,
+            answer_disposition="pure_abstention",
+            revoked_by_security_guard=True,
+        )
+    del t_start
+    return SearchAnswer(
+        validated,
+        _citations_used_by_answer(validated, citations),
+        "answered",
+        answer_disposition=disp.disposition,
+        citation_repair=repair_info,
+    )
 
 
 async def stream_synthesize_search_answer(
@@ -1990,8 +2416,65 @@ async def stream_synthesize_search_answer(
     *,
     llm: Any | None,
     sources: list[SearchSource] | None = None,
+    principal: Any | None = None,
+    session: Any | None = None,
+    verify_live_revocation: bool | None = None,
+    emit_progress: bool = False,
+    request_started_at: float | None = None,
+    retrieval_ms: float = 0.0,
 ) -> AsyncIterator[SearchAnswerUpdate]:
-    """Buffer provider output; only publish a canonical, provenance-backed answer."""
+    """Secure Search synthesis stream enforcing DEC-W35-004 (never emit raw unverified text).
+
+    - Safe default (``streaming_progressive_enabled=False``): emits non-sensitive progress updates
+      (when ``emit_progress=True``), buffers all provider output until citation validation/repair
+      and live post-generation authorization pass, then emits verified delta + completed.
+    - Opt-in (``streaming_progressive_enabled=True``): releases ONLY complete sentences passing
+      pre-stream ACL/eligibility + zero risky metadata + live ``revocation_guard`` + deterministic
+      Tier-0/Tier-1 grounding, falling back seamlessly to buffered verified release otherwise.
+    - Mid-stream revocation IMMEDIATELY aborts the upstream generator via ``aclose()``, discards
+      all buffered text, records ``cancellation_ms``, and emits fail-closed ``source_revoked_in_flight``.
+    """
+    from sag_api.services.claim_repair_service import (
+        classify_answer_disposition,
+        verify_progressive_sentence_block,
+    )
+    from sag_api.services.revocation_guard import (
+        REVOKED_IN_FLIGHT_REASON,
+        capture_revocation_epoch_snapshot,
+        is_version_or_project_revoked,
+    )
+    from sag_api.services.temporal_metadata_format import has_risky_evidence_metadata
+
+    t0 = request_started_at if request_started_at is not None else time.perf_counter()
+    first_progress_ms: float | None = None
+    first_raw_provider_token_ms: float | None = None
+    first_verified_answer_ms: float | None = None
+    cancellation_ms: float | None = None
+
+    def _elapsed_ms() -> float:
+        return round((time.perf_counter() - t0) * 1000.0, 2)
+
+    def _make_timings() -> dict[str, float | None]:
+        return finalize_stream_timings(
+            retrieval_ms=retrieval_ms,
+            first_progress_ms=first_progress_ms,
+            first_raw_provider_token_ms=first_raw_provider_token_ms,
+            first_verified_answer_ms=first_verified_answer_ms,
+            e2e_ms=_elapsed_ms(),
+            cancellation_ms=cancellation_ms,
+        )
+
+    def _progress_update(phase: str) -> SearchAnswerUpdate:
+        nonlocal first_progress_ms
+        el = _elapsed_ms()
+        if first_progress_ms is None:
+            first_progress_ms = el
+        return SearchAnswerUpdate(
+            kind="progress",
+            text=STREAM_PROGRESS_LABELS.get(phase, "Processing"),
+            phase=phase,
+            elapsed_ms=el,
+        )
 
     verified_sections = await resolve_traceable_evidence(sections, sources or []) if sources is not None else sections
     pack = build_evidence_pack(query, verified_sections)
@@ -2002,6 +2485,8 @@ async def stream_synthesize_search_answer(
             status="no_answer",
             no_answer_reason=pack.no_answer_reason,
             citations=[],
+            answer_disposition="pure_abstention",
+            timings=_make_timings(),
         )
         return
 
@@ -2013,17 +2498,61 @@ async def stream_synthesize_search_answer(
             status="no_answer",
             no_answer_reason="weak_evidence",
             citations=[],
+            answer_disposition="pure_abstention",
+            timings=_make_timings(),
         )
         return
+    pack_version_ids = sorted(
+        {
+            str(s.document_version_id).strip()
+            for s in pack.sections
+            if getattr(s, "document_version_id", None)
+        }
+    )
+    project_ids = sorted(
+        {
+            str(s.project_id).strip()
+            for s in pack.sections
+            if getattr(s, "project_id", None)
+        }
+        | {
+            str(getattr(src, "project_id", "") or "").strip()
+            for src in (sources or ())
+            if getattr(src, "project_id", None)
+        }
+    )
+    epoch_snapshot = await capture_revocation_epoch_snapshot(project_ids)
     fallback = fallback_search_answer(query, pack.sections)
     if llm is None or not getattr(llm, "configured", False):
+        if not await _verify_post_gen_search_authorization(
+            pack.sections,
+            sources,
+            principal=principal,
+            session=session,
+            verify_live_revocation=verify_live_revocation,
+            epoch_snapshot=epoch_snapshot,
+        ):
+            yield SearchAnswerUpdate(
+                kind="completed",
+                text=no_answer_text(query=query),
+                status="no_answer",
+                no_answer_reason=REVOKED_IN_FLIGHT_REASON,
+                citations=[],
+                answer_disposition="pure_abstention",
+                revoked_by_security_guard=True,
+                timings=_make_timings(),
+            )
+            return
         used_citations = _citations_used_by_answer(fallback, citations)
+        first_verified_answer_ms = _elapsed_ms()
         yield SearchAnswerUpdate(
             kind="delta",
             text=fallback,
             status="extractive_fallback",
             degraded=True,
             degraded_reason="llm_unconfigured",
+            verified=True,
+            verification_tier="post_verification_buffered",
         )
         yield SearchAnswerUpdate(
             kind="completed",
@@ -2032,29 +2561,139 @@ async def stream_synthesize_search_answer(
             citations=used_citations,
             degraded=True,
             degraded_reason="llm_unconfigured",
+            answer_disposition="answered",
+            timings=_make_timings(),
         )
         return
 
     from sag_api.core.token_usage import token_usage_scope
 
+    progress_on = bool(emit_progress and getattr(settings, "streaming_progress_events_enabled", True))
+    if progress_on:
+        yield _progress_update("generating_answer")
+
+    ev_by_n, meta_by_n, struct_by_n = _section_evidence_maps(pack.sections)
+    has_risky_pack = any(has_risky_evidence_metadata(sm) for sm in struct_by_n.values())
+    progressive_active = bool(
+        getattr(settings, "streaming_progressive_enabled", False) and not has_risky_pack
+    )
+    extractor = _IncrementalJsonAnswerExtractor() if progressive_active else None
+    streamed_verified_parts: list[str] = []
+
     parts: list[str] = []
     try:
         with token_usage_scope(component="answer_generation"):
-            async for delta in llm.stream_complete(pack.messages, response_format={"type": "json_object"}):
-                if delta:
+            async with aclosing(
+                llm.stream_complete(pack.messages, response_format={"type": "json_object"})
+            ) as provider_stream:
+                async for delta in provider_stream:
+                    if (pack_version_ids or epoch_snapshot) and await is_version_or_project_revoked(
+                        version_ids=pack_version_ids,
+                        project_ids=project_ids,
+                        since_epochs=epoch_snapshot,
+                    ):
+                        t_cancel = time.perf_counter()
+                        parts.clear()
+                        streamed_verified_parts.clear()
+                        await provider_stream.aclose()
+                        cancellation_ms = round((time.perf_counter() - t_cancel) * 1000.0, 2)
+                        yield SearchAnswerUpdate(
+                            kind="completed",
+                            text=no_answer_text(query=query),
+                            status="no_answer",
+                            no_answer_reason=REVOKED_IN_FLIGHT_REASON,
+                            citations=[],
+                            answer_disposition="pure_abstention",
+                            revoked_by_security_guard=True,
+                            timings=_make_timings(),
+                        )
+                        return
+                    if not delta:
+                        continue
+                    if first_raw_provider_token_ms is None:
+                        first_raw_provider_token_ms = _elapsed_ms()
                     parts.append(delta)
+
+                    if progressive_active and extractor is not None:
+                        completed_sents = extractor.feed(delta)
+                        for sent_chunk in completed_sents:
+                            # Live revocation recheck immediately BEFORE emitting each verified sentence
+                            if (pack_version_ids or epoch_snapshot) and await is_version_or_project_revoked(
+                                version_ids=pack_version_ids,
+                                project_ids=project_ids,
+                                since_epochs=epoch_snapshot,
+                            ):
+                                t_cancel = time.perf_counter()
+                                parts.clear()
+                                streamed_verified_parts.clear()
+                                await provider_stream.aclose()
+                                cancellation_ms = round((time.perf_counter() - t_cancel) * 1000.0, 2)
+                                yield SearchAnswerUpdate(
+                                    kind="completed",
+                                    text=no_answer_text(query=query),
+                                    status="no_answer",
+                                    no_answer_reason=REVOKED_IN_FLIGHT_REASON,
+                                    citations=[],
+                                    answer_disposition="pure_abstention",
+                                    revoked_by_security_guard=True,
+                                    timings=_make_timings(),
+                                )
+                                return
+                            sent_decision = verify_progressive_sentence_block(
+                                query=query,
+                                sentence=sent_chunk,
+                                evidence_by_n=ev_by_n,
+                                evidence_meta_by_n=meta_by_n,
+                                structured_meta_by_n=struct_by_n,
+                            )
+                            if not sent_decision.eligible:
+                                # Fall back seamlessly to buffered verification for remaining text
+                                progressive_active = False
+                                break
+                            if first_verified_answer_ms is None:
+                                first_verified_answer_ms = _elapsed_ms()
+                            streamed_verified_parts.append(sent_chunk)
+                            yield SearchAnswerUpdate(
+                                kind="delta",
+                                text=sent_chunk,
+                                verified=True,
+                                verification_tier="deterministic_sentence_block",
+                            )
     except asyncio.CancelledError:
         raise
     except Exception as error:  # noqa: BLE001
         log.warning("Search stream synthesis failed; returning extractive fallback (%s)", type(error).__name__)
+        if not await _verify_post_gen_search_authorization(
+            pack.sections,
+            sources,
+            principal=principal,
+            session=session,
+            verify_live_revocation=verify_live_revocation,
+            epoch_snapshot=epoch_snapshot,
+        ):
+            yield SearchAnswerUpdate(
+                kind="completed",
+                text=no_answer_text(query=query),
+                status="no_answer",
+                no_answer_reason=REVOKED_IN_FLIGHT_REASON,
+                citations=[],
+                answer_disposition="pure_abstention",
+                revoked_by_security_guard=True,
+                timings=_make_timings(),
+            )
+            return
         fallback_citations = _citations_used_by_answer(fallback, citations)
         reason = f"llm_error:{type(error).__name__}"
+        if first_verified_answer_ms is None:
+            first_verified_answer_ms = _elapsed_ms()
         yield SearchAnswerUpdate(
             kind="delta",
             text=fallback,
             status="extractive_fallback",
             degraded=True,
             degraded_reason=reason,
+            verified=True,
+            verification_tier="post_verification_buffered",
         )
         yield SearchAnswerUpdate(
             kind="completed",
@@ -2063,8 +2702,13 @@ async def stream_synthesize_search_answer(
             citations=fallback_citations,
             degraded=True,
             degraded_reason=reason,
+            answer_disposition="answered",
+            timings=_make_timings(),
         )
         return
+
+    if progress_on:
+        yield _progress_update("verifying_answer")
 
     raw_answer = "".join(parts)
     answerability, parsed_answer = _parse_structured_search_answer(raw_answer)
@@ -2075,16 +2719,41 @@ async def stream_synthesize_search_answer(
             status="no_answer",
             no_answer_reason="insufficient_evidence",
             citations=[],
+            answer_disposition="pure_abstention",
+            timings=_make_timings(),
         )
         return
     if answerability is None:
+        if not await _verify_post_gen_search_authorization(
+            pack.sections,
+            sources,
+            principal=principal,
+            session=session,
+            verify_live_revocation=verify_live_revocation,
+            epoch_snapshot=epoch_snapshot,
+        ):
+            yield SearchAnswerUpdate(
+                kind="completed",
+                text=no_answer_text(query=query),
+                status="no_answer",
+                no_answer_reason=REVOKED_IN_FLIGHT_REASON,
+                citations=[],
+                answer_disposition="pure_abstention",
+                revoked_by_security_guard=True,
+                timings=_make_timings(),
+            )
+            return
         fallback_citations = _citations_used_by_answer(fallback, citations)
+        if first_verified_answer_ms is None:
+            first_verified_answer_ms = _elapsed_ms()
         yield SearchAnswerUpdate(
             kind="delta",
             text=fallback,
             status="extractive_fallback",
             degraded=True,
             degraded_reason="invalid_structured_output",
+            verified=True,
+            verification_tier="post_verification_buffered",
         )
         yield SearchAnswerUpdate(
             kind="completed",
@@ -2093,9 +2762,11 @@ async def stream_synthesize_search_answer(
             citations=fallback_citations,
             degraded=True,
             degraded_reason="invalid_structured_output",
+            answer_disposition="answered",
+            timings=_make_timings(),
         )
         return
-    validated = _validated_answer(parsed_answer or "", len(pack.sections))
+    validated, repair_info = _validate_or_repair_search_answer(query, parsed_answer or "", pack.sections)
     if validated is None:
         log.warning(
             "Search stream synthesis rejected by _validated_answer (section_count=%d, preview=%r)",
@@ -2108,10 +2779,68 @@ async def stream_synthesize_search_answer(
             status="no_answer",
             no_answer_reason="weak_evidence",
             citations=[],
+            answer_disposition="pure_abstention",
+            citation_repair=repair_info,
+            timings=_make_timings(),
+        )
+        return
+    disp = classify_answer_disposition(query=query, answer=validated, evidence_by_n=ev_by_n)
+    if disp.disposition in {"pure_abstention", "cited_abstention"}:
+        yield SearchAnswerUpdate(
+            kind="completed",
+            text=no_answer_text(query=query),
+            status="no_answer",
+            no_answer_reason="insufficient_evidence",
+            citations=[],
+            answer_disposition=disp.disposition,
+            citation_repair=repair_info,
+            timings=_make_timings(),
+        )
+        return
+    # Mandatory live post-generation / pre-emit revocation recheck (W35-02 / GAP-SEC-02):
+    # discard buffered content and never emit a delta or citation if any source was revoked in flight.
+    if not await _verify_post_gen_search_authorization(
+        pack.sections,
+        sources,
+        principal=principal,
+        session=session,
+        verify_live_revocation=verify_live_revocation,
+        epoch_snapshot=epoch_snapshot,
+    ):
+        yield SearchAnswerUpdate(
+            kind="completed",
+            text=no_answer_text(query=query),
+            status="no_answer",
+            no_answer_reason=REVOKED_IN_FLIGHT_REASON,
+            citations=[],
+            answer_disposition="pure_abstention",
+            revoked_by_security_guard=True,
+            timings=_make_timings(),
         )
         return
     used_citations = _citations_used_by_answer(validated, citations)
-    # Provider deltas remain private until citation syntax is checked against
-    # this exact pack. Only the canonical text is sent as a single delta.
-    yield SearchAnswerUpdate(kind="delta", text=validated)
-    yield SearchAnswerUpdate(kind="completed", text=validated, citations=used_citations)
+    already_streamed = "".join(streamed_verified_parts)
+    if not already_streamed:
+        first_verified_answer_ms = _elapsed_ms()
+        yield SearchAnswerUpdate(
+            kind="delta",
+            text=validated,
+            verified=True,
+            verification_tier="post_verification_buffered",
+        )
+    elif validated.startswith(already_streamed) and len(validated) > len(already_streamed):
+        remaining_tail = validated[len(already_streamed) :]
+        yield SearchAnswerUpdate(
+            kind="delta",
+            text=remaining_tail,
+            verified=True,
+            verification_tier="post_verification_buffered",
+        )
+    yield SearchAnswerUpdate(
+        kind="completed",
+        text=validated,
+        citations=used_citations,
+        answer_disposition=disp.disposition,
+        citation_repair=repair_info,
+        timings=_make_timings(),
+    )

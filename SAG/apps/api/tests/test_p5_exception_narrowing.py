@@ -135,7 +135,7 @@ async def test_mcp_legacy_tools_narrow_exceptions_and_propagate_programming_erro
         session.add(src)
         await session.commit()
 
-        mcp = mcp_server.build_source_mcp()
+        mcp = mcp_server.build_source_mcp(mode="legacy")
         principal = _principal()
 
         # Operational/DB/HTTP error degrades cleanly with warning log
@@ -447,7 +447,7 @@ async def test_search_unit_retrieval_hydrate_siblings_propagates_key_error(monke
     from sag_api.sag import RetrievedSection
     from sag_api.services import search_unit_retrieval_service as surs
 
-    versions = {"v-1": SimpleNamespace(partition_id="public")}
+    versions = {"v-1": SimpleNamespace(partition_id="public", knowledge_eligible=True)}
     sec = RetrievedSection(
         chunk_id="su-1",
         search_unit_id="su-1",

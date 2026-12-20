@@ -283,6 +283,8 @@ async def current_units(
     *,
     allow_empty: bool = False,
 ) -> list[KnowledgeUnit]:
+    from sag_api.services.revocation_guard import BLOCKED_VERSION_STATUSES
+
     now = datetime.now(UTC)
     units = (
         await session.scalars(
@@ -296,6 +298,8 @@ async def current_units(
                 Document.is_active.is_(True),
                 DocumentVersion.knowledge_status == "DATA_READY",
                 DocumentVersion.search_status.in_(("READY", "SEARCH_READY")),
+                DocumentVersion.knowledge_eligible.is_(True),
+                DocumentVersion.status.notin_(BLOCKED_VERSION_STATUSES),
                 DocumentVersion.valid_from <= now,
                 DocumentVersion.valid_to > now,
                 DocumentVersion.search_ready_at.is_not(None),
@@ -383,6 +387,8 @@ async def _build_project_routing_snapshot(
     cases, benchmark = benchmark_routes(topology, units, queries, routing_policy)
     snapshot = (await run_cpu("routing", {**payload, "benchmark": cases, "precomputed": topology})
                 if cases else topology)
+    from sag_api.services.revocation_guard import BLOCKED_VERSION_STATUSES
+
     now = datetime.now(UTC)
     latest = (
         await session.execute(
@@ -396,6 +402,8 @@ async def _build_project_routing_snapshot(
                 Document.is_active.is_(True),
                 DocumentVersion.knowledge_status == "DATA_READY",
                 DocumentVersion.search_status.in_(("READY", "SEARCH_READY")),
+                DocumentVersion.knowledge_eligible.is_(True),
+                DocumentVersion.status.notin_(BLOCKED_VERSION_STATUSES),
                 DocumentVersion.valid_from <= now,
                 DocumentVersion.valid_to > now,
                 DocumentVersion.search_ready_at.is_not(None),

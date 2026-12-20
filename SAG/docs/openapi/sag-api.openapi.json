@@ -6895,6 +6895,117 @@
         }
       }
     },
+    "/api/v1/internal/meeting-javis/evaluate-turn": {
+      "post": {
+        "tags": [
+          "meeting-javis"
+        ],
+        "summary": "Evaluate whether a live meeting utterance addresses Javis (MeetingAttentionBrain)",
+        "operationId": "evaluate_meeting_javis_turn_api_v1_internal_meeting_javis_evaluate_turn_post",
+        "parameters": [
+          {
+            "name": "X-SAG-BFF-Service-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Continuum BFF service-to-service shared secret token.",
+              "title": "X-Sag-Bff-Service-Token"
+            },
+            "description": "Continuum BFF service-to-service shared secret token."
+          },
+          {
+            "name": "X-Continuum-Organization-Id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 24,
+              "maxLength": 24,
+              "pattern": "^[a-fA-F0-9]{24}$",
+              "description": "24-hex Continuum organization ObjectId.",
+              "title": "X-Continuum-Organization-Id"
+            },
+            "description": "24-hex Continuum organization ObjectId."
+          },
+          {
+            "name": "X-Continuum-Project-Id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 24,
+              "maxLength": 24,
+              "pattern": "^[a-fA-F0-9]{24}$",
+              "description": "24-hex Continuum project ObjectId hosting the meeting.",
+              "title": "X-Continuum-Project-Id"
+            },
+            "description": "24-hex Continuum project ObjectId hosting the meeting."
+          },
+          {
+            "name": "X-Continuum-User-Id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 24,
+              "maxLength": 24,
+              "pattern": "^[a-fA-F0-9]{24}$",
+              "description": "24-hex Continuum speaking/requesting user ObjectId.",
+              "title": "X-Continuum-User-Id"
+            },
+            "description": "24-hex Continuum speaking/requesting user ObjectId."
+          },
+          {
+            "name": "X-Continuum-Meeting-Id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 24,
+              "maxLength": 24,
+              "pattern": "^[a-fA-F0-9]{24}$",
+              "description": "24-hex Continuum active meeting ObjectId.",
+              "title": "X-Continuum-Meeting-Id"
+            },
+            "description": "24-hex Continuum active meeting ObjectId."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MeetingAttentionInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeetingAttentionDecision"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/internal/meeting-javis/ask": {
       "post": {
         "tags": [
@@ -7914,6 +8025,17 @@
               }
             ],
             "title": "Scope Tags"
+          },
+          "knowledge_eligible": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Knowledge Eligible"
           }
         },
         "type": "object",
@@ -7984,6 +8106,17 @@
               }
             ],
             "title": "Scope Tags"
+          },
+          "knowledge_eligible": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Knowledge Eligible"
           },
           "typed_links": {
             "anyOf": [
@@ -8900,6 +9033,45 @@
         ],
         "title": "DecisionRouteResponse"
       },
+      "DialogueTurnContext": {
+        "properties": {
+          "speaker_name": {
+            "type": "string",
+            "maxLength": 120,
+            "title": "Speaker Name",
+            "default": "Participant"
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 800,
+            "minLength": 1,
+            "title": "Text"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "voice",
+              "chat",
+              "ai"
+            ],
+            "title": "Source",
+            "default": "voice"
+          },
+          "overlapped_with": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 8,
+            "title": "Overlapped With"
+          }
+        },
+        "type": "object",
+        "required": [
+          "text"
+        ],
+        "title": "DialogueTurnContext"
+      },
       "DifyRetrievalRecord": {
         "properties": {
           "content": {
@@ -9409,6 +9581,17 @@
               }
             ],
             "title": "Scope Tags"
+          },
+          "knowledge_eligible": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Knowledge Eligible"
           }
         },
         "additionalProperties": false,
@@ -12018,6 +12201,273 @@
         "type": "object",
         "title": "LoginRequest"
       },
+      "MeetingAttentionDecision": {
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "ADDRESS_AI",
+              "WAIT_INCOMPLETE",
+              "HUMAN_TO_HUMAN",
+              "STOP_AI",
+              "RESUME_AI",
+              "CONFIRM_PROPOSAL",
+              "CANCEL_PROPOSAL"
+            ],
+            "title": "Action"
+          },
+          "confidence": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Confidence"
+          },
+          "resolved_query": {
+            "type": "string",
+            "title": "Resolved Query",
+            "default": ""
+          },
+          "speech_mode": {
+            "type": "string",
+            "enum": [
+              "brief",
+              "deep",
+              "visual_only"
+            ],
+            "title": "Speech Mode",
+            "default": "brief"
+          },
+          "needs_clarification": {
+            "type": "boolean",
+            "title": "Needs Clarification",
+            "default": false
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason",
+            "default": ""
+          },
+          "degraded": {
+            "type": "boolean",
+            "title": "Degraded",
+            "default": false
+          },
+          "latency_ms": {
+            "type": "integer",
+            "title": "Latency Ms",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "required": [
+          "action",
+          "confidence"
+        ],
+        "title": "MeetingAttentionDecision"
+      },
+      "MeetingAttentionInput": {
+        "properties": {
+          "presence_mode": {
+            "type": "string",
+            "enum": [
+              "ACTIVE_COHOST",
+              "ON_DEMAND_MENTION",
+              "SILENT_SCRIBE",
+              "PUSH_TO_TALK"
+            ],
+            "title": "Presence Mode",
+            "default": "ACTIVE_COHOST"
+          },
+          "room_mode": {
+            "type": "string",
+            "enum": [
+              "solo",
+              "group"
+            ],
+            "title": "Room Mode",
+            "default": "group"
+          },
+          "meeting_title": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Meeting Title"
+          },
+          "participants": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 50,
+            "title": "Participants"
+          },
+          "active_screen_sharer": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Active Screen Sharer"
+          },
+          "ai_state": {
+            "type": "string",
+            "enum": [
+              "IDLE",
+              "SPEAKING",
+              "RECENTLY_REPLIED",
+              "INTERRUPTED"
+            ],
+            "title": "Ai State",
+            "default": "IDLE"
+          },
+          "seconds_since_last_reply": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Seconds Since Last Reply"
+          },
+          "last_addressed_speaker": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Addressed Speaker"
+          },
+          "has_pending_proposal": {
+            "type": "boolean",
+            "title": "Has Pending Proposal",
+            "default": false
+          },
+          "proposal_owner_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proposal Owner Id"
+          },
+          "proposal_owner_name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proposal Owner Name"
+          },
+          "proposal_summary": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 300
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proposal Summary"
+          },
+          "recent_dialogue": {
+            "items": {
+              "$ref": "#/components/schemas/DialogueTurnContext"
+            },
+            "type": "array",
+            "maxItems": 10,
+            "title": "Recent Dialogue"
+          },
+          "pending_buffer": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 800
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Buffer"
+          },
+          "speaker_id": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Speaker Id"
+          },
+          "speaker_name": {
+            "type": "string",
+            "maxLength": 120,
+            "title": "Speaker Name",
+            "default": "Participant"
+          },
+          "current_utterance": {
+            "type": "string",
+            "maxLength": 1500,
+            "minLength": 1,
+            "title": "Current Utterance"
+          },
+          "overlapped_with": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 8,
+            "title": "Overlapped With"
+          },
+          "stt_confidence": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 1.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stt Confidence"
+          },
+          "is_push_to_talk": {
+            "type": "boolean",
+            "title": "Is Push To Talk",
+            "default": false
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "speaker_id",
+          "current_utterance"
+        ],
+        "title": "MeetingAttentionInput"
+      },
       "MeetingJavisAskRequest": {
         "properties": {
           "query": {
@@ -12056,6 +12506,33 @@
             ],
             "title": "Channel Profile",
             "default": "meeting_voice"
+          },
+          "speech_mode": {
+            "type": "string",
+            "enum": [
+              "brief",
+              "deep",
+              "visual_only"
+            ],
+            "title": "Speech Mode",
+            "default": "brief"
+          },
+          "needs_clarification": {
+            "type": "boolean",
+            "title": "Needs Clarification",
+            "default": false
+          },
+          "active_screen_sharer": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Active Screen Sharer"
           },
           "meeting_title": {
             "anyOf": [
@@ -14094,6 +14571,23 @@
             "maxLength": 1000,
             "minLength": 1,
             "title": "Text"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "voice",
+              "chat"
+            ],
+            "title": "Source",
+            "default": "voice"
+          },
+          "overlapped_with": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 8,
+            "title": "Overlapped With"
           }
         },
         "additionalProperties": false,
@@ -14485,7 +14979,8 @@
                   "weak_evidence",
                   "context_budget",
                   "insufficient_evidence",
-                  "unsupported_claim"
+                  "unsupported_claim",
+                  "source_revoked_in_flight"
                 ]
               },
               {

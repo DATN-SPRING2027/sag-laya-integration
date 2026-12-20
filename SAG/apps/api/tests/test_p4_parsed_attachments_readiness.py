@@ -430,7 +430,7 @@ async def test_s1_06_mcp_outline_and_read_support_canonical_documents(tmp_path, 
         session.add_all([src, mapping, doc, ver, blk])
         await session.commit()
 
-        mcp = build_source_mcp()
+        mcp = build_source_mcp(mode="legacy")
         with use_scope(SimpleNamespace(), [src], principal):
             outline_res = await mcp._tool_manager.call_tool("outline", {"document_id": "doc-mcp-1"})
             outline_text = "".join(getattr(p, "text", str(p)) for p in outline_res)

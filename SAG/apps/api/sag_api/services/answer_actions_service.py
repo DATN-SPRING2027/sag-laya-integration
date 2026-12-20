@@ -168,10 +168,14 @@ def _is_document_version_usable(
     doc: Document,
     allowed_partitions: frozenset[str],
 ) -> bool:
+    from sag_api.services.revocation_guard import BLOCKED_VERSION_STATUSES
+
+    norm_status = str(ver.status or "").strip().upper()
     if (
-        ver.status == "REVOKED"
+        norm_status in BLOCKED_VERSION_STATUSES
         or ver.search_status == "REVOKED"
         or ver.knowledge_status == "REVOKED"
+        or getattr(ver, "knowledge_eligible", False) is not True
     ):
         return False
     meta = ver.metadata_json if isinstance(ver.metadata_json, dict) else {}

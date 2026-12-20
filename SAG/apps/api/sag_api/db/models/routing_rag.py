@@ -6,7 +6,9 @@ phase-0-contracts-and-foundations.md (Pillar 2).
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy import (
     JSON,
@@ -20,11 +22,145 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    event,
     func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
 from sag_api.db.base import Base, UTCDateTime
+
+INELIGIBLE_VERSION_STATUSES: frozenset[str] = frozenset(
+    {
+        "DRAFT",
+        "PENDING_REVIEW",
+        "CHANGES_REQUESTED",
+        "REJECTED",
+        "ARCHIVED",
+        "REVOKED",
+        "FAILED",
+    }
+)
+
+INELIGIBLE_SEARCH_STATUSES: frozenset[str] = frozenset(
+    {
+        "REVOKED",
+        "FAILED",
+        "INDEX_FAILED",
+    }
+)
+
+INELIGIBLE_SCOPE_TAG_MARKERS: tuple[str, ...] = (
+    "task_note",
+    "work_note",
+    "draft",
+    "pending_review",
+    "changes_requested",
+    "rejected",
+    "archived",
+    "revoked",
+    "unapproved",
+    "ineligible",
+)
+
+ELIGIBLE_LOGICAL_SOURCE_PREFIXES: tuple[str, ...] = (
+    "continuum:project_document:",
+    "continuum:work_report:",
+)
+
+INELIGIBLE_LOGICAL_SOURCE_PREFIXES: tuple[str, ...] = (
+    "continuum:work_note:",
+    "continuum:task_note:",
+)
+
+
+def has_ineligible_scope_tag(scope_tags: Sequence[str] | None) -> bool:
+    """Return True if any scope tag carries a draft/task_note/revoked/unapproved marker."""
+    if not scope_tags:
+        return False
+    for raw_tag in scope_tags:
+        if not isinstance(raw_tag, str):
+            continue
+        norm = raw_tag.strip().lower().replace("-", "_").replace(" ", "_")
+        if not norm:
+            continue
+        if any(marker in norm for marker in INELIGIBLE_SCOPE_TAG_MARKERS):
+            return True
+    return False
+
+
+def derive_knowledge_eligible(
+    *,
+    requested: bool | None = None,
+    authority_tier: int | None = None,
+    scope_tags: Sequence[str] | None = None,
+    status: str | None = None,
+    search_status: str | None = None,
+    is_active: bool = True,
+    logical_source_id: str | None = None,
+    fail_closed_when_unknown: bool = True,
+) -> bool:
+    """Authoritatively derive DocumentVersion.knowledge_eligible.
+
+    Hard ineligible guards (inactive doc, Tier >= 4, ineligible scope_tags, ineligible
+    lifecycle/search status, or work_note/task_note logical_source_id) ALWAYS fail closed
+    to False even if a caller passes ``requested=True``.
+    """
+    if not is_active:
+        return False
+    if requested is False:
+        return False
+
+    norm_status = str(status or "").strip().upper()
+    if norm_status in INELIGIBLE_VERSION_STATUSES:
+        return False
+
+    norm_search_status = str(search_status or "").strip().upper()
+    if norm_search_status in INELIGIBLE_SEARCH_STATUSES:
+        return False
+
+    if (
+        authority_tier is not None
+        and not isinstance(authority_tier, bool)
+        and int(authority_tier) >= 4
+    ):
+        return False
+
+    if has_ineligible_scope_tag(scope_tags):
+        return False
+
+    norm_logical = str(logical_source_id or "").strip().lower()
+    if norm_logical and norm_logical.startswith(INELIGIBLE_LOGICAL_SOURCE_PREFIXES):
+        return False
+
+    if requested is True:
+        return True
+
+    if (
+        authority_tier is not None
+        and not isinstance(authority_tier, bool)
+        and int(authority_tier) in (1, 2, 3)
+    ):
+        return True
+
+    if norm_logical and norm_logical.startswith(ELIGIBLE_LOGICAL_SOURCE_PREFIXES):
+        return True
+
+    return not fail_closed_when_unknown
+
+
+def _default_document_version_knowledge_eligible(context: Any) -> bool:
+    """ORM insert-time fallback for direct DocumentVersion fixtures (DB default remains FALSE)."""
+    params = context.get_current_parameters() if context is not None else {}
+    return derive_knowledge_eligible(
+        requested=None,
+        authority_tier=params.get("authority_tier"),
+        scope_tags=params.get("scope_tags_json"),
+        status=params.get("status"),
+        search_status=params.get("search_status"),
+        is_active=True,
+        fail_closed_when_unknown=False,
+    )
 
 
 class DocumentVersion(Base):
@@ -44,6 +180,14 @@ class DocumentVersion(Base):
             "document_id",
             "effective_from",
             "authority_tier",
+        ),
+        Index(
+            "idx_dv_eligible_ready",
+            "document_id",
+            "search_status",
+            "valid_to",
+            postgresql_where=text("knowledge_eligible = TRUE AND status != 'REVOKED'"),
+            sqlite_where=text("knowledge_eligible = 1 AND status != 'REVOKED'"),
         ),
     )
 
@@ -77,9 +221,33 @@ class DocumentVersion(Base):
     authority_tier: Mapped[int | None] = mapped_column(Integer, nullable=True)
     effective_from: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     scope_tags_json: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    knowledge_eligible: Mapped[bool] = mapped_column(
+        Boolean,
+        default=_default_document_version_knowledge_eligible,
+        server_default=text("FALSE"),
+        nullable=False,
+    )
     metadata_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         UTCDateTime(), server_default=func.now(), nullable=False
+    )
+
+
+@event.listens_for(DocumentVersion, "init")
+def _init_document_version_knowledge_eligible(
+    target: DocumentVersion, _args: Any, kwargs: dict[str, Any]
+) -> None:
+    """Populate knowledge_eligible immediately on ORM instantiation when omitted."""
+    if "knowledge_eligible" in kwargs and kwargs["knowledge_eligible"] is not None:
+        return
+    kwargs["knowledge_eligible"] = derive_knowledge_eligible(
+        requested=None,
+        authority_tier=kwargs.get("authority_tier"),
+        scope_tags=kwargs.get("scope_tags_json"),
+        status=kwargs.get("status"),
+        search_status=kwargs.get("search_status"),
+        is_active=True,
+        fail_closed_when_unknown=False,
     )
 
 

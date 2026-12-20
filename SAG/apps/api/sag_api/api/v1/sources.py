@@ -20,7 +20,7 @@ from sag_api.core.principal_assertion import (
 )
 from sag_api.db.models import Source, User
 from sag_api.jobs import JobQueue
-from sag_api.mcp.server import MCP_TOOL_DETAILS, MCP_TOOL_NAMES
+from sag_api.mcp.catalog import build_mcp_tools_descriptor
 from sag_api.sag import EngineManager
 from sag_api.schemas.common import Ok
 from sag_api.schemas.job import JobOut
@@ -210,8 +210,7 @@ async def mcp_descriptor(
     return {
         "source_id": source.id,
         "source_name": source.name,
-        "tools": list(MCP_TOOL_NAMES),
-        "tool_details": list(MCP_TOOL_DETAILS),
+        **build_mcp_tools_descriptor(),
         "http": {
             "transport": "streamable-http",
             "url": f"{base}/mcp/?source_id={source.id}",
@@ -220,8 +219,8 @@ async def mcp_descriptor(
                 "X-SAG-Principal-Assertion": "<short-lived-continuum-assertion>",
             },
             "note": (
-                "此端点要求 SAG 应用令牌和 BE/Continuum 签发的短时主体断言。"
-                "断言应由受信任的服务端代理注入，不要放入浏览器存储。"
+                "Endpoint mặc định dùng CodeMode (search_tools + execute_code), yêu cầu SAG token và "
+                "BE/Continuum signed principal assertion do proxy tin cậy chèn vào."
             ),
         },
         "stdio": {

@@ -6,6 +6,22 @@
 - 客户端适配在 `sag_api.tools.mcp`：把远端 MCP 工具适配成统一的 `Tool` 接口。
 """
 
-from sag_api.mcp.server import MCPScope, build_source_mcp, use_scope
+from sag_api.mcp.server import (
+    MCP_CODEMODE_TOOL_DETAILS,
+    MCP_CODEMODE_TOOL_NAMES,
+    MCP_TOOL_DETAILS,
+    MCP_TOOL_NAMES,
+    MCPScope,
+    build_source_mcp,
+    use_scope,
+)
 
-__all__ = ["MCPScope", "build_source_mcp", "use_scope"]
+__all__ = [
+    "MCP_CODEMODE_TOOL_DETAILS",
+    "MCP_CODEMODE_TOOL_NAMES",
+    "MCP_TOOL_DETAILS",
+    "MCP_TOOL_NAMES",
+    "MCPScope",
+    "build_source_mcp",
+    "use_scope",
+]

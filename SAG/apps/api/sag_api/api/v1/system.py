@@ -23,7 +23,7 @@ from sag_api.core.model_providers import model_provider_catalog
 from sag_api.core.principal_assertion import VerifiedPrincipal, require_principal_assertion
 from sag_api.db.models import User
 from sag_api.generation import LLMClient
-from sag_api.mcp.server import MCP_TOOL_DETAILS, MCP_TOOL_NAMES
+from sag_api.mcp.catalog import build_mcp_tools_descriptor
 from sag_api.sag.engine_manager import EngineManager
 from sag_api.schemas.dsh_integration import (
     DshCapabilityDescriptor,
@@ -496,8 +496,7 @@ async def knowledge_mcp_descriptor(
         "name": "SAG Knowledge Base",
         "scope": "knowledge_base",
         "source_count": source_count,
-        "tools": list(MCP_TOOL_NAMES),
-        "tool_details": list(MCP_TOOL_DETAILS),
+        **build_mcp_tools_descriptor(),
         "http": {
             "transport": "streamable-http",
             "url": f"{base}/mcp/",
@@ -506,8 +505,8 @@ async def knowledge_mcp_descriptor(
                 "X-SAG-Principal-Assertion": "<short-lived-continuum-assertion>",
             },
             "note": (
-                "MCP loads only authorized sources for the current principal; trusted server proxies must inject the Continuum assertion. "
-                "source_id can only narrow this scope."
+                "MCP defaults to CodeMode (search_tools + execute_code) across authorized sources for the current principal; "
+                "trusted server proxies must inject the Continuum assertion. source_id can only narrow this scope."
             ),
         },
         "stdio": {

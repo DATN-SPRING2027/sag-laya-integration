@@ -16,7 +16,7 @@ import re
 import unicodedata
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import and_, func, or_, select
@@ -28,6 +28,7 @@ from sag_api.core.logging import get_logger
 from sag_api.db.models import CanonicalBlock, Document, DocumentVersion, SearchUnit
 from sag_api.enums import DocumentStatus
 from sag_api.sag import RetrievedSection
+from sag_api.services.revocation_guard import BLOCKED_VERSION_STATUSES
 
 log = get_logger("context_expansion")
 
@@ -435,6 +436,7 @@ async def stitch_parent_headers(
     if not candidate_unit_ids:
         return section_list
 
+    now = datetime.now(UTC)
     from_blk = aliased(CanonicalBlock)
     stmt = (
         select(
@@ -452,6 +454,10 @@ async def stitch_parent_headers(
             Document.is_active.is_(True),
             Document.status.in_(_ACTIVE_DOC_STATUSES),
             DocumentVersion.search_status.in_(_READY_SEARCH_STATUSES),
+            DocumentVersion.knowledge_eligible.is_(True),
+            DocumentVersion.status.notin_(BLOCKED_VERSION_STATUSES),
+            DocumentVersion.valid_from <= now,
+            DocumentVersion.valid_to > now,
         )
     )
     try:
@@ -630,6 +636,7 @@ async def expand_search_unit_window(
     before_n = max(0, min(8, int(before_blocks)))
     after_n = max(0, min(8, int(after_blocks)))
 
+    now = datetime.now(UTC)
     from_blk = aliased(CanonicalBlock)
     to_blk = aliased(CanonicalBlock)
     stmt = (
@@ -650,6 +657,10 @@ async def expand_search_unit_window(
             Document.is_active.is_(True),
             Document.status.in_(_ACTIVE_DOC_STATUSES),
             DocumentVersion.search_status.in_(_READY_SEARCH_STATUSES),
+            DocumentVersion.knowledge_eligible.is_(True),
+            DocumentVersion.status.notin_(BLOCKED_VERSION_STATUSES),
+            DocumentVersion.valid_from <= now,
+            DocumentVersion.valid_to > now,
         )
     )
     row = (await session.execute(stmt)).first()
@@ -722,6 +733,7 @@ async def read_document_section(
     if not doc_needle:
         return None
 
+    now = datetime.now(UTC)
     doc_stmt = (
         select(Document, DocumentVersion)
         .join(DocumentVersion, DocumentVersion.document_id == Document.id)
@@ -730,6 +742,10 @@ async def read_document_section(
             Document.is_active.is_(True),
             Document.status.in_(_ACTIVE_DOC_STATUSES),
             DocumentVersion.search_status.in_(_READY_SEARCH_STATUSES),
+            DocumentVersion.knowledge_eligible.is_(True),
+            DocumentVersion.status.notin_(BLOCKED_VERSION_STATUSES),
+            DocumentVersion.valid_from <= now,
+            DocumentVersion.valid_to > now,
         )
         .order_by(DocumentVersion.version_no.desc())
     )
@@ -840,6 +856,7 @@ async def list_authorized_documents(
     if not authorized_source_ids:
         return []
     cap = max(1, min(200, int(limit)))
+    now = datetime.now(UTC)
     stmt = (
         select(Document, DocumentVersion)
         .join(DocumentVersion, DocumentVersion.document_id == Document.id)
@@ -848,6 +865,10 @@ async def list_authorized_documents(
             Document.is_active.is_(True),
             Document.status.in_(_ACTIVE_DOC_STATUSES),
             DocumentVersion.search_status.in_(_READY_SEARCH_STATUSES),
+            DocumentVersion.knowledge_eligible.is_(True),
+            DocumentVersion.status.notin_(BLOCKED_VERSION_STATUSES),
+            DocumentVersion.valid_from <= now,
+            DocumentVersion.valid_to > now,
         )
         .order_by(Document.filename.asc(), DocumentVersion.version_no.desc())
     )
@@ -907,3 +928,103 @@ async def list_authorized_documents(
             )
         )
     return items
+
+
+async def outline_authorized_document(
+    session: AsyncSession,
+    *,
+    document_query: str,
+    authorized_source_ids: Collection[str],
+    allowed_partition_ids: Collection[str] | None = None,
+    max_headings: int = 80,
+) -> dict[str, Any] | None:
+    """Return ordered heading outline of a matched active SEARCH_READY canonical document."""
+    if not document_query or not authorized_source_ids:
+        return None
+    if not _norm_fold(document_query):
+        return None
+
+    doc_stmt = (
+        select(Document, DocumentVersion)
+        .join(DocumentVersion, DocumentVersion.document_id == Document.id)
+        .where(
+            Document.source_id.in_(set(authorized_source_ids)),
+            Document.is_active.is_(True),
+            Document.status.in_(_ACTIVE_DOC_STATUSES),
+            DocumentVersion.search_status.in_(_READY_SEARCH_STATUSES),
+        )
+        .order_by(DocumentVersion.version_no.desc())
+    )
+    rows = (await session.execute(doc_stmt)).all()
+    partition_set = {str(p) for p in allowed_partition_ids if str(p)} if allowed_partition_ids else None
+    latest_pairs: list[tuple[Document, DocumentVersion]] = []
+    seen_docs: set[str] = set()
+    for doc, ver in rows:
+        if doc.id in seen_docs:
+            continue
+        if partition_set is not None:
+            meta = ver.metadata_json if isinstance(ver.metadata_json, Mapping) else {}
+            part_id = str(meta.get("security_partition_id") or "").strip()
+            if part_id and part_id not in partition_set:
+                continue
+        seen_docs.add(doc.id)
+        latest_pairs.append((doc, ver))
+    if not latest_pairs:
+        return None
+
+    matched_pair: tuple[Document, DocumentVersion] | None = None
+    best_score = 0
+    for doc, ver in latest_pairs:
+        if doc.id == document_query.strip():
+            matched_pair = (doc, ver)
+            best_score = 101
+            break
+        score = _score_document_match(document_query, filename=doc.filename)
+        if score > best_score:
+            best_score = score
+            matched_pair = (doc, ver)
+    if matched_pair is None:
+        return None
+
+    doc, ver = matched_pair
+    cap = max(1, min(300, int(max_headings)))
+    blk_stmt = (
+        select(CanonicalBlock)
+        .where(CanonicalBlock.document_version_id == ver.id)
+        .order_by(CanonicalBlock.ordinal.asc())
+    )
+    blocks = [b for b in (await session.scalars(blk_stmt)).all() if not b.is_boilerplate]
+    headings: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    for blk in blocks:
+        if blk.block_type == "heading":
+            title = " ".join((blk.normalized_text or "").split())[:180]
+            if title:
+                headings.append(
+                    {
+                        "heading": title,
+                        "section_path": blk.section_path or title,
+                        "page_from": int(blk.page_from),
+                        "ordinal": int(blk.ordinal),
+                    }
+                )
+        elif blk.section_path and blk.section_path not in seen_paths:
+            seen_paths.add(blk.section_path)
+            headings.append(
+                {
+                    "heading": blk.section_path[:180],
+                    "section_path": blk.section_path,
+                    "page_from": int(blk.page_from),
+                    "ordinal": int(blk.ordinal),
+                }
+            )
+        if len(headings) >= cap:
+            break
+    return {
+        "document_id": str(doc.id),
+        "document_version_id": str(ver.id),
+        "document_name": str(doc.filename),
+        "version_no": int(ver.version_no),
+        "authority_tier": ver.authority_tier,
+        "headings": headings,
+    }
