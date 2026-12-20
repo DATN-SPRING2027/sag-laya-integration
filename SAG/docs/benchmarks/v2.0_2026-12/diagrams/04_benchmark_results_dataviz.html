@@ -3,9 +3,9 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>SAG Benchmark v2.0 (2026-12) — Interactive Data Visualizations (7 Datasets × 8 Systems)</title>
+<title>SAG Benchmark v2.0 (2026-12) — Biểu đồ Dữ liệu Thực đo 7 Datasets × 8 Systems</title>
 <style>
-  /* Validated Light-Mode DataViz Design System (validate_palette.js PASS) */
+  /* SAG Benchmark v2.0 Light-Mode Chart Tokens */
   .viz-root {
     color-scheme: light;
     --page-bg: #f9f9f7;
@@ -17,15 +17,9 @@
     --gridline: #e1e0d9;
     --axis: #c3c2b7;
     --border: rgba(11, 11, 11, 0.10);
-    /* Mathematically validated categorical palette (light, #fcfcfb) */
     --c-blue: #2a78d6;
     --c-orange: #eb6834;
     --c-aqua: #1baf7a;
-    --c-yellow: #eda100;
-    --c-magenta: #e87ba4;
-    --c-green: #008300;
-    --c-violet: #6250d6;
-    --c-red: #e34948;
     --good-text: #006300;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -106,10 +100,10 @@
 <body class="viz-root" data-palette="#2a78d6,#eb6834,#1baf7a">
 <div class="wrap">
   <header>
-    <p class="eyebrow">SAG BENCHMARK V2.0 · RELEASE 2026-12 · VERIFIED MODAL NVIDIA L40S TELEMETRY</p>
+    <p class="eyebrow">SAG BENCHMARK V2.0 · RELEASE 2026-12 · NVIDIA L40S RESULTS</p>
     <h1>7 Datasets × 8 Systems — Same-Hardware Performance &amp; Depth Crossover</h1>
     <p class="sub">
-      Biểu đồ phân tích số liệu thực đo đã tái kiểm toán 100% từ 3,008 lượt truy vấn thô trên cùng 1 GPU Modal NVIDIA L40S (Qwen3-Embedding-0.6B · bge-reranker-v2-m3 · Qwen2.5-7B-Instruct temp=0.0). Di chuột vào từng cột, điểm hoặc ô để xem số liệu chi tiết.
+      Số liệu thực đo trên cùng 1 GPU Modal NVIDIA L40S (Qwen3-Embedding-0.6B · bge-reranker-v2-m3 · Qwen2.5-7B-Instruct temp=0.0), tái kiểm toán 100% từ 3,008 lượt truy vấn thô. Di chuột vào từng cột, điểm hoặc ô để xem chi tiết.
     </p>
   </header>
 
@@ -120,14 +114,14 @@
       <div class="kpi-note"><span class="pos">0L / 49 pairs</span> (hòa S3 7/7; thắng Graph/Tree 5/7)</div>
     </div>
     <div class="kpi">
-      <div class="kpi-label">Multi-Doc Citation F1 (|G|≥2)</div>
+      <div class="kpi-label">Multi-Doc Citation F1 (|G| ≥ 2)</div>
       <div class="kpi-val">54.76%</div>
       <div class="kpi-note"><span class="pos">+12.57pp vs S3</span> (p = 0.0010 · n = 88)</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">E2E Tail Latency p95 (Avg 7 bộ)</div>
       <div class="kpi-val">3,259 ms</div>
-      <div class="kpi-note"><span class="pos">#1 nhanh nhất</span> (1.85× nhanh hơn S3 6,017ms)</div>
+      <div class="kpi-note"><span class="pos">Nhanh nhất bảng</span> (1.85× nhanh hơn S3 6,017ms)</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">SAG_prod Ingest LLM Tokens</div>
@@ -136,12 +130,12 @@
     </div>
   </section>
 
-  <!-- CHART 1: MACRO 7 vs HARD-4 nDCG@5 -->
+  <!-- CHART 1 -->
   <section class="panel">
     <div class="panel-head">
       <div>
         <h2>1. Retrieval Accuracy — Macro (All 7 Datasets) vs Hard-4 Enterprise (org1–org4)</h2>
-        <p class="desc">nDCG@5 (Strict Fixed-K). Trên 4 bộ doanh nghiệp khó, các hệ thống Graph/Tree RAG dùng LLM 7B tụt sâu (43.8–50.9%), trong khi SAG_prod (67.86%) giữ ngang trần công nghiệp S3_hybrid_rerank (68.01%).</p>
+        <p class="desc">nDCG@5 (Fixed-K). Trên 4 bộ doanh nghiệp khó, các hệ thống Graph/Tree dùng LLM 7B tụt sâu (43.8–50.9%), trong khi SAG_prod (67.86%) giữ ngang S3_hybrid_rerank (68.01%).</p>
       </div>
       <div class="legend" aria-label="Chart 1 legend">
         <span class="leg-item"><span class="swatch" style="background:var(--c-blue)"></span>Macro nDCG@5 (7 bộ)</span>
@@ -151,15 +145,15 @@
     <svg id="chart-ndcg" class="chart" viewBox="0 0 1100 356" role="img" aria-label="Grouped bar chart comparing Macro and Hard-4 nDCG@5 across all 8 systems"></svg>
   </section>
 
-  <!-- CHART 2: FLAT vs DEEP CITATION F1 CROSSOVER -->
+  <!-- CHART 2 -->
   <section class="panel">
     <div class="panel-head">
       <div>
-        <h2>2. Flat vs Deep Query Crossover — Grounded Citation F1 (SAG_prod vs S3_hybrid_rerank vs Graph/Tree)</h2>
-        <p class="desc">Bằng chứng đảo chiều có ý nghĩa thống kê: khi chuyển từ câu phẳng 1 tài liệu (|G|=1) sang câu chiều sâu đa tài liệu (|G|≥2) và suy luận đa bước (multi_hop), S3_hybrid_rerank rơi -14.16pp còn SAG_prod vượt +12.57pp (p=0.0010) và +13.72pp (p=0.0030).</p>
+        <h2>2. Flat vs Deep Query Crossover — Grounded Citation F1</h2>
+        <p class="desc">Khi chuyển từ câu phẳng 1 tài liệu (|G|=1) sang câu đa tài liệu (|G| ≥ 2) và suy luận đa bước (multi_hop), S3_hybrid_rerank tụt −14.16pp còn SAG_prod dẫn trước +12.57pp (p = 0.0010) và +13.72pp (p = 0.0030).</p>
       </div>
       <div class="legend" aria-label="Chart 2 legend">
-        <span class="leg-item"><span class="swatch" style="background:var(--c-orange)"></span>SAG_prod (Zero-LLM Ingest)</span>
+        <span class="leg-item"><span class="swatch" style="background:var(--c-orange)"></span>SAG_prod (0 ingest LLM)</span>
         <span class="leg-item"><span class="swatch" style="background:var(--c-blue)"></span>S3_hybrid_rerank</span>
         <span class="leg-item"><span class="swatch" style="background:var(--c-aqua)"></span>S7_raptor_tree (Best Graph/Tree)</span>
       </div>
@@ -167,13 +161,13 @@
     <svg id="chart-crossover" class="chart" viewBox="0 0 1100 310" role="img" aria-label="Grouped bar chart showing Citation F1 crossover from flat single-doc queries to deep multi-doc, multi-hop, and contradiction queries"></svg>
   </section>
 
-  <!-- CHART 3: TWO SINGLE-AXIS PARETO EFFICIENCY PANELS (NO DUAL AXIS!) -->
+  <!-- CHART 3 -->
   <div class="two-col">
     <section class="panel">
       <div class="panel-head">
         <div>
           <h2>3A. Quality vs Ingest LLM Cost (Hard-4 nDCG@5)</h2>
-          <p class="desc">Trục đơn: tổng LLM tokens nạp 885 tài liệu (triệu token) vs Hard-4 nDCG@5. Góc trên-trái là tối ưu.</p>
+          <p class="desc">Tổng LLM tokens nạp 885 tài liệu so với độ chính xác trên 4 bộ khó (góc trên-trái tối ưu hơn).</p>
         </div>
       </div>
       <svg id="chart-pareto-tok" class="chart" viewBox="0 0 530 300" role="img" aria-label="Scatter plot of Hard-4 nDCG@5 versus Total Ingest LLM Tokens"></svg>
@@ -183,19 +177,19 @@
       <div class="panel-head">
         <div>
           <h2>3B. Grounding vs Tail Latency (Cit F1 vs E2E p95)</h2>
-          <p class="desc">Trục đơn: độ trễ đuôi E2E p95 trung bình (ms) vs Macro Citation F1. SAG_prod đứng độc lập ở biên tối ưu trên-trái.</p>
+          <p class="desc">Độ trễ đuôi E2E p95 trung bình (ms) so với Macro Citation F1; SAG_prod nằm tách biệt ở biên tối ưu trên-trái.</p>
         </div>
       </div>
       <svg id="chart-pareto-lat" class="chart" viewBox="0 0 530 300" role="img" aria-label="Scatter plot of Macro Citation F1 versus average E2E p95 latency"></svg>
     </section>
   </div>
 
-  <!-- CHART 4: 7x8 SEQUENTIAL BLUE HEATMAP + ACCESSIBLE TABLE TOGGLE -->
+  <!-- CHART 4 -->
   <section class="panel">
     <div class="panel-head">
       <div>
-        <h2>4. Full 7-Dataset × 8-System nDCG@5 Matrix (Sequential Blue Ramp)</h2>
-        <p class="desc">Thang đơn sắc xanh chuẩn WCAG (100→700). SAG_prod đạt 0 trận thua có ý nghĩa thống kê trên toàn bộ 49 cặp so sánh đối đầu.</p>
+        <h2>4. Full 7-Dataset × 8-System nDCG@5 Matrix</h2>
+        <p class="desc">Điểm nDCG@5 (Fixed-K) theo từng bộ dữ liệu; sắc độ đậm hơn biểu thị điểm cao hơn. SAG_prod đạt 0 trận thua có ý nghĩa thống kê trên 49 cặp đối đầu.</p>
       </div>
       <button class="toggle-btn" id="toggle-table" type="button">Hiện / Ẩn Bảng Số Liệu Đầy Đủ</button>
     </div>
@@ -214,8 +208,8 @@
   </section>
 
   <footer>
-    <span>SAG Clean Benchmark v2 · Release v2.0_2026-12 · Palette verified by dataviz/scripts/validate_palette.js</span>
-    <span>Data source: SAG/docs/benchmarks/v2.0_2026-12/metrics/{master_summary.csv, flat_vs_deep_breakdown.json}</span>
+    <span>SAG Monthly Benchmark · Release v2.0_2026-12 · NVIDIA L40S (3,008 verified queries)</span>
+    <span>SAG/docs/benchmarks/v2.0_2026-12/metrics/{master_summary.csv, flat_vs_deep_breakdown.json}</span>
   </footer>
 </div>
 
@@ -235,10 +229,10 @@ const SYSTEMS = [
 const DS_NAMES = ["retrievalci_v0", "vn_mteb", "wixqa", "org1_northstar", "org2_nova", "org3_cloudops", "org4_mediflow"];
 
 const CROSSOVER = [
-  { label: "Flat 1-Doc (|G|=1, n=231)",        sag: 52.38, s3: 56.35, s7: 53.03, note: "SAG vs S3: -3.97pp (p=0.174, hòa)" },
-  { label: "Deep Multi-Doc (|G|≥2, n=88)",     sag: 54.76, s3: 42.19, s7: 45.55, note: "SAG vs S3: +12.57pp (p=0.0010 ★)" },
-  { label: "Multi-Hop Reasoning (n=77)",       sag: 56.31, s3: 42.59, s7: 47.00, note: "SAG vs S3: +13.72pp (p=0.0030 ★)" },
-  { label: "Contradiction / Version (n=26)",   sag: 44.87, s3: 35.90, s7: 38.08, note: "SAG vs S3: +8.97pp (nDCG +3.36pp)" }
+  { label: "Flat 1-Doc (|G| = 1, n = 231)",      sag: 52.38, s3: 56.35, s7: 53.03, note: "SAG − S3: −3.97pp (p = 0.174, hòa)" },
+  { label: "Deep Multi-Doc (|G| ≥ 2, n = 88)",   sag: 54.76, s3: 42.19, s7: 45.55, note: "SAG − S3: +12.57pp (p = 0.0010, sig.)" },
+  { label: "Multi-Hop Reasoning (n = 77)",       sag: 56.31, s3: 42.59, s7: 47.00, note: "SAG − S3: +13.72pp (p = 0.0030, sig.)" },
+  { label: "Contradiction / Version (n = 26)",   sag: 44.87, s3: 35.90, s7: 38.08, note: "SAG − S3: +8.97pp (nDCG +3.36pp)" }
 ];
 
 const tip = document.getElementById("tip");
@@ -258,7 +252,7 @@ function el(tag, attrs, parent) {
   return n;
 }
 
-/* CHART 1: Grouped Horizontal Bars (Macro vs Hard-4) */
+/* CHART 1: Macro vs Hard-4 Horizontal Bars */
 (function renderChart1() {
   const svg = document.getElementById("chart-ndcg");
   const L = 152, R = 1040, T = 18, rowH = 40;
@@ -345,11 +339,15 @@ function el(tag, attrs, parent) {
   const ax = el("text", { x: (L + R) / 2, y: B + 38, "text-anchor": "middle", fill: "#52514e", "font-size": 11 }, svg);
   ax.textContent = "Tổng Ingest LLM Tokens (7 datasets)";
 
+  /* Separate co-located x=0 dots (SAG_prod & S3_hybrid_rerank) cleanly without overlap */
   const offsets = { SAG_prod: [14, 16], S3_hybrid_rerank: [16, -8], S0_bm25: [12, 4], S2_hybrid_rrf: [12, 4], S4_vanilla_rag: [12, 4], S7_raptor_tree: [0, -12], S6_hipporag_ppr: [0, -12], S5_graphrag: [-10, -12] };
   [...SYSTEMS].reverse().forEach(s => {
     const xBase = L + (R - L) * ((s.tok / 1e6) / maxX);
-    const x = s.id === "S3_hybrid_rerank" ? xBase + 7 : xBase;
+    const x = s.id === "S3_hybrid_rerank" ? xBase + 15 : xBase;
     const y = B - (B - T) * ((s.hard4 - minY) / (maxY - minY));
+    if (s.id === "S3_hybrid_rerank") {
+      el("line", { x1: xBase, y1: y, x2: x, y2: y, stroke: "#c3c2b7", "stroke-width": 1, "stroke-dasharray": "2,2" }, svg);
+    }
     const fill = s.group === "sag" ? "#eb6834" : (s.group === "rag" ? "#2a78d6" : "#1baf7a");
     const c = el("circle", { cx: x, cy: y, r: s.id === "SAG_prod" ? 7 : 5.5, fill, stroke: "#fcfcfb", "stroke-width": 2, style: "cursor:pointer" }, svg);
     const [dx, dy] = offsets[s.id] || [10, 4];
@@ -394,7 +392,7 @@ function el(tag, attrs, parent) {
   });
 })();
 
-/* CHART 4: Sequential Blue Ramp Heatmap (dataviz palette.md blue 100..700) */
+/* CHART 4: Sequential Blue Ramp Heatmap */
 (function renderHeatmap() {
   const svg = document.getElementById("chart-heatmap");
   const RAMP = ["#cde2fb", "#b7d3f6", "#9ec5f4", "#86b6ef", "#6da7ec", "#5598e7", "#3987e5", "#2a78d6", "#256abf", "#1c5cab", "#184f95", "#104281", "#0d366b"];
@@ -423,7 +421,6 @@ function el(tag, attrs, parent) {
     });
   });
 
-  // Populate accessible table
   const tbody = document.getElementById("data-table-body");
   tbody.innerHTML = SYSTEMS.map(s => `<tr class="${s.id === "SAG_prod" ? "hl" : ""}">
     <td>${s.label}</td>${s.ds.map(v => `<td>${v.toFixed(2)}%</td>`).join("")}

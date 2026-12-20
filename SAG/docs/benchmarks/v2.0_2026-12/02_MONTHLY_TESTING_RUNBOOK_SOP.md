@@ -118,7 +118,7 @@ foreach ($ds in @('vn_mteb','wixqa_enterprise','org2_nova','org3_cloudops','org4
 ## Giai đoạn 5 — Đóng Gói Phiên Bản Tháng & Mở PR
 
 1. Tạo thư mục mới `SAG/docs/benchmarks/vX.Y_YYYY-MM/` (không xóa hoặc ghi đè `v2.0_2026-12/`).
-2. Lưu `01_FULL_BENCHMARK_TESTING_REPORT.md`, `02_MONTHLY_TESTING_RUNBOOK_SOP.md`, bản chụp `metrics/`, và cập nhật `diagrams/` (chạy `validate_palette.js` + `self_check.py` + kiểm tra trực quan trên trình duyệt).
+2. Lưu `01_FULL_BENCHMARK_TESTING_REPORT.md`, `02_MONTHLY_TESTING_RUNBOOK_SOP.md`, bản chụp `metrics/`, và cập nhật bộ 4 sơ đồ HTML trong `diagrams/` (kiểm tra hiển thị trực quan trên trình duyệt, 0 lỗi console, 0 chồng chéo nhãn).
 3. Cập nhật bảng lịch sử trong `SAG/docs/benchmarks/README.md`.
 4. Commit lên nhánh riêng `docs/<Owner>-benchmark-vX-Y-YYYY-MM`, push và mở PR, xác nhận GitHub Actions CI xanh 100%.
 

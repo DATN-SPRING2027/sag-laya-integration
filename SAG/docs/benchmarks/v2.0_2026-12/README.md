@@ -16,10 +16,10 @@
 - **[02_MONTHLY_TESTING_RUNBOOK_SOP.md](./02_MONTHLY_TESTING_RUNBOOK_SOP.md)** — Sổ tay vận hành quy trình kiểm thử định kỳ 1 lần/tháng (Pre-flight, Modal `L40S` commands, chống strawman, kiểm toán 100% offline, ngưỡng chặn hồi quy cho phiên bản `v2.1_2027-01`).
 
 ### 2. Bộ 4 Sơ đồ & Biểu đồ tương tác chuẩn kỹ thuật (`diagrams/` — Mở trực tiếp bằng trình duyệt)
-1. **[01_testing_pipeline_architecture.html](./diagrams/01_testing_pipeline_architecture.html)** — Sơ đồ kiến trúc quy trình kiểm thử hàng tháng & hạ tầng Modal `NVIDIA L40S` loopback (có **Inspector Drawer tương tác** khi bấm vào từng khối).
+1. **[01_testing_pipeline_architecture.html](./diagrams/01_testing_pipeline_architecture.html)** — Sơ đồ kiến trúc quy trình kiểm thử hàng tháng & hạ tầng Modal `NVIDIA L40S` loopback (bấm vào từng khối để xem thông số kỹ thuật chi tiết).
 2. **[02_rag_graphrag_sag_algorithms.html](./diagrams/02_rag_graphrag_sag_algorithms.html)** — Sơ đồ 4 tab so sánh chi tiết thuật toán của toàn bộ **8 hệ thống** (`S0/S4/S2/S3` Classical & Advanced RAG · `S5/S6/S7` GraphRAG/HippoRAG 2/RAPTOR · `SAG_prod` Zero-LLM-Ingest · Bảng đánh đổi kiến trúc).
 3. **[03_scoring_verification_algorithm.html](./diagrams/03_scoring_verification_algorithm.html)** — **Sơ đồ chuyên biệt minh họa Thuật toán Chấm điểm & Kiểm toán 5 tầng** (Fixed-K BEIR/MTEB, Nhánh Refusal/Inline Citation, Bất biến độ trễ, Paired Bootstrap 2,000 mẫu, kèm **Ví dụ tính toán từng bước Worked Trace** so sánh trực diện với lỗi `flexible_k` cũ).
-4. **[04_benchmark_results_dataviz.html](./diagrams/04_benchmark_results_dataviz.html)** — Bảng điều khiển biểu đồ dữ liệu thực đo (bảng màu kiểm định chuẩn `validate_palette.js` WCAG/CVD: Macro vs Hard-4 `nDCG@5`, biểu đồ đảo chiều **Flat vs Deep Crossover**, đường biên **Pareto Efficiency**, và **Heatmap 7×8** kèm bảng số liệu ẩn/hiện).
+4. **[04_benchmark_results_dataviz.html](./diagrams/04_benchmark_results_dataviz.html)** — Bảng biểu đồ dữ liệu thực đo (Macro vs Hard-4 `nDCG@5`, biểu đồ đảo chiều **Flat vs Deep Crossover**, đường biên **Pareto Efficiency**, và **Heatmap 7×8** kèm bảng số liệu ẩn/hiện).
 
 ### 3. Dữ liệu chứng thực đi kèm (`metrics/`)
 - [`metrics/master_summary.csv`](./metrics/master_summary.csv) — 56 dòng dữ liệu phẳng (7 datasets × 8 systems).
