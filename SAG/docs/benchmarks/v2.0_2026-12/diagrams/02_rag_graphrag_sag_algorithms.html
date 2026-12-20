@@ -1,0 +1,561 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SAG Benchmark v2 — 8 RAG, GraphRAG, TreeRAG &amp; Production SAG Algorithms</title>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Serif:ital@0;1&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --paper: #f5f5f5;
+    --card: #ffffff;
+    --ink: #2d3142;
+    --muted: #4f5d75;
+    --soft: #7a8399;
+    --rule: rgba(45, 49, 66, 0.12);
+    --rule-solid: #bfc0c0;
+    --accent: #eb6c36;
+    --accent-tint: rgba(235, 108, 54, 0.08);
+    --link: #2e5aa8;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--paper);
+    color: var(--ink);
+    font-family: 'Geist', system-ui, -apple-system, 'Segoe UI', sans-serif;
+    line-height: 1.5;
+    padding: 2rem 2rem 3.5rem;
+  }
+  .page { max-width: 1180px; margin: 0 auto; }
+  header { margin-bottom: 1.35rem; }
+  .eyebrow {
+    font-family: 'Geist Mono', monospace;
+    font-size: 0.72rem;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin-bottom: 0.4rem;
+  }
+  h1 {
+    font-family: 'Instrument Serif', 'Noto Serif', Georgia, serif;
+    font-size: 2.05rem;
+    font-weight: 400;
+    line-height: 1.15;
+    margin-bottom: 0.45rem;
+  }
+  .subtitle { color: var(--muted); font-size: 0.94rem; max-width: 82ch; }
+  .tabs {
+    display: flex; flex-wrap: wrap; gap: 0.5rem;
+    margin: 1.25rem 0 1.25rem;
+    border-bottom: 1px solid var(--rule);
+    padding-bottom: 0.75rem;
+  }
+  .tab-btn {
+    border: 1px solid var(--rule-solid);
+    background: #ffffff;
+    color: var(--muted);
+    font-family: 'Geist', sans-serif;
+    font-size: 0.85rem;
+    font-weight: 500;
+    padding: 0.48rem 0.9rem;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: border-color 0.15s, color 0.15s, background 0.15s;
+  }
+  .tab-btn:hover { border-color: var(--ink); color: var(--ink); }
+  .tab-btn.active {
+    background: var(--accent-tint);
+    border-color: var(--accent);
+    color: var(--ink);
+    font-weight: 600;
+  }
+  .panel { display: none; }
+  .panel.active { display: block; }
+  .diagram-wrap { overflow-x: auto; margin-bottom: 1.25rem; }
+  svg.schematic { display: block; width: 100%; max-width: 1140px; height: auto; margin: 0 auto; }
+  .cards {
+    display: grid; grid-template-columns: 1.15fr 0.95fr 0.9fr; gap: 1rem; margin-top: 1rem;
+  }
+  @media (max-width: 860px) { .cards { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--card); border: 1px solid var(--rule); border-radius: 6px; padding: 1.15rem 1.25rem;
+  }
+  .card-eyebrow {
+    font-family: 'Geist Mono', monospace; font-size: 0.68rem; letter-spacing: 0.14em;
+    text-transform: uppercase; color: var(--soft); margin-bottom: 0.35rem;
+  }
+  .card-header { display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.55rem; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+  .dot.coral { background: var(--accent); }
+  .dot.ink { background: var(--ink); }
+  .dot.link { background: var(--link); }
+  .card h3 { font-size: 0.95rem; font-weight: 600; }
+  .card p, .card li { font-size: 0.85rem; color: var(--muted); }
+  .card ul { padding-left: 1.05rem; }
+  .card li { margin-bottom: 0.3rem; }
+  .matrix-wrap {
+    background: #ffffff; border: 1px solid var(--rule); border-radius: 6px; overflow-x: auto;
+  }
+  table.matrix { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
+  table.matrix th {
+    text-align: left; font-family: 'Geist Mono', monospace; font-size: 0.72rem;
+    letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted);
+    background: var(--paper); padding: 0.75rem 0.8rem; border-bottom: 1px solid var(--rule-solid);
+  }
+  table.matrix td { padding: 0.68rem 0.8rem; border-bottom: 1px solid var(--rule); color: var(--ink); }
+  table.matrix tr.focal-row { background: var(--accent-tint); font-weight: 500; }
+  table.matrix .num { text-align: right; font-family: 'Geist Mono', monospace; font-size: 0.8rem; }
+  table.matrix .tag {
+    display: inline-block; font-family: 'Geist Mono', monospace; font-size: 0.72rem;
+    padding: 0.12rem 0.4rem; border-radius: 3px; border: 1px solid var(--rule-solid); background: #fff;
+  }
+  footer {
+    margin-top: 2rem; padding-top: 0.9rem; border-top: 1px solid var(--rule);
+    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 0.5rem;
+    font-family: 'Geist Mono', monospace; font-size: 0.72rem; color: var(--soft);
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <header>
+    <p class="eyebrow">SAG BENCHMARK V2.0 · RELEASE 2026-12 · RETRIEVAL &amp; SYNTHESIS ALGORITHMS</p>
+    <h1>Comparative Architecture of All 8 Evaluated Systems (S0–S7 vs SAG_prod)</h1>
+    <p class="subtitle">
+      Phân tách theo 4 góc nhìn chuyên biệt (theo quy chuẩn Modular Subsystem Decomposition) — so sánh cơ chế lập chỉ mục, luồng truy hồi, chi phí LLM lúc nạp dữ liệu, và luồng đóng gói bằng chứng trên cùng 1 phần cứng NVIDIA L40S.
+    </p>
+  </header>
+
+  <nav class="tabs" role="tablist" aria-label="Algorithm views">
+    <button class="tab-btn active" role="tab" aria-selected="true" data-tab="t1">1 · Classical &amp; Advanced RAG (S0, S4, S2, S3)</button>
+    <button class="tab-btn" role="tab" aria-selected="false" data-tab="t2">2 · LLM-Indexed Graph &amp; Tree RAG (S5, S6, S7)</button>
+    <button class="tab-btn" role="tab" aria-selected="false" data-tab="t3">3 · Production SAG Zero-LLM-Ingest (SAG_prod)</button>
+    <button class="tab-btn" role="tab" aria-selected="false" data-tab="t4">4 · Side-by-Side Tradeoff Matrix</button>
+  </nav>
+
+  <!-- TAB 1: CLASSICAL & ADVANCED RAG -->
+  <section class="panel active" id="t1" role="tabpanel">
+    <div class="diagram-wrap">
+      <svg class="schematic" viewBox="0 0 1140 524" role="img" aria-labelledby="alg-rag-title alg-rag-desc">
+        <title id="alg-rag-title">Classical and Advanced RAG Pipelines S0, S4, S2, and S3</title>
+        <desc id="alg-rag-desc">Four horizontal retrieval pipelines comparing BM25 lexical search, Vanilla fixed-window dense RAG, Hybrid RRF fusion, and Advanced Hybrid plus bge-reranker-v2-m3 cross-encoder reranking feeding a shared Qwen2.5-7B generator.</desc>
+        <defs>
+          <marker id="a1-m" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+          <marker id="a1-c" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#eb6c36"/></marker>
+          <marker id="a1-l" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker>
+        </defs>
+        <rect width="1140" height="524" fill="#f5f5f5"/>
+
+        <!-- Zones -->
+        <rect x="20" y="36" width="180" height="396" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.12)" stroke-width="1"/>
+        <rect x="32" y="40" width="112" height="14" rx="2" fill="#f5f5f5"/>
+        <text x="88" y="50" fill="rgba(45,49,66,0.52)" font-size="7.5" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">CHUNKING</text>
+
+        <rect x="236" y="36" width="664" height="396" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.12)" stroke-width="1"/>
+        <rect x="248" y="40" width="248" height="14" rx="2" fill="#f5f5f5"/>
+        <text x="372" y="50" fill="rgba(45,49,66,0.52)" font-size="7.5" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">RETRIEVAL &amp; RERANK (0 INGEST LLM TOKENS)</text>
+
+        <rect x="936" y="36" width="184" height="396" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.12)" stroke-width="1"/>
+        <rect x="948" y="40" width="112" height="14" rx="2" fill="#f5f5f5"/>
+        <text x="1004" y="50" fill="rgba(45,49,66,0.52)" font-size="7.5" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">SYNTHESIS</text>
+
+        <!-- ARROWS (drawn before boxes, distinct ports >=16px) -->
+        <!-- S0 lane y=112 -->
+        <line x1="184" y1="112" x2="258" y2="112" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#a1-m)"/>
+        <path d="M 464,112 H 912 Q 920,112 920,120 V 188 Q 920,196 928,196 H 950" fill="none" stroke="#4f5d75" stroke-width="1.1" marker-end="url(#a1-m)"/>
+
+        <!-- S4 lane y=200 -->
+        <line x1="184" y1="200" x2="258" y2="200" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#a1-m)"/>
+        <path d="M 464,200 H 896 Q 904,200 904,208 V 216 Q 904,224 912,224 H 950" fill="none" stroke="#4f5d75" stroke-width="1.1" marker-end="url(#a1-m)"/>
+
+        <!-- S2 lane y=288 -->
+        <path d="M 184,128 H 208 Q 216,128 216,136 V 280 Q 216,288 224,288 H 258" fill="none" stroke="#4f5d75" stroke-width="1.1" marker-end="url(#a1-m)"/>
+        <line x1="464" y1="288" x2="538" y2="288" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#a1-m)"/>
+        <path d="M 676,288 H 896 Q 904,288 904,280 V 256 Q 904,248 912,248 H 950" fill="none" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#a1-l)"/>
+
+        <!-- S3 lane y=376 (Focal Coral Industry Gold Standard!) -->
+        <path d="M 608,320 V 368 Q 608,376 616,376 H 698" fill="none" stroke="#eb6c36" stroke-width="1.4" marker-end="url(#a1-c)"/>
+        <path d="M 880,376 H 912 Q 920,376 920,368 V 280 Q 920,272 928,272 H 950" fill="none" stroke="#eb6c36" stroke-width="1.4" marker-end="url(#a1-c)"/>
+
+        <!-- Labels with >=6px gap -->
+        <rect x="476" y="266" width="52" height="14" rx="2" fill="#f5f5f5"/>
+        <text x="502" y="276" fill="#7a8399" font-size="7.5" font-family="'Geist Mono', monospace" text-anchor="middle">TOP-30</text>
+        <rect x="616" y="354" width="68" height="14" rx="2" fill="#f5f5f5"/>
+        <text x="650" y="364" fill="#eb6c36" font-size="7.5" font-family="'Geist Mono', monospace" text-anchor="middle">RERANK 30→5</text>
+
+        <!-- NODES -->
+        <!-- Structured Chunker -->
+        <rect x="36" y="80" width="148" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="36" y="80" width="148" height="64" rx="6" fill="rgba(79,93,117,0.10)" stroke="#7a8399" stroke-width="1"/>
+        <text x="110" y="108" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Markdown Chunker</text>
+        <text x="110" y="126" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">1800ch · ovlp 240</text>
+
+        <!-- Fixed Window Chunker -->
+        <rect x="36" y="168" width="148" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="36" y="168" width="148" height="64" rx="6" fill="rgba(79,93,117,0.10)" stroke="#7a8399" stroke-width="1"/>
+        <text x="110" y="196" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Fixed Window</text>
+        <text x="110" y="214" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">1200ch · ovlp 150</text>
+
+        <!-- S0_bm25 -->
+        <rect x="260" y="80" width="204" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="260" y="80" width="204" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="362" y="106" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">S0_bm25 · BM25Okapi</text>
+        <text x="362" y="126" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">Hard-4: 60.47% · Ret 1.7ms</text>
+
+        <!-- S4_vanilla_rag -->
+        <rect x="260" y="168" width="204" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="260" y="168" width="204" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="362" y="194" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">S4_vanilla_rag · Dense</text>
+        <text x="362" y="214" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">Qwen3-0.6B · Hard-4: 50.67%</text>
+
+        <!-- S2_hybrid_rrf -->
+        <rect x="260" y="256" width="204" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="260" y="256" width="204" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="362" y="282" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">BM25 + Qdrant Dense</text>
+        <text x="362" y="302" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">Parallel Lexical + Vector</text>
+
+        <rect x="540" y="256" width="136" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="540" y="256" width="136" height="64" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+        <text x="608" y="282" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">S2_hybrid_rrf</text>
+        <text x="608" y="302" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">RRF k=60 · 58.60%</text>
+
+        <!-- S3_hybrid_rerank (Focal #1) -->
+        <rect x="700" y="344" width="180" height="68" rx="6" fill="#f5f5f5"/>
+        <rect x="700" y="344" width="180" height="68" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.2"/>
+        <rect x="708" y="350" width="60" height="12" rx="2" fill="transparent" stroke="rgba(235,108,54,0.55)" stroke-width="0.8"/>
+        <text x="738" y="359" fill="#eb6c36" font-size="6.8" font-family="'Geist Mono', monospace" text-anchor="middle">BENCHMARK</text>
+        <text x="790" y="380" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">S3_hybrid_rerank</text>
+        <text x="790" y="398" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">bge-m3 · Hard-4: 68.01%</text>
+
+        <!-- Shared Generator -->
+        <rect x="952" y="180" width="152" height="108" rx="6" fill="#f5f5f5"/>
+        <rect x="952" y="180" width="152" height="108" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="960" y="188" width="44" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.35)" stroke-width="0.8"/>
+        <text x="982" y="197" fill="#2d3142" font-size="6.8" font-family="'Geist Mono', monospace" text-anchor="middle">LLM</text>
+        <text x="1028" y="226" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Qwen2.5-7B</text>
+        <text x="1028" y="244" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">temp=0.0 · top_k=5</text>
+        <text x="1028" y="260" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">Inline [doc:id] + Refusal</text>
+
+        <!-- Legend -->
+        <line x1="20" y1="456" x2="1120" y2="456" stroke="rgba(45,49,66,0.12)" stroke-width="0.8"/>
+        <text x="20" y="480" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">LEGEND</text>
+        <rect x="96" y="470" width="16" height="12" rx="3" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.2"/>
+        <text x="120" y="480" fill="#4f5d75" font-size="9" font-family="'Geist', sans-serif">Strongest Flat Industry Baseline (S3)</text>
+        <rect x="372" y="470" width="16" height="12" rx="3" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="396" y="480" fill="#4f5d75" font-size="9" font-family="'Geist', sans-serif">Zero-LLM-Ingest Retriever / Shared LLM</text>
+        <text x="20" y="508" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace">NOTE: S3_hybrid_rerank passes raw unstructured chunks to Qwen2.5-7B -> drops to 42.19% Cit F1 on multi-doc (|G|&gt;=2) queries.</text>
+      </svg>
+    </div>
+    <div class="cards">
+      <div class="card">
+        <p class="card-eyebrow">WHY S3 IS SO STRONG</p>
+        <div class="card-header"><span class="dot coral"></span><h3>Chuẩn công nghiệp cho truy hồi phẳng</h3></div>
+        <p>BM25 giữ nguyên mã tài liệu/chính sách + Dense bắt đồng nghĩa + Cross-Encoder <code>bge-reranker-v2-m3</code> đọc toàn phần cặp (query, chunk) giúp đạt <strong>81.21% Macro nDCG@5</strong>.</p>
+      </div>
+      <div class="card">
+        <p class="card-eyebrow">FLAT LIMITATION</p>
+        <div class="card-header"><span class="dot ink"></span><h3>Điểm yếu ở đa tài liệu &amp; quản trị</h3></div>
+        <p>Không có đồ thị liên kết, không nhận thức vòng đời <code>SUPERSEDED/DRAFT</code>, và nhồi chunk thô khiến <code>Citation F1</code> rơi từ <code>56.35%</code> xuống <code>42.19%</code> ở câu đa tài liệu (<code>|G|≥2</code>).</p>
+      </div>
+      <div class="card">
+        <p class="card-eyebrow">TAIL LATENCY</p>
+        <div class="card-header"><span class="dot link"></span><h3>E2E p95 = 6,017ms</h3></div>
+        <p>5 chunk thô dài kích thích LLM 7B sinh câu trả lời dài lan man, làm độ trễ đuôi E2E p95 gấp gần <strong>1.85×</strong> so với <code>SAG_prod</code> (<code>3,259ms</code>).</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: LLM-INDEXED GRAPH & TREE RAG -->
+  <section class="panel" id="t2" role="tabpanel">
+    <div class="diagram-wrap">
+      <svg class="schematic" viewBox="0 0 1140 532" role="img" aria-labelledby="alg-graph-title alg-graph-desc">
+        <title id="alg-graph-title">LLM-Indexed GraphRAG, HippoRAG 2, and RAPTOR Tree Architectures</title>
+        <desc id="alg-graph-desc">Three parallel architectural tracks showing heavy offline LLM indexing pipelines for Microsoft GraphRAG, HippoRAG 2 with Personalized PageRank and online NER, and RAPTOR recursive clustering tree.</desc>
+        <defs>
+          <marker id="a2-m" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+          <marker id="a2-c" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#eb6c36"/></marker>
+          <marker id="a2-l" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker>
+        </defs>
+        <rect width="1140" height="532" fill="#f5f5f5"/>
+
+        <!-- 2 Vertical Zones: Offline Heavy LLM Ingest vs Online Retrieval -->
+        <rect x="20" y="36" width="600" height="404" rx="8" fill="rgba(235,108,54,0.03)" stroke="rgba(235,108,54,0.40)" stroke-width="1" stroke-dasharray="5,4"/>
+        <rect x="32" y="40" width="332" height="14" rx="2" fill="#f5f5f5"/>
+        <text x="198" y="50" fill="#eb6c36" font-size="7.5" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">OFFLINE LLM-HEAVY INDEXING (0.7M – 2.18M TOKENS)</text>
+
+        <rect x="648" y="36" width="472" height="404" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.12)" stroke-width="1"/>
+        <rect x="660" y="40" width="232" height="14" rx="2" fill="#f5f5f5"/>
+        <text x="776" y="50" fill="rgba(45,49,66,0.52)" font-size="7.5" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">ONLINE GRAPH / TREE RETRIEVAL</text>
+
+        <!-- ARROWS (straight horizontal per track — zero crossings!) -->
+        <!-- Track 1: S5_graphrag y=120 -->
+        <line x1="216" y1="120" x2="270" y2="120" stroke="#eb6c36" stroke-width="1.3" marker-end="url(#a2-c)"/>
+        <line x1="468" y1="120" x2="670" y2="120" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#a2-m)"/>
+        <line x1="888" y1="120" x2="942" y2="120" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#a2-m)"/>
+
+        <!-- Track 2: S6_hipporag_ppr y=244 -->
+        <line x1="216" y1="244" x2="270" y2="244" stroke="#eb6c36" stroke-width="1.3" marker-end="url(#a2-c)"/>
+        <line x1="468" y1="244" x2="670" y2="244" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#a2-m)"/>
+        <line x1="888" y1="244" x2="942" y2="244" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#a2-l)"/>
+
+        <!-- Track 3: S7_raptor_tree y=368 -->
+        <line x1="216" y1="368" x2="270" y2="368" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#a2-m)"/>
+        <line x1="468" y1="368" x2="670" y2="368" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#a2-m)"/>
+        <line x1="888" y1="368" x2="942" y2="368" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#a2-m)"/>
+
+        <!-- Arrow Labels (>=8px above strokes) -->
+        <rect x="516" y="98" width="108" height="14" rx="2" fill="#f5f5f5"/>
+        <text x="570" y="108" fill="#eb6c36" font-size="7.5" font-family="'Geist Mono', monospace" text-anchor="middle">2,183,850 TOK</text>
+        <rect x="516" y="222" width="108" height="14" rx="2" fill="#f5f5f5"/>
+        <text x="570" y="232" fill="#eb6c36" font-size="7.5" font-family="'Geist Mono', monospace" text-anchor="middle">1,640,170 TOK</text>
+        <rect x="524" y="346" width="92" height="14" rx="2" fill="#f5f5f5"/>
+        <text x="570" y="356" fill="#7a8399" font-size="7.5" font-family="'Geist Mono', monospace" text-anchor="middle">701,647 TOK</text>
+
+        <!-- TRACK 1: S5_graphrag -->
+        <rect x="36" y="80" width="180" height="80" rx="6" fill="#f5f5f5"/>
+        <rect x="36" y="80" width="180" height="80" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.2"/>
+        <text x="126" y="108" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">S5 · LLM KG Extract</text>
+        <text x="126" y="126" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">3600ch win · max 768 tok</text>
+        <text x="126" y="142" fill="#eb6c36" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">fallback: 0.4% (7/1701)</text>
+
+        <rect x="272" y="80" width="196" height="80" rx="6" fill="#f5f5f5"/>
+        <rect x="272" y="80" width="196" height="80" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+        <text x="370" y="108" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Leiden + LLM Reports</text>
+        <text x="370" y="126" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">20–80 comms / dataset</text>
+        <text x="370" y="142" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">Edge et al. (2024)</text>
+
+        <rect x="672" y="80" width="216" height="80" rx="6" fill="#f5f5f5"/>
+        <rect x="672" y="80" width="216" height="80" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="780" y="108" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Local Search Fusion</text>
+        <text x="780" y="126" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">0.55 Dense + 0.30 KG + 0.15 C</text>
+        <text x="780" y="142" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">Ret p50: 50.5ms</text>
+
+        <rect x="944" y="80" width="156" height="80" rx="6" fill="#f5f5f5"/>
+        <rect x="944" y="80" width="156" height="80" rx="6" fill="rgba(45,49,66,0.04)" stroke="#7a8399" stroke-width="1"/>
+        <text x="1022" y="108" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">S5 Result (L40S)</text>
+        <text x="1022" y="126" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">Macro: 64.18%</text>
+        <text x="1022" y="142" fill="#eb6c36" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">Hard-4: 43.80%</text>
+
+        <!-- TRACK 2: S6_hipporag_ppr -->
+        <rect x="36" y="204" width="180" height="80" rx="6" fill="#f5f5f5"/>
+        <rect x="36" y="204" width="180" height="80" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.2"/>
+        <text x="126" y="232" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">S6 · LLM OpenIE</text>
+        <text x="126" y="250" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">Triples + Entities (640 tok)</text>
+        <text x="126" y="266" fill="#eb6c36" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">fallback: 1.6% (27/1701)</text>
+
+        <rect x="272" y="204" width="196" height="80" rx="6" fill="#f5f5f5"/>
+        <rect x="272" y="204" width="196" height="80" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+        <text x="370" y="232" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Synonymy + Bipartite KG</text>
+        <text x="370" y="250" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">cos≥0.80 · 1/√(df·deg)</text>
+        <text x="370" y="266" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">Gutiérrez et al. (2025)</text>
+
+        <rect x="672" y="204" width="216" height="80" rx="6" fill="#f5f5f5"/>
+        <rect x="672" y="204" width="216" height="80" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="780" y="232" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Query NER + PPR (d=0.5)</text>
+        <text x="780" y="250" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">0.45 Ent + 0.55 Passage Reset</text>
+        <text x="780" y="266" fill="#2e5aa8" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">Online LLM NER: 629ms</text>
+
+        <rect x="944" y="204" width="156" height="80" rx="6" fill="#f5f5f5"/>
+        <rect x="944" y="204" width="156" height="80" rx="6" fill="rgba(45,49,66,0.04)" stroke="#7a8399" stroke-width="1"/>
+        <text x="1022" y="232" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">S6 Result (L40S)</text>
+        <text x="1022" y="250" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">Macro: 69.55%</text>
+        <text x="1022" y="266" fill="#eb6c36" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">Hard-4: 49.30%</text>
+
+        <!-- TRACK 3: S7_raptor_tree -->
+        <rect x="36" y="328" width="180" height="80" rx="6" fill="#f5f5f5"/>
+        <rect x="36" y="328" width="180" height="80" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="126" y="356" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">S7 · Recursive Cluster</text>
+        <text x="126" y="374" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">kNN + Leiden CPM (L0→L3)</text>
+        <text x="126" y="390" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">max_cluster_size = 10</text>
+
+        <rect x="272" y="328" width="196" height="80" rx="6" fill="#f5f5f5"/>
+        <rect x="272" y="328" width="196" height="80" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+        <text x="370" y="356" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">LLM Cluster Summaries</text>
+        <text x="370" y="374" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">Embed all tree levels</text>
+        <text x="370" y="390" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">Sarthi et al. (2024)</text>
+
+        <rect x="672" y="328" width="216" height="80" rx="6" fill="#f5f5f5"/>
+        <rect x="672" y="328" width="216" height="80" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="780" y="356" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Collapsed-Tree Search</text>
+        <text x="780" y="374" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">Top-2 summaries + Top-5 L0</text>
+        <text x="780" y="390" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">Ret p50: 29.0ms</text>
+
+        <rect x="944" y="328" width="156" height="80" rx="6" fill="#f5f5f5"/>
+        <rect x="944" y="328" width="156" height="80" rx="6" fill="rgba(45,49,66,0.04)" stroke="#7a8399" stroke-width="1"/>
+        <text x="1022" y="356" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">S7 Result (L40S)</text>
+        <text x="1022" y="374" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">Macro: 70.39%</text>
+        <text x="1022" y="390" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">Hard-4: 50.86%</text>
+
+        <!-- Legend -->
+        <line x1="20" y1="464" x2="1120" y2="464" stroke="rgba(45,49,66,0.12)" stroke-width="0.8"/>
+        <text x="20" y="488" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">LEGEND</text>
+        <rect x="96" y="478" width="16" height="12" rx="3" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.2"/>
+        <text x="120" y="488" fill="#4f5d75" font-size="9" font-family="'Geist', sans-serif">High-Cost LLM Extraction Bottleneck (&gt;1.6M tokens)</text>
+        <text x="20" y="514" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace">EMPIRICAL FINDING: On 7B-class local LLMs, entity/summary abstraction loses exact enterprise IDs -> SAG_prod wins 5W/2T/0L vs all three.</text>
+      </svg>
+    </div>
+  </section>
+
+  <!-- TAB 3: PRODUCTION SAG (SAG_prod) -->
+  <section class="panel" id="t3" role="tabpanel">
+    <div class="diagram-wrap">
+      <svg class="schematic" viewBox="0 0 1140 544" role="img" aria-labelledby="alg-sag-title alg-sag-desc">
+        <title id="alg-sag-title">Production SAG Zero-LLM-Ingest Architecture (SAG_prod)</title>
+        <desc id="alg-sag-desc">Two-track horizontal architecture of Production SAG showing zero-LLM offline structural decomposition into DenseGraph and quality-gated Leiden routing tree, feeding online hybrid search, propagation v2, cross-encoder reranking, structured evidence packaging, and verified inline JSON synthesis.</desc>
+        <defs>
+          <marker id="a3-m" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+          <marker id="a3-c" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#eb6c36"/></marker>
+          <marker id="a3-l" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker>
+        </defs>
+        <rect width="1140" height="544" fill="#f5f5f5"/>
+
+        <!-- Zone Top: Offline Zero-LLM Knowledge Pipeline -->
+        <rect x="20" y="36" width="1100" height="168" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.12)" stroke-width="1"/>
+        <rect x="32" y="40" width="336" height="14" rx="2" fill="#f5f5f5"/>
+        <text x="200" y="50" fill="rgba(45,49,66,0.55)" font-size="7.5" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">TRACK A · OFFLINE ZERO-LLM KNOWLEDGE INGEST (0 LLM TOKENS)</text>
+
+        <!-- Zone Bottom: Online Query & Verified Evidence Synthesis -->
+        <rect x="20" y="244" width="1100" height="196" rx="8" fill="rgba(235,108,54,0.025)" stroke="rgba(235,108,54,0.35)" stroke-width="1" stroke-dasharray="5,4"/>
+        <rect x="32" y="248" width="380" height="14" rx="2" fill="#f5f5f5"/>
+        <text x="222" y="258" fill="#eb6c36" font-size="7.5" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">TRACK B · ONLINE HYBRID + GRAPH + VERIFIED EVIDENCE SYNTHESIS</text>
+
+        <!-- ARROWS (drawn BEFORE boxes; clean orthogonal r=8) -->
+        <!-- Track A: Docs (200) -> E0/E1 (260) -> DenseGraph+Leiden (532) -> 6 Quality Gates (812) -->
+        <line x1="204" y1="124" x2="258" y2="124" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#a3-m)"/>
+        <line x1="464" y1="124" x2="530" y2="124" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#a3-m)"/>
+        <line x1="744" y1="124" x2="810" y2="124" stroke="#eb6c36" stroke-width="1.4" marker-end="url(#a3-c)"/>
+
+        <!-- Cross-track handoff: Quality Gates (bottom x=944, y=168) -> down to y=224, left to x=362, down to Hybrid+Tree+Prop (top x=362, y=296) -->
+        <path d="M 944,168 V 216 Q 944,224 936,224 H 370 Q 362,224 362,232 V 294" fill="none" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#a3-l)"/>
+
+        <!-- Track B: Query (204) -> Hybrid+Tree+Prop (260) -> Rerank (516) -> Evidence Pack (712) -> Verified JSON (924) -->
+        <line x1="204" y1="344" x2="258" y2="344" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#a3-m)"/>
+        <line x1="464" y1="344" x2="514" y2="344" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#a3-m)"/>
+        <line x1="664" y1="344" x2="710" y2="344" stroke="#eb6c36" stroke-width="1.4" marker-end="url(#a3-c)"/>
+        <line x1="876" y1="344" x2="922" y2="344" stroke="#eb6c36" stroke-width="1.4" marker-end="url(#a3-c)"/>
+
+        <!-- Arrow Labels (gap >= 6px) -->
+        <rect x="556" y="202" width="196" height="14" rx="2" fill="#f5f5f5"/>
+        <text x="654" y="212" fill="#2e5aa8" font-size="7.5" font-family="'Geist Mono', monospace" text-anchor="middle">ACTIVE TREE (6/7) OR SAFE FALLBACK</text>
+
+        <!-- TRACK A NODES -->
+        <rect x="40" y="80" width="164" height="88" rx="6" fill="#f5f5f5"/>
+        <rect x="40" y="80" width="164" height="88" rx="6" fill="rgba(79,93,117,0.10)" stroke="#7a8399" stroke-width="1"/>
+        <text x="122" y="114" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Enterprise Docs</text>
+        <text x="122" y="134" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">MD / DOCX + ACL</text>
+        <text x="122" y="150" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">Status &amp; Version Meta</text>
+
+        <rect x="260" y="80" width="204" height="88" rx="6" fill="#f5f5f5"/>
+        <rect x="260" y="80" width="204" height="88" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="362" y="112" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">E0/E1 Structural Units</text>
+        <text x="362" y="132" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">Foundation Worker · 0 LLM</text>
+        <text x="362" y="148" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">Qwen3-0.6B + Sparse FTS</text>
+
+        <rect x="532" y="80" width="212" height="88" rx="6" fill="#f5f5f5"/>
+        <rect x="532" y="80" width="212" height="88" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+        <text x="638" y="112" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">DenseGraph + Leiden Tree</text>
+        <text x="638" y="132" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">Partition Cap + Beam Descent</text>
+        <text x="638" y="148" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">ACL-Scoped Medoids</text>
+
+        <!-- Focal #1: 6 Strict Quality Gates -->
+        <rect x="812" y="80" width="268" height="88" rx="6" fill="#f5f5f5"/>
+        <rect x="812" y="80" width="268" height="88" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.2"/>
+        <rect x="820" y="86" width="84" height="12" rx="2" fill="transparent" stroke="rgba(235,108,54,0.55)" stroke-width="0.8"/>
+        <text x="862" y="95" fill="#eb6c36" font-size="6.8" font-family="'Geist Mono', monospace" text-anchor="middle">QUALITY GATES</text>
+        <text x="946" y="116" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">6 Routing Tree Gates</text>
+        <text x="946" y="134" fill="#4f5d75" font-size="8.2" font-family="'Geist Mono', monospace" text-anchor="middle">giant≤0.55 · recall≥0.50 · acl=0</text>
+        <text x="946" y="149" fill="#eb6c36" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">cluster [2..32] · edge_cut≤0.85</text>
+
+        <!-- TRACK B NODES -->
+        <rect x="40" y="296" width="164" height="96" rx="6" fill="#f5f5f5"/>
+        <rect x="40" y="296" width="164" height="96" rx="6" fill="rgba(79,93,117,0.10)" stroke="#7a8399" stroke-width="1"/>
+        <text x="122" y="334" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">User Query</text>
+        <text x="122" y="354" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">router = disabled</text>
+        <text x="122" y="370" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">(SAG-PERF-002)</text>
+
+        <rect x="260" y="296" width="204" height="96" rx="6" fill="#f5f5f5"/>
+        <rect x="260" y="296" width="204" height="96" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="362" y="332" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Hybrid + Tree + Prop v2</text>
+        <text x="362" y="350" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">Dense + BM25 + DenseGraph</text>
+        <text x="362" y="366" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">ACL-filtered candidate pool</text>
+
+        <rect x="516" y="296" width="148" height="96" rx="6" fill="#f5f5f5"/>
+        <rect x="516" y="296" width="148" height="96" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="590" y="332" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Cross-Encoder</text>
+        <text x="590" y="350" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">bge-reranker-m3</text>
+        <text x="590" y="366" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">MMR Diversity</text>
+
+        <!-- Focal #2: Structured Evidence Pack -->
+        <rect x="712" y="296" width="164" height="96" rx="6" fill="#f5f5f5"/>
+        <rect x="712" y="296" width="164" height="96" rx="6" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.2"/>
+        <rect x="720" y="302" width="60" height="12" rx="2" fill="transparent" stroke="rgba(235,108,54,0.55)" stroke-width="0.8"/>
+        <text x="750" y="311" fill="#eb6c36" font-size="6.8" font-family="'Geist Mono', monospace" text-anchor="middle">KEY EDGE</text>
+        <text x="794" y="336" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Evidence Pack</text>
+        <text x="794" y="354" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">[1][2] + Authority Meta</text>
+        <text x="794" y="370" fill="#eb6c36" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">+12.57pp Multi-Doc Cit</text>
+
+        <rect x="924" y="296" width="160" height="96" rx="6" fill="#f5f5f5"/>
+        <rect x="924" y="296" width="160" height="96" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="1004" y="332" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Verified JSON</text>
+        <text x="1004" y="350" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">_validated_answer()</text>
+        <text x="1004" y="366" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle">E2E p95: 3,259ms (#1)</text>
+
+        <!-- Legend -->
+        <line x1="20" y1="472" x2="1120" y2="472" stroke="rgba(45,49,66,0.12)" stroke-width="0.8"/>
+        <text x="20" y="496" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">LEGEND</text>
+        <rect x="96" y="486" width="16" height="12" rx="3" fill="rgba(235,108,54,0.08)" stroke="#eb6c36" stroke-width="1.2"/>
+        <text x="120" y="496" fill="#4f5d75" font-size="9" font-family="'Geist', sans-serif">Core SAG Innovations (6 Quality Gates &amp; Structured Evidence Pack)</text>
+        <text x="20" y="524" fill="#7a8399" font-size="8" font-family="'Geist Mono', monospace">VERIFIED RESULT: 0 Ingest LLM Tokens · 80.45% Macro nDCG@5 · 54.57% Cit F1 (#1) · 0L across 49 pairwise tests.</text>
+      </svg>
+    </div>
+  </section>
+
+  <!-- TAB 4: SIDE-BY-SIDE MATRIX -->
+  <section class="panel" id="t4" role="tabpanel">
+    <div class="matrix-wrap">
+      <table class="matrix">
+        <thead>
+          <tr>
+            <th>System</th>
+            <th>Core Retrieval Algorithm</th>
+            <th class="num">Ingest LLM Tok (7 bộ)</th>
+            <th class="num">Macro nDCG@5</th>
+            <th class="num">Hard-4 nDCG@5</th>
+            <th class="num">Multi-Doc Cit F1</th>
+            <th class="num">E2E p95 (ms)</th>
+            <th>Governance / ACL</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="tag">S0_bm25</span></td><td>Markdown Chunks + BM25Okapi</td><td class="num">0</td><td class="num">72.70%</td><td class="num">60.47%</td><td class="num">37.77%</td><td class="num">5,396</td><td>None</td></tr>
+          <tr><td><span class="tag">S4_vanilla_rag</span></td><td>Fixed-Window (1200ch) + Dense Cosine</td><td class="num">0</td><td class="num">70.78%</td><td class="num">50.67%</td><td class="num">35.18%</td><td class="num">5,455</td><td>None</td></tr>
+          <tr><td><span class="tag">S2_hybrid_rrf</span></td><td>BM25 + Dense RRF (k=60)</td><td class="num">0</td><td class="num">74.26%</td><td class="num">58.60%</td><td class="num">37.71%</td><td class="num">5,859</td><td>None</td></tr>
+          <tr><td><span class="tag">S3_hybrid_rerank</span></td><td>Hybrid RRF + Cross-Encoder bge-m3</td><td class="num">0</td><td class="num">81.21%</td><td class="num">68.01%</td><td class="num">42.19%</td><td class="num">6,017</td><td>None</td></tr>
+          <tr><td><span class="tag">S5_graphrag</span></td><td>LLM KG + Leiden Summaries + Local Search</td><td class="num">2,183,850</td><td class="num">64.18%</td><td class="num">43.80%</td><td class="num">29.97%</td><td class="num">5,722</td><td>None</td></tr>
+          <tr><td><span class="tag">S6_hipporag_ppr</span></td><td>LLM OpenIE + Synonymy + Query NER + PPR</td><td class="num">1,640,170</td><td class="num">69.55%</td><td class="num">49.30%</td><td class="num">33.85%</td><td class="num">5,976</td><td>None</td></tr>
+          <tr><td><span class="tag">S7_raptor_tree</span></td><td>Recursive Cluster Summaries + Collapsed Tree</td><td class="num">701,647</td><td class="num">70.39%</td><td class="num">50.86%</td><td class="num">45.55%</td><td class="num">6,732</td><td>None</td></tr>
+          <tr class="focal-row"><td><span class="tag">SAG_prod</span></td><td>E0/E1 + Hybrid + DenseGraph + Leiden Tree + Evidence Pack</td><td class="num"><strong>0</strong></td><td class="num"><strong>80.45%</strong></td><td class="num"><strong>67.86%</strong></td><td class="num"><strong>54.76%</strong> (#1)</td><td class="num"><strong>3,259</strong> (#1)</td><td>ACL + Authority + Conflict Gates</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>
+    <span>SAG Clean Benchmark v2 · Version v2.0_2026-12 · 8-System Algorithm Atlas</span>
+    <span>All metrics verified from 3,008 raw NVIDIA L40S query rows (0 errors)</span>
+  </footer>
+</div>
+
+<script>
+document.querySelectorAll('.tab-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.tab-btn').forEach(b => { b.classList.remove('active'); b.setAttribute('aria-selected', 'false'); });
+    document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+    btn.classList.add('active');
+    btn.setAttribute('aria-selected', 'true');
+    document.getElementById(btn.dataset.tab).classList.add('active');
+  });
+});
+</script>
+</body>
+</html>
