@@ -21,9 +21,9 @@
 3. **[03_scoring_verification_algorithm.html](./diagrams/03_scoring_verification_algorithm.html)** — **Sơ đồ chuyên biệt minh họa Thuật toán Chấm điểm & Kiểm toán 5 tầng** (Fixed-K BEIR/MTEB, Nhánh Refusal/Inline Citation, Bất biến độ trễ, Paired Bootstrap 2,000 mẫu, kèm **Ví dụ tính toán từng bước Worked Trace** so sánh trực diện với lỗi `flexible_k` cũ).
 4. **[04_benchmark_results_dataviz.html](./diagrams/04_benchmark_results_dataviz.html)** — Bảng điều khiển biểu đồ dữ liệu thực đo (bảng màu kiểm định chuẩn `validate_palette.js` WCAG/CVD: Macro vs Hard-4 `nDCG@5`, biểu đồ đảo chiều **Flat vs Deep Crossover**, đường biên **Pareto Efficiency**, và **Heatmap 7×8** kèm bảng số liệu ẩn/hiện).
 
-### 3. Dữ liệu chứng thực đi kèm (`data/`)
-- [`data/master_summary.csv`](./data/master_summary.csv) — 56 dòng dữ liệu phẳng (7 datasets × 8 systems).
-- [`data/flat_vs_deep_breakdown.json`](./data/flat_vs_deep_breakdown.json) — Phân tách 319 câu hỏi theo `|G|=1` vs `|G|≥2`, `single_hop`, `multi_hop`, `contradiction`, `Hard-4` kèm Paired Bootstrap p-value.
-- [`data/sag_ablation_retrievalci_v0.json`](./data/sag_ablation_retrievalci_v0.json) — Dữ liệu Ablation Study (`S1_dense`, `SAG_base`, `SAG_graph_tree`/`SAG_prod`, `SAG_full`).
-- [`data/verification_100pct_certificate.json`](./data/verification_100pct_certificate.json) — Chứng chỉ tái tính độc lập 3,008 dòng JSONL.
-- [`data/master_forensic_audit.json`](./data/master_forensic_audit.json) — Chứng chỉ đồng nhất phần cứng, mô hình và cổng chống rò rỉ.
+### 3. Dữ liệu chứng thực đi kèm (`metrics/`)
+- [`metrics/master_summary.csv`](./metrics/master_summary.csv) — 56 dòng dữ liệu phẳng (7 datasets × 8 systems).
+- [`metrics/flat_vs_deep_breakdown.json`](./metrics/flat_vs_deep_breakdown.json) — Phân tách 319 câu hỏi theo `|G|=1` vs `|G|≥2`, `single_hop`, `multi_hop`, `contradiction`, `Hard-4` kèm Paired Bootstrap p-value.
+- [`metrics/sag_ablation_retrievalci_v0.json`](./metrics/sag_ablation_retrievalci_v0.json) — Dữ liệu Ablation Study (`S1_dense`, `SAG_base`, `SAG_graph_tree`/`SAG_prod`, `SAG_full`).
+- [`metrics/verification_100pct_certificate.json`](./metrics/verification_100pct_certificate.json) — Chứng chỉ tái tính độc lập 3,008 dòng JSONL.
+- [`metrics/master_forensic_audit.json`](./metrics/master_forensic_audit.json) — Chứng chỉ đồng nhất phần cứng, mô hình và cổng chống rò rỉ.

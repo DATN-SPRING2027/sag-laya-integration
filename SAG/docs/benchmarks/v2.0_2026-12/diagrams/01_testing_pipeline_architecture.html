@@ -491,7 +491,7 @@ const DRAWER_DB = {
   datasets: {
     zone: "ZONE 1 · CLEAN CORPUS MATERIALIZATION",
     title: "7 Clean Benchmark Datasets",
-    path: "Dataset/benchmark_v2/data/loader.py",
+    path: "Dataset/benchmark_v2/metrics/loader.py",
     invariants: [
       "Tổng 885 tài liệu nguyên văn (không cắt cụt [:900]/[:1200]) và 326 câu hỏi đánh giá (EN + VI).",
       "Xây dựng corpus hoàn toàn tách rời khỏi evaluation/*.jsonl và giữ nguyên toàn bộ tập đa tài liệu gold.",
@@ -502,7 +502,7 @@ const DRAWER_DB = {
   antileak: {
     zone: "ZONE 1 · MANDATORY INTEGRITY GATE",
     title: "Zero-Leakage & SHA-256 Gate",
-    path: "Dataset/benchmark_v2/data/anti_leakage.py",
+    path: "Dataset/benchmark_v2/metrics/anti_leakage.py",
     invariants: [
       "Kiểm tra không có văn bản câu hỏi/đáp án rò rỉ vào corpus; xác nhận mọi gold_doc_id tồn tại trong corpus.",
       "Đóng dấu SHA-256 cho cả tập tài liệu (corpus_sha256) và tập câu hỏi (questions_sha256).",
@@ -585,7 +585,7 @@ const DRAWER_DB = {
       "Lưu toàn bộ raw data + audit JSONL trên Dataset PR #25 và báo cáo + 4 diagram chuẩn trên SAG docs.",
       "Bắt buộc pass 100% GitHub Actions CI trước khi duyệt merge."
     ],
-    code: `SAG/docs/benchmarks/v2.0_2026-12/\n  ├── 01_FULL_BENCHMARK_TESTING_REPORT.md\n  ├── 02_MONTHLY_TESTING_RUNBOOK_SOP.md\n  ├── data/ & diagrams/`
+    code: `SAG/docs/benchmarks/v2.0_2026-12/\n  ├── 01_FULL_BENCHMARK_TESTING_REPORT.md\n  ├── 02_MONTHLY_TESTING_RUNBOOK_SOP.md\n  ├── metrics/ & diagrams/`
   }
 };
 
