@@ -1188,7 +1188,7 @@ async def route_query_async(
             degraded_reason=None,
         )
 
-    if not scoped and _match_fast_chitchat(cleaned):
+    if use_cache and not scoped and _match_fast_chitchat(cleaned):
         return UnifiedRouteDecision(
             query=query,
             coarse_intent="CHAT",
