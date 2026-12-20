@@ -517,9 +517,26 @@ def route_snapshot(
                 or last_margin < policy.decisive_margin
             )
             if uncertain:
-                selected = ranked[: policy.beam_width]
+                beam = ranked[: policy.beam_width]
                 broad_route = True
                 reason_code = "ROUTE_UNCERTAIN_BROADENED"
+                beam_leaf_ids = {
+                    leaf for profile in beam for leaf in descendant_leaves(profile.node_id)
+                }
+                if len(beam_leaf_ids) > policy.membership_limit:
+                    next_frontier: list[NodeProfile] = []
+                    expanded_any = False
+                    for profile in beam:
+                        sub = children.get(profile.node_id, [])
+                        if not profile.is_leaf and sub:
+                            next_frontier.extend(sub)
+                            expanded_any = True
+                        else:
+                            next_frontier.append(profile)
+                    if expanded_any:
+                        frontier = next_frontier
+                        continue
+                selected = beam
                 break
 
             current = ranked[0]

@@ -295,6 +295,13 @@ def _build_synthetic_probe_queries(units: list, *, max_probes: int = 16) -> list
         query_text = " ".join(top_terms).strip()
         if not query_text:
             continue
+        raw_dense = features.get("dense")
+        dense_vec: tuple[float, ...] | None = None
+        if isinstance(raw_dense, (list, tuple)) and raw_dense:
+            try:
+                dense_vec = tuple(float(v) for v in raw_dense)
+            except (TypeError, ValueError):
+                dense_vec = None
         auth_sources = sources_by_partition.get(str(unit.security_partition_id), (str(unit.source_id),))
         probes.append(
             CorpusQuery(
@@ -304,6 +311,7 @@ def _build_synthetic_probe_queries(units: list, *, max_probes: int = 16) -> list
                 partition_id=str(unit.security_partition_id),
                 authorized_source_ids=auth_sources,
                 k=10,
+                query_vector=dense_vec,
             )
         )
     return probes

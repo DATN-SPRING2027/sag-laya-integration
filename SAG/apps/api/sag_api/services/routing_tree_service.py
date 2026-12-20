@@ -341,18 +341,38 @@ def _partition(
         if remaining_levels is not None
         else None
     )
+    giant_cap = (
+        math.floor(config.max_giant_ratio * len(unit_ids))
+        if config.max_giant_ratio < 1.0
+        else None
+    )
+    max_valid_children = min(config.max_children, len(unit_ids) // config.min_cluster_size)
     effective_max_size = max(
         config.max_cluster_size,
         math.ceil(len(unit_ids) / config.max_children),
     )
     if subtree_cap is not None and subtree_cap >= config.min_cluster_size:
         effective_max_size = min(effective_max_size, subtree_cap)
+    if (
+        giant_cap is not None
+        and giant_cap >= config.min_cluster_size
+        and max_valid_children >= 2
+        and len(unit_ids) <= max_valid_children * giant_cap
+    ):
+        effective_max_size = min(effective_max_size, giant_cap)
     merge_cap = max(
         effective_max_size,
         math.ceil(2.0 * len(unit_ids) / config.max_children),
     )
     if subtree_cap is not None and subtree_cap >= config.min_cluster_size:
         merge_cap = min(merge_cap, subtree_cap)
+    if (
+        giant_cap is not None
+        and giant_cap >= config.min_cluster_size
+        and max_valid_children >= 2
+        and len(unit_ids) <= max_valid_children * giant_cap
+    ):
+        merge_cap = min(merge_cap, giant_cap)
 
     indices = {unit_id: index for index, unit_id in enumerate(unit_ids)}
     graph_pairs = sorted(edge_weights.items())
@@ -462,16 +482,53 @@ def _partition(
         balanced[target_index] = tuple(sorted(balanced[target_index] + small))
         balanced.pop(small_index)
 
-    # Guarantee child subtree capacity at depth (e.g., depth == max_depth - 1 -> leaves <= max_cluster_size)
-    # while keeping Leiden community members contiguous when a boundary rebalance is required.
-    if (
-        subtree_cap is not None
-        and any(len(group) > subtree_cap for group in balanced)
-        and len(unit_ids) <= config.max_children * subtree_cap
-    ):
-        ordered = [uid for group in balanced for uid in group]
-        count = min(config.max_children, max(2, math.ceil(len(unit_ids) / subtree_cap)))
-        balanced = [tuple(sorted(part)) for part in _balanced_chunks(ordered, count)]
+    # Guard against singleton repair collapsing an oversized node back into a single unsplit group
+    # (which would otherwise leave an illegal leaf > max_cluster_size violating cluster_constraints).
+    if len(balanced) <= 1 and len(unit_ids) > config.target_cluster_size and max_valid_children >= 2:
+        count = min(
+            max_valid_children,
+            max(2, math.ceil(len(unit_ids) / config.target_cluster_size)),
+        )
+        balanced = [tuple(part) for part in _balanced_chunks(sorted(unit_ids), count)]
+
+    # Guarantee child capacity ceilings (both subtree_cap at depth and max_giant_ratio)
+    # while preserving intact Leiden communities whenever individual splits fit within max_children.
+    feasible_caps = [
+        cap
+        for cap in (subtree_cap, giant_cap)
+        if cap is not None
+        and cap >= config.min_cluster_size
+        and max_valid_children >= 2
+        and len(unit_ids) <= max_valid_children * cap
+    ]
+    hard_cap = min(feasible_caps) if feasible_caps else None
+    if hard_cap is not None and any(len(group) > hard_cap for group in balanced):
+        split_groups: list[tuple[str, ...]] = []
+        split_ok = True
+        for group in balanced:
+            if len(group) <= hard_cap:
+                split_groups.append(group)
+                continue
+            parts_needed = math.ceil(len(group) / hard_cap)
+            if len(group) // parts_needed < config.min_cluster_size:
+                split_ok = False
+                break
+            split_groups.extend(
+                tuple(sorted(part)) for part in _balanced_chunks(list(group), parts_needed)
+            )
+        if (
+            split_ok
+            and 2 <= len(split_groups) <= config.max_children
+            and all(config.min_cluster_size <= len(g) <= hard_cap for g in split_groups)
+        ):
+            balanced = split_groups
+        else:
+            ordered = [uid for group in balanced for uid in group]
+            count = min(
+                max_valid_children,
+                max(2, len(balanced), math.ceil(len(unit_ids) / hard_cap)),
+            )
+            balanced = [tuple(sorted(part)) for part in _balanced_chunks(ordered, count)]
 
     return sorted(balanced, key=lambda group: group[0])
 

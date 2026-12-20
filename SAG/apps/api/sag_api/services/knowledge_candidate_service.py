@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
@@ -45,7 +46,11 @@ from sag_api.services.routing_tree_service import (
     _walk,
 )
 from sag_api.services.tree_publish_service import _checksum_manifest, _routing_profile_payload
-from sag_api.services.tree_query_snapshot_service import _query_signal_scores
+from sag_api.services.tree_query_snapshot_service import (
+    _normalize_unit_vector,
+    _query_signal_scores,
+    _sumprod,
+)
 
 
 class CorpusQuery(BaseModel):
@@ -57,6 +62,7 @@ class CorpusQuery(BaseModel):
     partition_id: str = Field(min_length=1)
     authorized_source_ids: tuple[str, ...] = Field(min_length=1)
     k: int = Field(default=10, ge=1, le=100)
+    query_vector: tuple[float, ...] | None = None
 
 
 def routing_unit(unit: KnowledgeUnit) -> KnowledgeUnitInput:
@@ -85,7 +91,10 @@ def benchmark_routes(
     config_version = manifest_meta["config_version"]
     manifest_checksum = manifest_meta["checksum"]
     all_nodes = tuple(_walk(snapshot.roots))
-    scoped_node_cache: dict[tuple[str, str], tuple[int, dict[str, list]] | None] = {}
+    scoped_node_cache: dict[
+        tuple[str, str], tuple[int, dict[str, list], tuple[float, ...] | None] | None
+    ] = {}
+    unit_norm_dense_cache: dict[str, tuple[float, ...] | None] = {}
     cases, evidence = [], []
     for query in sorted(queries, key=lambda q: q.query_id):
         target = unit_map.get(query.target_unit_id)
@@ -108,7 +117,8 @@ def benchmark_routes(
             "document_version_ids": sorted({u.document_version_id for u in accessible.values()}),
         }
         fingerprint = scope_fingerprint(scope)
-        profiles = []
+        query_unit_vec = _normalize_unit_vector(query.query_vector) if query.query_vector else None
+        raw_nodes: list[tuple[object, int, dict[str, float], float | None]] = []
         for node in all_nodes:
             cache_key = (fingerprint, node.node_id)
             if cache_key not in scoped_node_cache:
@@ -122,6 +132,7 @@ def benchmark_routes(
                             "sparse": [list(item) for item in node.profile.sparse],
                             "entities": list(node.profile.entities),
                         },
+                        _normalize_unit_vector(node.profile.dense_medoid),
                     )
                 else:
                     # Recompute from authorized members BEFORE beam scoring (also tests Source revocation).
@@ -131,7 +142,7 @@ def benchmark_routes(
                             u.tenant_id,
                             u.project_id,
                             u.security_partition_id,
-                            (),
+                            tuple(u.features_json.get("dense") or ()),
                             tuple((t, float(w)) for t, w in u.features_json["sparse"]),
                             tuple(u.features_json["entities"]),
                             u.valid_from,
@@ -146,12 +157,51 @@ def benchmark_routes(
                             "sparse": [list(item) for item in profile.sparse],
                             "entities": list(profile.entities),
                         },
+                        _normalize_unit_vector(profile.dense_medoid),
                     )
             cached_node = scoped_node_cache[cache_key]
             if cached_node is None:
                 continue
-            member_count, profile_dict = cached_node
-            scores = _query_signal_scores(query.query, profile_dict)
+            member_count, profile_dict, norm_medoid = cached_node
+            node_raw = _query_signal_scores(query.query, profile_dict)
+            cos_val: float | None = None
+            if (
+                query_unit_vec is not None
+                and norm_medoid is not None
+                and len(query_unit_vec) == len(norm_medoid)
+            ):
+                c = _sumprod(query_unit_vec, norm_medoid)
+                if math.isfinite(c):
+                    cos_val = c
+            raw_nodes.append((node, member_count, node_raw, cos_val))
+
+        # Mirror live tree_query_snapshot_service signal calibration (dense baseline calibration + sparse/entity gating).
+        has_dense = bool(raw_nodes) and all(item[3] is not None for item in raw_nodes)
+        dense_by_node: dict[str, float] = {}
+        if has_dense:
+            cos_vals = [float(item[3]) for item in raw_nodes if item[3] is not None]
+            min_cos = min(cos_vals)
+            max_cos = max(cos_vals)
+            if len(cos_vals) >= 2 and (max_cos - min_cos) >= 0.06:
+                floor = max(0.0, min(0.60, min_cos * 0.95))
+                denom = max(1e-6, 1.0 - floor)
+                for node, _cnt, _raw, c in raw_nodes:
+                    dense_by_node[node.node_id] = max(0.0, min(1.0, (float(c) - floor) / denom))
+            else:
+                for node, _cnt, _raw, c in raw_nodes:
+                    dense_by_node[node.node_id] = max(0.0, min(1.0, float(c)))
+
+        max_entity = max((item[2].get("entity", 0.0) for item in raw_nodes), default=0.0)
+        max_sparse = max((item[2].get("sparse", 0.0) for item in raw_nodes), default=0.0)
+        profiles = []
+        for node, member_count, node_raw, _c in raw_nodes:
+            scores: dict[str, float] = {}
+            if has_dense:
+                scores["dense"] = dense_by_node[node.node_id]
+            if max_sparse > 0.0 or not has_dense:
+                scores["sparse"] = node_raw.get("sparse", 0.0)
+            if max_entity > 0.0:
+                scores["entity"] = node_raw.get("entity", 0.0)
             profiles.append(
                 NodeProfile(
                     node_id=node.node_id,
@@ -188,17 +238,33 @@ def benchmark_routes(
             if uid in accessible
         }
         query_terms = set(terms(query.query))
+
+        def _rank_score(
+            uid: str,
+            *,
+            _accessible=accessible,
+            _query_terms=query_terms,
+            _query_unit_vec=query_unit_vec,
+        ) -> float:
+            feats = _accessible[uid].features_json
+            sparse_sum = sum(weight for term, weight in feats["sparse"] if term in _query_terms)
+            if _query_unit_vec is None:
+                return sparse_sum
+            if uid not in unit_norm_dense_cache:
+                unit_norm_dense_cache[uid] = _normalize_unit_vector(feats.get("dense"))
+            u_vec = unit_norm_dense_cache[uid]
+            if u_vec is not None and len(u_vec) == len(_query_unit_vec):
+                return sparse_sum + 2.0 * max(0.0, _sumprod(_query_unit_vec, u_vec))
+            return sparse_sum
+
         ranked = sorted(
             membership,
-            key=lambda uid: (
-                -sum(weight for term, weight in accessible[uid].features_json["sparse"] if term in query_terms),
-                uid,
-            ),
+            key=lambda uid: (-_rank_score(uid), uid),
         )
         cases.append(RoutingBenchmarkCase(query.query_id, query.target_unit_id, tuple(ranked), query.k))
         evidence.append(
             {
-                **query.model_dump(mode="json"),
+                **query.model_dump(mode="json", exclude={"query_vector"}),
                 "routed_unit_ids": ranked[: query.k],
                 "candidate_count": len(ranked),
                 "authorized_count": len(accessible),
