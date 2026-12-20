@@ -1,0 +1,437 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SAG Benchmark v2.0 (2026-12) — Biểu đồ Dữ liệu Thực đo 7 Datasets × 8 Systems</title>
+<style>
+  /* SAG Benchmark v2.0 Light-Mode Chart Tokens */
+  .viz-root {
+    color-scheme: light;
+    --page-bg: #f9f9f7;
+    --surface-1: #fcfcfb;
+    --card-bg: #ffffff;
+    --text-primary: #0b0b0b;
+    --text-secondary: #52514e;
+    --text-muted: #898781;
+    --gridline: #e1e0d9;
+    --axis: #c3c2b7;
+    --border: rgba(11, 11, 11, 0.10);
+    --c-blue: #2a78d6;
+    --c-orange: #eb6834;
+    --c-aqua: #1baf7a;
+    --good-text: #006300;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--page-bg);
+    color: var(--text-primary);
+    font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.45;
+    padding: 2rem 1.75rem 3.5rem;
+  }
+  .wrap { max-width: 1180px; margin: 0 auto; }
+  header { margin-bottom: 1.5rem; }
+  .eyebrow {
+    font-size: 0.72rem; font-weight: 600; letter-spacing: 0.12em;
+    text-transform: uppercase; color: var(--text-muted); margin-bottom: 0.35rem;
+  }
+  h1 { font-size: 1.7rem; font-weight: 700; letter-spacing: -0.02em; margin-bottom: 0.4rem; }
+  .sub { color: var(--text-secondary); font-size: 0.92rem; max-width: 82ch; }
+  .kpi-row {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 0.9rem; margin: 1.25rem 0 1.6rem;
+  }
+  @media (max-width: 860px) { .kpi-row { grid-template-columns: repeat(2, 1fr); } }
+  .kpi {
+    background: var(--surface-1); border: 1px solid var(--border);
+    border-radius: 8px; padding: 1rem 1.1rem;
+  }
+  .kpi-label { font-size: 0.75rem; font-weight: 600; color: var(--text-secondary); margin-bottom: 0.25rem; }
+  .kpi-val { font-size: 1.65rem; font-weight: 700; letter-spacing: -0.02em; color: var(--text-primary); }
+  .kpi-note { font-size: 0.76rem; color: var(--text-muted); margin-top: 0.25rem; }
+  .kpi-note .pos { color: var(--good-text); font-weight: 600; }
+  .panel {
+    background: var(--surface-1); border: 1px solid var(--border);
+    border-radius: 8px; padding: 1.25rem 1.35rem; margin-bottom: 1.25rem;
+  }
+  .panel-head {
+    display: flex; justify-content: space-between; align-items: flex-start;
+    flex-wrap: wrap; gap: 0.75rem; margin-bottom: 0.9rem;
+  }
+  .panel h2 { font-size: 1.05rem; font-weight: 700; color: var(--text-primary); }
+  .panel .desc { font-size: 0.83rem; color: var(--text-secondary); margin-top: 0.15rem; }
+  .legend {
+    display: flex; flex-wrap: wrap; gap: 0.9rem; align-items: center;
+    font-size: 0.78rem; color: var(--text-secondary);
+  }
+  .leg-item { display: inline-flex; align-items: center; gap: 0.38rem; }
+  .swatch { width: 10px; height: 10px; border-radius: 2px; flex-shrink: 0; }
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 1.25rem; }
+  @media (max-width: 920px) { .two-col { grid-template-columns: 1fr; } }
+  svg.chart { display: block; width: 100%; height: auto; overflow: visible; }
+  .toggle-btn {
+    border: 1px solid var(--border); background: #ffffff; color: var(--text-primary);
+    font-size: 0.78rem; font-weight: 600; padding: 0.35rem 0.7rem; border-radius: 6px; cursor: pointer;
+  }
+  .toggle-btn:hover { background: var(--page-bg); }
+  .table-wrap { overflow-x: auto; margin-top: 0.9rem; display: none; }
+  .table-wrap.open { display: block; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+  th, td { padding: 0.5rem 0.65rem; border-bottom: 1px solid var(--gridline); text-align: right; }
+  th:first-child, td:first-child { text-align: left; font-weight: 600; }
+  th { background: var(--page-bg); color: var(--text-secondary); font-size: 0.74rem; }
+  tr.hl { background: rgba(235, 104, 52, 0.08); }
+  .tooltip {
+    position: fixed; pointer-events: none; z-index: 60;
+    background: #ffffff; color: var(--text-primary);
+    border: 1px solid var(--axis); border-radius: 6px;
+    padding: 0.5rem 0.7rem; font-size: 0.78rem; line-height: 1.4;
+    opacity: 0; transition: opacity 0.12s ease; max-width: 280px;
+  }
+  .tooltip.show { opacity: 1; }
+  footer {
+    margin-top: 1.5rem; padding-top: 0.85rem; border-top: 1px solid var(--gridline);
+    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 0.5rem;
+    font-size: 0.74rem; color: var(--text-muted);
+  }
+</style>
+</head>
+<body class="viz-root" data-palette="#2a78d6,#eb6834,#1baf7a">
+<div class="wrap">
+  <header>
+    <p class="eyebrow">SAG BENCHMARK V2.0 · RELEASE 2026-12 · NVIDIA L40S RESULTS</p>
+    <h1>7 Datasets × 8 Systems — Same-Hardware Performance &amp; Depth Crossover</h1>
+    <p class="sub">
+      Số liệu thực đo trên cùng 1 GPU Modal NVIDIA L40S (Qwen3-Embedding-0.6B · bge-reranker-v2-m3 · Qwen2.5-7B-Instruct temp=0.0), tái kiểm toán 100% từ 3,008 lượt truy vấn thô. Di chuột vào từng cột, điểm hoặc ô để xem chi tiết.
+    </p>
+  </header>
+
+  <section class="kpi-row" aria-label="Headline benchmark KPIs">
+    <div class="kpi">
+      <div class="kpi-label">SAG_prod Macro nDCG@5 (7 bộ)</div>
+      <div class="kpi-val">80.45%</div>
+      <div class="kpi-note"><span class="pos">0L / 49 pairs</span> (hòa S3 7/7; thắng Graph/Tree 5/7)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Multi-Doc Citation F1 (|G| ≥ 2)</div>
+      <div class="kpi-val">54.76%</div>
+      <div class="kpi-note"><span class="pos">+12.57pp vs S3</span> (p = 0.0010 · n = 88)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">E2E Tail Latency p95 (Avg 7 bộ)</div>
+      <div class="kpi-val">3,259 ms</div>
+      <div class="kpi-note"><span class="pos">Nhanh nhất bảng</span> (1.85× nhanh hơn S3 6,017ms)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">SAG_prod Ingest LLM Tokens</div>
+      <div class="kpi-val">0 tok</div>
+      <div class="kpi-note">so với 2.18M (S5) · 1.64M (S6) · 702k (S7)</div>
+    </div>
+  </section>
+
+  <!-- CHART 1 -->
+  <section class="panel">
+    <div class="panel-head">
+      <div>
+        <h2>1. Retrieval Accuracy — Macro (All 7 Datasets) vs Hard-4 Enterprise (org1–org4)</h2>
+        <p class="desc">nDCG@5 (Fixed-K). Trên 4 bộ doanh nghiệp khó, các hệ thống Graph/Tree dùng LLM 7B tụt sâu (43.8–50.9%), trong khi SAG_prod (67.86%) giữ ngang S3_hybrid_rerank (68.01%).</p>
+      </div>
+      <div class="legend" aria-label="Chart 1 legend">
+        <span class="leg-item"><span class="swatch" style="background:var(--c-blue)"></span>Macro nDCG@5 (7 bộ)</span>
+        <span class="leg-item"><span class="swatch" style="background:var(--c-orange)"></span>Hard-4 Enterprise nDCG@5</span>
+      </div>
+    </div>
+    <svg id="chart-ndcg" class="chart" viewBox="0 0 1100 356" role="img" aria-label="Grouped bar chart comparing Macro and Hard-4 nDCG@5 across all 8 systems"></svg>
+  </section>
+
+  <!-- CHART 2 -->
+  <section class="panel">
+    <div class="panel-head">
+      <div>
+        <h2>2. Flat vs Deep Query Crossover — Grounded Citation F1</h2>
+        <p class="desc">Khi chuyển từ câu phẳng 1 tài liệu (|G|=1) sang câu đa tài liệu (|G| ≥ 2) và suy luận đa bước (multi_hop), S3_hybrid_rerank tụt −14.16pp còn SAG_prod dẫn trước +12.57pp (p = 0.0010) và +13.72pp (p = 0.0030).</p>
+      </div>
+      <div class="legend" aria-label="Chart 2 legend">
+        <span class="leg-item"><span class="swatch" style="background:var(--c-orange)"></span>SAG_prod (0 ingest LLM)</span>
+        <span class="leg-item"><span class="swatch" style="background:var(--c-blue)"></span>S3_hybrid_rerank</span>
+        <span class="leg-item"><span class="swatch" style="background:var(--c-aqua)"></span>S7_raptor_tree (Best Graph/Tree)</span>
+      </div>
+    </div>
+    <svg id="chart-crossover" class="chart" viewBox="0 0 1100 310" role="img" aria-label="Grouped bar chart showing Citation F1 crossover from flat single-doc queries to deep multi-doc, multi-hop, and contradiction queries"></svg>
+  </section>
+
+  <!-- CHART 3 -->
+  <div class="two-col">
+    <section class="panel">
+      <div class="panel-head">
+        <div>
+          <h2>3A. Quality vs Ingest LLM Cost (Hard-4 nDCG@5)</h2>
+          <p class="desc">Tổng LLM tokens nạp 885 tài liệu so với độ chính xác trên 4 bộ khó (góc trên-trái tối ưu hơn).</p>
+        </div>
+      </div>
+      <svg id="chart-pareto-tok" class="chart" viewBox="0 0 530 300" role="img" aria-label="Scatter plot of Hard-4 nDCG@5 versus Total Ingest LLM Tokens"></svg>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <div>
+          <h2>3B. Grounding vs Tail Latency (Cit F1 vs E2E p95)</h2>
+          <p class="desc">Độ trễ đuôi E2E p95 trung bình (ms) so với Macro Citation F1; SAG_prod nằm tách biệt ở biên tối ưu trên-trái.</p>
+        </div>
+      </div>
+      <svg id="chart-pareto-lat" class="chart" viewBox="0 0 530 300" role="img" aria-label="Scatter plot of Macro Citation F1 versus average E2E p95 latency"></svg>
+    </section>
+  </div>
+
+  <!-- CHART 4 -->
+  <section class="panel">
+    <div class="panel-head">
+      <div>
+        <h2>4. Full 7-Dataset × 8-System nDCG@5 Matrix</h2>
+        <p class="desc">Điểm nDCG@5 (Fixed-K) theo từng bộ dữ liệu; sắc độ đậm hơn biểu thị điểm cao hơn. SAG_prod đạt 0 trận thua có ý nghĩa thống kê trên 49 cặp đối đầu.</p>
+      </div>
+      <button class="toggle-btn" id="toggle-table" type="button">Hiện / Ẩn Bảng Số Liệu Đầy Đủ</button>
+    </div>
+    <svg id="chart-heatmap" class="chart" viewBox="0 0 1100 330" role="img" aria-label="Heatmap of nDCG@5 across all 7 datasets and 8 systems"></svg>
+
+    <div class="table-wrap" id="data-table-wrap">
+      <table aria-label="Complete 7-dataset by 8-system verified benchmark table">
+        <thead>
+          <tr>
+            <th>System</th><th>retrievalci_v0</th><th>vn_mteb</th><th>wixqa</th><th>org1</th><th>org2</th><th>org3</th><th>org4</th><th>Macro (7)</th><th>Hard-4</th><th>Cit F1</th><th>E2E p95</th><th>Ingest LLM</th>
+          </tr>
+        </thead>
+        <tbody id="data-table-body"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>
+    <span>SAG Monthly Benchmark · Release v2.0_2026-12 · NVIDIA L40S (3,008 verified queries)</span>
+    <span>SAG/docs/benchmarks/v2.0_2026-12/metrics/{master_summary.csv, flat_vs_deep_breakdown.json}</span>
+  </footer>
+</div>
+
+<div class="tooltip" id="tip" role="status" aria-live="polite"></div>
+
+<script>
+const SYSTEMS = [
+  { id: "SAG_prod",         label: "SAG_prod",         macro: 80.45, hard4: 67.86, cit: 54.57, p95: 3258.6, tok: 0,       ds: [98.92,97.84,94.95,72.21,63.84,72.87,62.53], group: "sag" },
+  { id: "S3_hybrid_rerank", label: "S3_hybrid_rerank", macro: 81.21, hard4: 68.01, cit: 51.80, p95: 6016.8, tok: 0,       ds: [99.39,99.26,97.75,73.31,66.74,71.25,60.76], group: "rag" },
+  { id: "S2_hybrid_rrf",    label: "S2_hybrid_rrf",    macro: 74.26, hard4: 58.60, cit: 46.97, p95: 5859.1, tok: 0,       ds: [97.48,96.33,91.62,64.74,53.44,60.99,55.24], group: "rag" },
+  { id: "S0_bm25",          label: "S0_bm25",          macro: 72.70, hard4: 60.47, cit: 47.99, p95: 5395.8, tok: 0,       ds: [97.30,95.48,74.20,62.22,57.97,63.63,58.07], group: "rag" },
+  { id: "S4_vanilla_rag",   label: "S4_vanilla_rag",   macro: 70.78, hard4: 50.67, cit: 45.61, p95: 5455.1, tok: 0,       ds: [97.53,97.93,97.35,52.63,49.23,55.45,45.35], group: "rag" },
+  { id: "S7_raptor_tree",   label: "S7_raptor_tree",   macro: 70.39, hard4: 50.86, cit: 53.00, p95: 6732.0, tok: 701647,  ds: [95.30,96.45,97.54,55.55,45.90,53.72,48.25], group: "graph" },
+  { id: "S6_hipporag_ppr",  label: "S6_hipporag_ppr",  macro: 69.55, hard4: 49.30, cit: 41.75, p95: 5976.2, tok: 1640170, ds: [95.48,96.61,97.54,56.74,41.65,54.08,44.75], group: "graph" },
+  { id: "S5_graphrag",      label: "S5_graphrag",      macro: 64.18, hard4: 43.80, cit: 42.45, p95: 5722.2, tok: 2183850, ds: [88.43,94.55,91.06,35.51,48.44,47.39,43.87], group: "graph" }
+];
+const DS_NAMES = ["retrievalci_v0", "vn_mteb", "wixqa", "org1_northstar", "org2_nova", "org3_cloudops", "org4_mediflow"];
+
+const CROSSOVER = [
+  { label: "Flat 1-Doc (|G| = 1, n = 231)",      sag: 52.38, s3: 56.35, s7: 53.03, note: "SAG − S3: −3.97pp (p = 0.174, hòa)" },
+  { label: "Deep Multi-Doc (|G| ≥ 2, n = 88)",   sag: 54.76, s3: 42.19, s7: 45.55, note: "SAG − S3: +12.57pp (p = 0.0010, sig.)" },
+  { label: "Multi-Hop Reasoning (n = 77)",       sag: 56.31, s3: 42.59, s7: 47.00, note: "SAG − S3: +13.72pp (p = 0.0030, sig.)" },
+  { label: "Contradiction / Version (n = 26)",   sag: 44.87, s3: 35.90, s7: 38.08, note: "SAG − S3: +8.97pp (nDCG +3.36pp)" }
+];
+
+const tip = document.getElementById("tip");
+function showTip(e, html) {
+  tip.innerHTML = html;
+  tip.classList.add("show");
+  const x = Math.min(window.innerWidth - 290, e.clientX + 14);
+  const y = Math.min(window.innerHeight - 110, e.clientY + 14);
+  tip.style.left = x + "px";
+  tip.style.top = y + "px";
+}
+function hideTip() { tip.classList.remove("show"); }
+function el(tag, attrs, parent) {
+  const n = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs || {})) n.setAttribute(k, v);
+  if (parent) parent.appendChild(n);
+  return n;
+}
+
+/* CHART 1: Macro vs Hard-4 Horizontal Bars */
+(function renderChart1() {
+  const svg = document.getElementById("chart-ndcg");
+  const L = 152, R = 1040, T = 18, rowH = 40;
+  for (let p = 0; p <= 100; p += 20) {
+    const x = L + (R - L) * (p / 100);
+    el("line", { x1: x, y1: T, x2: x, y2: T + SYSTEMS.length * rowH, stroke: p === 0 ? "#c3c2b7" : "#e1e0d9", "stroke-width": 1 }, svg);
+    const t = el("text", { x, y: T + SYSTEMS.length * rowH + 18, "text-anchor": "middle", fill: "#898781", "font-size": 11 }, svg);
+    t.textContent = p + "%";
+  }
+  SYSTEMS.forEach((s, i) => {
+    const y0 = T + i * rowH + 6;
+    const lbl = el("text", { x: L - 10, y: y0 + 17, "text-anchor": "end", fill: s.id === "SAG_prod" ? "#0b0b0b" : "#52514e", "font-size": 12, "font-weight": s.id === "SAG_prod" ? "700" : "500" }, svg);
+    lbl.textContent = s.label;
+    const w1 = (R - L) * (s.macro / 100);
+    const w2 = (R - L) * (s.hard4 / 100);
+    const b1 = el("rect", { x: L, y: y0, width: w1, height: 12, rx: 3, fill: "#2a78d6", style: "cursor:pointer" }, svg);
+    const b2 = el("rect", { x: L, y: y0 + 14, width: w2, height: 12, rx: 3, fill: "#eb6834", style: "cursor:pointer" }, svg);
+    const t1 = el("text", { x: L + w1 + 6, y: y0 + 10, fill: "#0b0b0b", "font-size": 10.5, "font-weight": s.id === "SAG_prod" ? "700" : "500" }, svg);
+    t1.textContent = s.macro.toFixed(2) + "%";
+    const t2 = el("text", { x: L + w2 + 6, y: y0 + 24, fill: "#52514e", "font-size": 10.5, "font-weight": s.id === "SAG_prod" ? "700" : "500" }, svg);
+    t2.textContent = s.hard4.toFixed(2) + "%";
+    const info = `<strong>${s.label}</strong><br>Macro nDCG@5 (7 bộ): <b>${s.macro.toFixed(2)}%</b><br>Hard-4 nDCG@5: <b>${s.hard4.toFixed(2)}%</b><br>Ingest LLM Tokens: ${s.tok.toLocaleString()}`;
+    [b1, b2].forEach(b => {
+      b.addEventListener("mousemove", e => showTip(e, info));
+      b.addEventListener("mouseleave", hideTip);
+    });
+  });
+})();
+
+/* CHART 2: Flat vs Deep Citation F1 Crossover */
+(function renderChart2() {
+  const svg = document.getElementById("chart-crossover");
+  const L = 56, R = 1070, T = 26, B = 248, maxY = 70;
+  for (let v = 0; v <= maxY; v += 10) {
+    const y = B - (B - T) * (v / maxY);
+    el("line", { x1: L, y1: y, x2: R, y2: y, stroke: v === 0 ? "#c3c2b7" : "#e1e0d9", "stroke-width": 1 }, svg);
+    const t = el("text", { x: L - 8, y: y + 4, "text-anchor": "end", fill: "#898781", "font-size": 11 }, svg);
+    t.textContent = v + "%";
+  }
+  const slotW = (R - L) / CROSSOVER.length;
+  const barW = 36, gap = 6;
+  CROSSOVER.forEach((c, i) => {
+    const cx = L + slotW * i + slotW / 2;
+    const xStart = cx - (barW * 3 + gap * 2) / 2;
+    const series = [
+      { k: "SAG_prod", v: c.sag, fill: "#eb6834" },
+      { k: "S3_hybrid_rerank", v: c.s3, fill: "#2a78d6" },
+      { k: "S7_raptor_tree", v: c.s7, fill: "#1baf7a" }
+    ];
+    series.forEach((s, j) => {
+      const h = (B - T) * (s.v / maxY);
+      const x = xStart + j * (barW + gap);
+      const y = B - h;
+      const r = el("rect", { x, y, width: barW, height: h, rx: 4, fill: s.fill, style: "cursor:pointer" }, svg);
+      const vl = el("text", { x: x + barW / 2, y: y - 6, "text-anchor": "middle", fill: "#0b0b0b", "font-size": 10.5, "font-weight": j === 0 ? "700" : "500" }, svg);
+      vl.textContent = s.v.toFixed(1) + "%";
+      r.addEventListener("mousemove", e => showTip(e, `<strong>${c.label}</strong><br>${s.k}: <b>${s.v.toFixed(2)}% Cit F1</b><br>${c.note}`));
+      r.addEventListener("mouseleave", hideTip);
+    });
+    const xl = el("text", { x: cx, y: B + 20, "text-anchor": "middle", fill: "#0b0b0b", "font-size": 11.5, "font-weight": "600" }, svg);
+    xl.textContent = c.label;
+    const sub = el("text", { x: cx, y: B + 38, "text-anchor": "middle", fill: i === 1 || i === 2 ? "#006300" : "#52514e", "font-size": 10.5, "font-weight": i === 1 || i === 2 ? "600" : "400" }, svg);
+    sub.textContent = c.note;
+  });
+})();
+
+/* CHART 3A: Pareto Quality vs Ingest LLM Tokens */
+(function renderParetoTok() {
+  const svg = document.getElementById("chart-pareto-tok");
+  const L = 52, R = 504, T = 20, B = 248;
+  const minY = 40, maxY = 74, maxX = 2.4;
+  for (let yv = 40; yv <= 70; yv += 10) {
+    const y = B - (B - T) * ((yv - minY) / (maxY - minY));
+    el("line", { x1: L, y1: y, x2: R, y2: y, stroke: yv === 40 ? "#c3c2b7" : "#e1e0d9", "stroke-width": 1 }, svg);
+    const t = el("text", { x: L - 8, y: y + 4, "text-anchor": "end", fill: "#898781", "font-size": 10.5 }, svg);
+    t.textContent = yv + "%";
+  }
+  for (let xv = 0; xv <= 2.4; xv += 0.6) {
+    const x = L + (R - L) * (xv / maxX);
+    el("line", { x1: x, y1: T, x2: x, y2: B, stroke: xv === 0 ? "#c3c2b7" : "#e1e0d9", "stroke-width": 1 }, svg);
+    const t = el("text", { x, y: B + 18, "text-anchor": "middle", fill: "#898781", "font-size": 10.5 }, svg);
+    t.textContent = xv === 0 ? "0" : xv.toFixed(1) + "M";
+  }
+  const ax = el("text", { x: (L + R) / 2, y: B + 38, "text-anchor": "middle", fill: "#52514e", "font-size": 11 }, svg);
+  ax.textContent = "Tổng Ingest LLM Tokens (7 datasets)";
+
+  /* Separate co-located x=0 dots (SAG_prod & S3_hybrid_rerank) cleanly without overlap */
+  const offsets = { SAG_prod: [14, 16], S3_hybrid_rerank: [16, -8], S0_bm25: [12, 4], S2_hybrid_rrf: [12, 4], S4_vanilla_rag: [12, 4], S7_raptor_tree: [0, -12], S6_hipporag_ppr: [0, -12], S5_graphrag: [-10, -12] };
+  [...SYSTEMS].reverse().forEach(s => {
+    const xBase = L + (R - L) * ((s.tok / 1e6) / maxX);
+    const x = s.id === "S3_hybrid_rerank" ? xBase + 15 : xBase;
+    const y = B - (B - T) * ((s.hard4 - minY) / (maxY - minY));
+    if (s.id === "S3_hybrid_rerank") {
+      el("line", { x1: xBase, y1: y, x2: x, y2: y, stroke: "#c3c2b7", "stroke-width": 1, "stroke-dasharray": "2,2" }, svg);
+    }
+    const fill = s.group === "sag" ? "#eb6834" : (s.group === "rag" ? "#2a78d6" : "#1baf7a");
+    const c = el("circle", { cx: x, cy: y, r: s.id === "SAG_prod" ? 7 : 5.5, fill, stroke: "#fcfcfb", "stroke-width": 2, style: "cursor:pointer" }, svg);
+    const [dx, dy] = offsets[s.id] || [10, 4];
+    const lbl = el("text", { x: x + dx, y: y + dy, "text-anchor": dx < 0 ? "end" : (dx === 0 ? "middle" : "start"), fill: s.id === "SAG_prod" ? "#0b0b0b" : "#52514e", "font-size": 10.5, "font-weight": s.id === "SAG_prod" ? "700" : "500" }, svg);
+    lbl.textContent = s.label;
+    c.addEventListener("mousemove", e => showTip(e, `<strong>${s.label}</strong><br>Hard-4 nDCG@5: <b>${s.hard4.toFixed(2)}%</b><br>Ingest LLM Tokens: <b>${s.tok.toLocaleString()}</b>`));
+    c.addEventListener("mouseleave", hideTip);
+  });
+})();
+
+/* CHART 3B: Pareto Grounding vs Tail Latency */
+(function renderParetoLat() {
+  const svg = document.getElementById("chart-pareto-lat");
+  const L = 52, R = 504, T = 20, B = 248;
+  const minY = 38, maxY = 58, minX = 2800, maxX = 7200;
+  for (let yv = 40; yv <= 56; yv += 4) {
+    const y = B - (B - T) * ((yv - minY) / (maxY - minY));
+    el("line", { x1: L, y1: y, x2: R, y2: y, stroke: "#e1e0d9", "stroke-width": 1 }, svg);
+    const t = el("text", { x: L - 8, y: y + 4, "text-anchor": "end", fill: "#898781", "font-size": 10.5 }, svg);
+    t.textContent = yv + "%";
+  }
+  for (let xv = 3000; xv <= 7000; xv += 1000) {
+    const x = L + (R - L) * ((xv - minX) / (maxX - minX));
+    el("line", { x1: x, y1: T, x2: x, y2: B, stroke: "#e1e0d9", "stroke-width": 1 }, svg);
+    const t = el("text", { x, y: B + 18, "text-anchor": "middle", fill: "#898781", "font-size": 10.5 }, svg);
+    t.textContent = (xv / 1000).toFixed(0) + "s";
+  }
+  const ax = el("text", { x: (L + R) / 2, y: B + 38, "text-anchor": "middle", fill: "#52514e", "font-size": 11 }, svg);
+  ax.textContent = "Avg E2E Tail Latency p95 (nhỏ hơn = nhanh hơn)";
+
+  const offsets = { SAG_prod: [12, 4], S3_hybrid_rerank: [-10, -10], S7_raptor_tree: [-10, -10], S0_bm25: [-10, -8], S2_hybrid_rrf: [10, 4], S4_vanilla_rag: [-10, 14], S5_graphrag: [-10, 14], S6_hipporag_ppr: [10, 4] };
+  SYSTEMS.forEach(s => {
+    const x = L + (R - L) * ((s.p95 - minX) / (maxX - minX));
+    const y = B - (B - T) * ((s.cit - minY) / (maxY - minY));
+    const fill = s.group === "sag" ? "#eb6834" : (s.group === "rag" ? "#2a78d6" : "#1baf7a");
+    const c = el("circle", { cx: x, cy: y, r: s.id === "SAG_prod" ? 7 : 5.5, fill, stroke: "#fcfcfb", "stroke-width": 2, style: "cursor:pointer" }, svg);
+    const [dx, dy] = offsets[s.id] || [10, 4];
+    const lbl = el("text", { x: x + dx, y: y + dy, "text-anchor": dx < 0 ? "end" : "start", fill: s.id === "SAG_prod" ? "#0b0b0b" : "#52514e", "font-size": 10.5, "font-weight": s.id === "SAG_prod" ? "700" : "500" }, svg);
+    lbl.textContent = s.label;
+    c.addEventListener("mousemove", e => showTip(e, `<strong>${s.label}</strong><br>Macro Cit F1: <b>${s.cit.toFixed(2)}%</b><br>Avg E2E p95: <b>${s.p95.toFixed(0)} ms</b>`));
+    c.addEventListener("mouseleave", hideTip);
+  });
+})();
+
+/* CHART 4: Sequential Blue Ramp Heatmap */
+(function renderHeatmap() {
+  const svg = document.getElementById("chart-heatmap");
+  const RAMP = ["#cde2fb", "#b7d3f6", "#9ec5f4", "#86b6ef", "#6da7ec", "#5598e7", "#3987e5", "#2a78d6", "#256abf", "#1c5cab", "#184f95", "#104281", "#0d366b"];
+  function seqColor(val) {
+    const norm = Math.max(0, Math.min(1, (val - 35) / 65));
+    const idx = Math.min(RAMP.length - 1, Math.floor(norm * RAMP.length));
+    return { bg: RAMP[idx], darkText: idx < 6 };
+  }
+  const L = 152, T = 36, cw = 128, ch = 34, gap = 2;
+  DS_NAMES.forEach((d, j) => {
+    const t = el("text", { x: L + j * (cw + gap) + cw / 2, y: 22, "text-anchor": "middle", fill: "#52514e", "font-size": 11, "font-weight": "600" }, svg);
+    t.textContent = d;
+  });
+  SYSTEMS.forEach((s, i) => {
+    const y = T + i * (ch + gap);
+    const lbl = el("text", { x: L - 10, y: y + 21, "text-anchor": "end", fill: s.id === "SAG_prod" ? "#0b0b0b" : "#52514e", "font-size": 11.5, "font-weight": s.id === "SAG_prod" ? "700" : "500" }, svg);
+    lbl.textContent = s.label;
+    s.ds.forEach((v, j) => {
+      const x = L + j * (cw + gap);
+      const { bg, darkText } = seqColor(v);
+      const r = el("rect", { x, y, width: cw, height: ch, rx: 4, fill: bg, style: "cursor:pointer" }, svg);
+      const txt = el("text", { x: x + cw / 2, y: y + 21, "text-anchor": "middle", fill: darkText ? "#0b0b0b" : "#ffffff", "font-size": 11, "font-weight": s.id === "SAG_prod" ? "700" : "500", "pointer-events": "none" }, svg);
+      txt.textContent = v.toFixed(2) + "%";
+      r.addEventListener("mousemove", e => showTip(e, `<strong>${s.label} × ${DS_NAMES[j]}</strong><br>nDCG@5 (Fixed-K): <b>${v.toFixed(2)}%</b>`));
+      r.addEventListener("mouseleave", hideTip);
+    });
+  });
+
+  const tbody = document.getElementById("data-table-body");
+  tbody.innerHTML = SYSTEMS.map(s => `<tr class="${s.id === "SAG_prod" ? "hl" : ""}">
+    <td>${s.label}</td>${s.ds.map(v => `<td>${v.toFixed(2)}%</td>`).join("")}
+    <td><b>${s.macro.toFixed(2)}%</b></td><td><b>${s.hard4.toFixed(2)}%</b></td>
+    <td>${s.cit.toFixed(2)}%</td><td>${s.p95.toFixed(0)} ms</td><td>${s.tok.toLocaleString()}</td>
+  </tr>`).join("");
+})();
+
+document.getElementById("toggle-table").addEventListener("click", () => {
+  document.getElementById("data-table-wrap").classList.toggle("open");
+});
+</script>
+</body>
+</html>

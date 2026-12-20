@@ -1,0 +1,58 @@
+{
+  "dataset": "retrievalci_v0",
+  "latency_repeats": 2,
+  "systems": {
+    "S1_dense": {
+      "ndcg5": 0.953039,
+      "recall5": 0.953704,
+      "mrr5": 0.977778,
+      "cit_f1": 0.609383,
+      "abst_f1": 0.625,
+      "ret_p50_ms": 25.13,
+      "e2e_p50_ms": 2879.07,
+      "e2e_p95_ms": 10945.79,
+      "ingest_s": 6.8081,
+      "ingest_llm_tokens": 0,
+      "tree_published": null
+    },
+    "SAG_base": {
+      "ndcg5": 0.988419,
+      "recall5": 0.981481,
+      "mrr5": 1.0,
+      "cit_f1": 0.837624,
+      "abst_f1": 0.833333,
+      "ret_p50_ms": 255.75,
+      "e2e_p50_ms": 1956.26,
+      "e2e_p95_ms": 3817.41,
+      "ingest_s": 121.5969,
+      "ingest_llm_tokens": 0,
+      "tree_published": null
+    },
+    "SAG_graph_tree": {
+      "ndcg5": 0.989202,
+      "recall5": 0.980556,
+      "mrr5": 1.0,
+      "cit_f1": 0.804502,
+      "abst_f1": 0.833333,
+      "ret_p50_ms": 1019.93,
+      "e2e_p50_ms": 2670.52,
+      "e2e_p95_ms": 4943.73,
+      "ingest_s": 222.3185,
+      "ingest_llm_tokens": 0,
+      "tree_published": true
+    },
+    "SAG_full": {
+      "ndcg5": 0.983038,
+      "recall5": 0.986111,
+      "mrr5": 1.0,
+      "cit_f1": 0.763492,
+      "abst_f1": 0.666667,
+      "ret_p50_ms": 5141.94,
+      "e2e_p50_ms": 7022.51,
+      "e2e_p95_ms": 11439.86,
+      "ingest_s": 220.5878,
+      "ingest_llm_tokens": 0,
+      "tree_published": true
+    }
+  }
+}

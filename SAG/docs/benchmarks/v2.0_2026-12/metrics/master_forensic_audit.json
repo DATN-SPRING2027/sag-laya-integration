@@ -1,0 +1,39 @@
+{
+  "generated_at": "2026-12-20T08:07:33.019819+00:00",
+  "datasets": [
+    "retrievalci_v0",
+    "vn_mteb",
+    "wixqa_enterprise",
+    "org1_northstar",
+    "org2_nova",
+    "org3_cloudops",
+    "org4_mediflow"
+  ],
+  "systems": [
+    "S0_bm25",
+    "S4_vanilla_rag",
+    "S2_hybrid_rrf",
+    "S3_hybrid_rerank",
+    "S5_graphrag",
+    "S6_hipporag_ppr",
+    "S7_raptor_tree",
+    "SAG_prod"
+  ],
+  "total_docs": 885,
+  "total_questions": 326,
+  "total_query_errors": 0,
+  "gpu_names": [
+    "NVIDIA L40S"
+  ],
+  "embed_models": [
+    "Qwen/Qwen3-Embedding-0.6B"
+  ],
+  "rerank_models": [
+    "BAAI/bge-reranker-v2-m3"
+  ],
+  "generator_models": [
+    "Qwen/Qwen2.5-7B-Instruct"
+  ],
+  "integrity_failures": [],
+  "passed": true
+}

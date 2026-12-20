@@ -1,0 +1,64 @@
+{
+  "verified_100pct": true,
+  "datasets_verified": 7,
+  "systems_per_dataset": 8,
+  "total_dataset_system_runs": 56,
+  "total_pass1_rows_recomputed": 2608,
+  "total_repeat_rows_checked": 400,
+  "total_raw_query_rows_checked": 3008,
+  "total_errors": 0,
+  "total_latency_invariant_violations": 0,
+  "failure_count": 0,
+  "failures": [],
+  "per_dataset": {
+    "retrievalci_v0": {
+      "docs": 81,
+      "questions": 50,
+      "raw_query_rows_verified": 800,
+      "corpus_sha256": "60d8bb09feff1484da3538272ee4c78088cc5266132ca1c39348e33610b65427",
+      "questions_sha256": "a0ad5ac0c5462e1eafcf40735219aedfa001544f700cac37a85ea9377d95603f"
+    },
+    "vn_mteb": {
+      "docs": 130,
+      "questions": 50,
+      "raw_query_rows_verified": 400,
+      "corpus_sha256": "ccf851173f924da23a14912beb3e2673cf4f49b51b25023a63835cf0f85490e9",
+      "questions_sha256": "163d3b59acee6d4caee0fc4ba01d54cc03b7a7b6dcfa89b7d6b439b3c934e131"
+    },
+    "wixqa_enterprise": {
+      "docs": 30,
+      "questions": 20,
+      "raw_query_rows_verified": 160,
+      "corpus_sha256": "2fb58a5a5747f578319a2e36d0e128b8231b4911d0034e70aede22ecc236e296",
+      "questions_sha256": "df37022318214b7ed1a27bf0cefc866c443f704fbcd04c782739fca2bae1b39f"
+    },
+    "org1_northstar": {
+      "docs": 205,
+      "questions": 56,
+      "raw_query_rows_verified": 448,
+      "corpus_sha256": "e5da1161db37c2f14ec317ba199037bb6797b8bac92547f0bf4cb46cb5e165f1",
+      "questions_sha256": "51aae9d75f5c5d9cbb18f6a661943e22ebdaefaee2f1758cec9f55d72dc70f81"
+    },
+    "org2_nova": {
+      "docs": 148,
+      "questions": 50,
+      "raw_query_rows_verified": 400,
+      "corpus_sha256": "23f1788d9a4f76aba1e82984f7c79fc72c65d129fe2d56bcf2ecc3d15c97f6bb",
+      "questions_sha256": "0ff79815030731d3fb533e85f319dcea5d416b567a430a036edf446b3213d43a"
+    },
+    "org3_cloudops": {
+      "docs": 145,
+      "questions": 50,
+      "raw_query_rows_verified": 400,
+      "corpus_sha256": "8c5cad33d587a3fec68b901e23bf6cbe9a5b395f4983cb9df40c2e14a320945d",
+      "questions_sha256": "0e1f9305d157ca499dc980b8c655adcfce89df578d9d97872d272424062fd7ab"
+    },
+    "org4_mediflow": {
+      "docs": 146,
+      "questions": 50,
+      "raw_query_rows_verified": 400,
+      "corpus_sha256": "0fe2a489ea4aaa8010fb68d714f71127eb0d339baa9ca4457f24ca1596b87176",
+      "questions_sha256": "e9c7e06f9058eab0e00f18080cfd76bc279a913f90cea7b830e6562c5391f323"
+    }
+  }
+}
