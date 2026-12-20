@@ -2768,6 +2768,11 @@ async def stream_synthesize_search_answer(
         return
     validated, repair_info = _validate_or_repair_search_answer(query, parsed_answer or "", pack.sections)
     if validated is None:
+        log.warning(
+            "Search stream synthesis rejected by _validated_answer (section_count=%d, preview=%r)",
+            len(pack.sections),
+            (parsed_answer or "")[:180],
+        )
         yield SearchAnswerUpdate(
             kind="completed",
             text=no_answer_text(query=query),
