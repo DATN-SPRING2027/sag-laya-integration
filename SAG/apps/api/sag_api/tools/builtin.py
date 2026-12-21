@@ -249,8 +249,40 @@ class SearchContextTool(Tool):
                 "query": {"type": "string", "description": "Câu hỏi hoặc từ khóa cần tìm"},
                 "top_k": {
                     "type": "integer",
-                    "description": "Số kết quả cần lấy (nên bỏ trống để hệ thống tự tối ưu 8-10 đoạn bằng chứng)",
+                    "description": "Số kết quả cần lấy (nên bỏ trống để hệ thống tự tối ưu 8-10 đoạn bằng chứng; tối đa 30)",
                     "minimum": 1,
+                    "maximum": 30,
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": [
+                        "exact",
+                        "local_factual",
+                        "entity_relational",
+                        "temporal",
+                        "global_topic",
+                        "multi_hop",
+                    ],
+                    "description": "Chế độ truy hồi (tùy chọn): exact cho mã/điều khoản, temporal cho hiệu lực theo mốc thời gian, multi_hop cho suy luận nhiều bước",
+                },
+                "temporal_mode": {
+                    "type": "string",
+                    "enum": ["current_effective", "change_lineage", "past_point", "atemporal"],
+                    "description": "Chế độ thời gian (tùy chọn): current_effective (hiện hành), change_lineage (lịch sử sửa đổi), past_point (tại mốc quá khứ)",
+                },
+                "as_of": {
+                    "type": "string",
+                    "description": "Mốc thời gian tham chiếu ISO-8601 (VD: 2026-10-12) khi truy vấn theo thời điểm (tùy chọn)",
+                },
+                "documents": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Lọc trong các tài liệu có tên chứa các từ khóa này (tùy chọn; luôn nằm trong phạm vi quyền hiện tại)",
+                },
+                "entities": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Tên thực thể/mã trọng tâm cần neo khi truy hồi (tùy chọn)",
                 },
             },
             "required": ["query"],
@@ -274,17 +306,51 @@ class SearchContextTool(Tool):
                 or str(rd.get("answer_shape") or "") == "multi_facet_compare"
             )
             top_k = 10 if is_complex else 8
-        limit = max(1, int(top_k)) if top_k is not None else None
+        limit = max(1, min(30, int(top_k))) if top_k is not None else None
         source_refs = {s.sag_source_config_id: {"id": s.id, "name": s.name} for s in ctx.sources}
         from sag_api.services.query_strategy_planner import plan_query
         from sag_api.services.retrieval_plan import (
+            FieldPredicate,
             OutputMode,
             TargetUnit,
             rebuild_retrieval_plan_with_top_k,
         )
         from sag_api.services.search_unit_retrieval_service import retrieve_search_unit_sections
 
-        auto_plan = plan_query(query, route_decision=ctx.route_decision)
+        plan_kwargs: dict[str, Any] = {"route_decision": ctx.route_decision}
+        raw_mode = str(args.get("mode") or "").strip().lower()
+        if raw_mode in {
+            "exact",
+            "local_factual",
+            "entity_relational",
+            "temporal",
+            "global_topic",
+            "multi_hop",
+        }:
+            plan_kwargs["requested_mode"] = raw_mode
+        raw_temporal = str(args.get("temporal_mode") or "").strip().lower()
+        if raw_temporal in {"current_effective", "change_lineage", "past_point", "atemporal"}:
+            plan_kwargs["temporal_mode"] = raw_temporal
+        raw_as_of = str(args.get("as_of") or "").strip()
+        if raw_as_of:
+            parsed_as_of = _parse_optional_as_of(raw_as_of)
+            if parsed_as_of is not None:
+                plan_kwargs["as_of"] = parsed_as_of
+        raw_entities = args.get("entities")
+        if isinstance(raw_entities, list):
+            cleaned_entities = [str(e).strip() for e in raw_entities if str(e or "").strip()][:10]
+            if cleaned_entities:
+                plan_kwargs["entities"] = tuple(cleaned_entities)
+        raw_docs = args.get("documents")
+        doc_filters: tuple[str, ...] = ()
+        if isinstance(raw_docs, list):
+            doc_filters = tuple(str(d).strip() for d in raw_docs if str(d or "").strip())[:10]
+            if len(doc_filters) == 1:
+                plan_kwargs["constraints"] = (
+                    FieldPredicate(field="document_name", op="contains", value=doc_filters[0]),
+                )
+
+        auto_plan = plan_query(query, **plan_kwargs)
         unfiltered_catalog = auto_plan.retrieval_plan.is_unfiltered_catalog
         if auto_plan.retrieval_plan.target == TargetUnit.DOCUMENT and auto_plan.retrieval_plan.output in {
             OutputMode.LIST,
@@ -316,6 +382,16 @@ class SearchContextTool(Tool):
             for section in outcome.sections
             if section.canonical_evidence_verified and has_traceable_locator(section)
         ]
+        if len(doc_filters) > 1 and sections:
+            folded_filters = tuple(unicodedata.normalize("NFC", f).casefold() for f in doc_filters)
+            sections = [
+                sec
+                for sec in sections
+                if any(
+                    flt in unicodedata.normalize("NFC", str(sec.document_name or "")).casefold()
+                    for flt in folded_filters
+                )
+            ]
         if not sections:
             evidence_status = "empty" if not outcome.sections else "weak"
             no_answer_reason = "empty_evidence" if evidence_status == "empty" else "weak_evidence"
@@ -1209,6 +1285,227 @@ class ListDocumentsTool(Tool):
                 "ready_documents": len(items),
                 "_graph": SourceGraphInfo(),
             },
+        )
+
+
+def _parse_optional_as_of(raw_value: str) -> datetime | None:
+    cleaned = (raw_value or "").strip()
+    if not cleaned:
+        return None
+    try:
+        iso = cleaned.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(iso)
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+    except ValueError:
+        pass
+    try:
+        from sag_api.services.temporal_date_parser import extract_as_of_datetime
+
+        return extract_as_of_datetime(cleaned)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+class FindExactTool(Tool):
+    meta = ToolMeta(
+        name="find_exact",
+        description=(
+            "Tìm khớp chính xác nguyên văn (case-insensitive substring) trên toàn bộ khối tài liệu được phép "
+            "truy cập (đã lọc quyền ACL và loại bỏ đơn vị bị thay thế). Dùng khi cần bảo đảm không bỏ sót mã định danh "
+            "(VD: FR-PAY-001, FT-CHKO-007, RISK-002, ADR-003, HTTP 409, số điều khoản) hoặc cụm từ cụ thể."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "pattern": {
+                    "type": "string",
+                    "description": "Chuỗi mã định danh hoặc cụm từ chính xác cần tìm",
+                },
+                "documents": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Tùy chọn: chỉ tìm trong các tài liệu có tên chứa các từ khóa này",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Số đoạn khớp tối đa (mặc định 10, tối đa 20)",
+                    "minimum": 1,
+                    "maximum": 20,
+                },
+            },
+            "required": ["pattern"],
+        },
+        capabilities=frozenset({ToolCapability.KNOWLEDGE_SEARCH, ToolCapability.RESEARCH}),
+    )
+
+    async def invoke(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        import sag_api.core.db as core_db
+        from sag_api.services.search_unit_retrieval_service import grep_search_unit_sections
+
+        pattern = str(args.get("pattern") or "").strip()
+        if not pattern or not ctx.sources or ctx.principal is None:
+            return ToolResult(
+                content="(Không tìm thấy đoạn tài liệu khớp chính xác.)",
+                citations=[],
+                data={"section_count": 0, "evidence_status": "empty"},
+            )
+        raw_docs = args.get("documents")
+        doc_filters = (
+            tuple(str(d).strip() for d in raw_docs if str(d or "").strip())[:10]
+            if isinstance(raw_docs, list)
+            else ()
+        )
+        limit = max(1, min(20, int(args.get("limit") or 10)))
+        source_refs = {s.sag_source_config_id: {"id": s.id, "name": s.name} for s in ctx.sources}
+
+        async with core_db.SessionLocal() as session:
+            sections = await grep_search_unit_sections(
+                session,
+                ctx.sources,
+                pattern,
+                principal=ctx.principal,
+                limit=limit,
+                document_filters=doc_filters,
+            )
+
+        sections = [
+            sec for sec in sections if sec.canonical_evidence_verified and has_traceable_locator(sec)
+        ]
+        if not sections:
+            return ToolResult(
+                content=f"(Không tìm thấy đoạn nào khớp chính xác với `{pattern}` trong phạm vi tài liệu hiện tại.)",
+                citations=[],
+                data={"section_count": 0, "evidence_status": "empty"},
+            )
+
+        offset = max(0, ctx.citation_offset)
+        fresh: list[RetrievedSection] = []
+        reused: list[tuple[RetrievedSection, int, str]] = []
+        for sec in sections:
+            dedup_key = _unit_dedup_key(sec)
+            if dedup_key is not None and dedup_key in ctx.seen_unit_citations:
+                orig_n, orig_alias = ctx.seen_unit_citations[dedup_key]
+                reused.append((sec, orig_n, orig_alias))
+            else:
+                fresh.append(sec)
+
+        citations: list[dict[str, Any]] = []
+        parts: list[str] = [
+            f"(Khớp chính xác `{pattern}`: {len(fresh)} đoạn mới, {len(reused)} đoạn đã xuất hiện; gắn [n] khi trích dẫn.)"
+        ]
+        if fresh:
+            unit_aliases = _register_unit_aliases(ctx, fresh, offset)
+            raw_cits = build_citations(fresh, source_refs)
+            for idx, (sec, cit) in enumerate(zip(fresh, raw_cits, strict=False), start=1 + offset):
+                cit_copy = dict(cit)
+                cit_copy["n"] = idx
+                cit_copy["_verifier_content"] = (sec.content or "").strip()
+                citations.append(cit_copy)
+                uid = str(sec.search_unit_id or sec.chunk_id or "").strip()
+                alias = unit_aliases.get(uid, "")
+                dedup_key = _unit_dedup_key(sec)
+                if dedup_key is not None:
+                    ctx.seen_unit_citations[dedup_key] = (idx, alias)
+            parts.append(_format_sections(fresh, offset, unit_aliases=unit_aliases))
+        if reused:
+            stub_lines = ["(Các đoạn khớp đã cung cấp ở lượt trước — giữ nguyên số trích dẫn cũ:)"]
+            for sec, orig_n, orig_alias in reused:
+                doc_name = sec.document_name or sec.heading or "tài liệu"
+                ref_tag = f" [ref:{orig_alias}]" if orig_alias else ""
+                stub_lines.append(f"[{orig_n}] {doc_name}{ref_tag}")
+            parts.append("\n".join(stub_lines))
+
+        return ToolResult(
+            content="\n\n".join(parts),
+            citations=citations,
+            data={
+                "section_count": len(fresh) + len(reused),
+                "fresh_section_count": len(fresh),
+                "evidence_status": "sufficient",
+                "probe_kind": "exact_grep",
+                "_graph": SourceGraphInfo(),
+            },
+        )
+
+
+class OutlineDocumentTool(Tool):
+    meta = ToolMeta(
+        name="outline_document",
+        description=(
+            "Xem mục lục / danh sách đề mục theo thứ tự trang của một tài liệu cụ thể trong phạm vi dự án. "
+            "Dùng trước khi gọi read_document_section để chọn đúng mục cần đọc toàn văn."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "document": {
+                    "type": "string",
+                    "description": "Tên tài liệu hoặc mã tài liệu cần xem mục lục",
+                },
+                "max_headings": {
+                    "type": "integer",
+                    "description": "Số đề mục tối đa (mặc định 60, tối đa 150)",
+                    "minimum": 1,
+                    "maximum": 150,
+                },
+            },
+            "required": ["document"],
+        },
+        capabilities=frozenset({ToolCapability.KNOWLEDGE_SEARCH}),
+    )
+
+    async def invoke(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        import sag_api.core.db as core_db
+        from sag_api.services.context_expansion_service import outline_authorized_document
+
+        doc_query = str(args.get("document") or "").strip()
+        if not doc_query or not ctx.sources:
+            return ToolResult(
+                content="(Không tìm thấy tài liệu để lập mục lục.)",
+                citations=[],
+                data={"heading_count": 0},
+            )
+        max_headings = max(1, min(150, int(args.get("max_headings") or 60)))
+        authorized_source_ids = {s.id for s in ctx.sources if getattr(s, "id", None)}
+        allowed_partitions = (
+            set(ctx.principal.allowed_partition_ids)
+            if ctx.principal is not None and ctx.principal.allowed_partition_ids
+            else None
+        )
+
+        async with core_db.SessionLocal() as session:
+            outline = await outline_authorized_document(
+                session,
+                document_query=doc_query,
+                authorized_source_ids=authorized_source_ids,
+                allowed_partition_ids=allowed_partitions,
+                max_headings=max_headings,
+            )
+
+        if outline is not None and outline.get("headings"):
+            headings = outline["headings"]
+            lines = [
+                f"Mục lục `{outline['document_name']}` (v{outline['version_no']}, {len(headings)} đề mục):"
+            ]
+            for h in headings:
+                page = h.get("page_from")
+                page_tag = f" (tr.{page})" if page else ""
+                lines.append(f"- {h['heading']}{page_tag}")
+            return ToolResult(
+                content="\n".join(lines),
+                citations=[],
+                data={
+                    "heading_count": len(headings),
+                    "document_name": outline["document_name"],
+                    "probe_kind": "outline",
+                    "_graph": SourceGraphInfo(),
+                },
+            )
+
+        return ToolResult(
+            content=f"(Không tìm thấy mục lục cho tài liệu `{doc_query}` trong phạm vi hiện tại.)",
+            citations=[],
+            data={"heading_count": 0, "probe_kind": "outline", "_graph": SourceGraphInfo()},
         )
 
 

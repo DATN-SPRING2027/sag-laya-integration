@@ -14,6 +14,8 @@ class RollingUtteranceIn(BaseModel):
     speaker_name: str = Field(..., min_length=1, max_length=120)
     ts_ms: int = Field(..., ge=0)
     text: str = Field(..., min_length=1, max_length=1000)
+    source: Literal["voice", "chat"] = Field(default="voice")
+    overlapped_with: list[str] = Field(default_factory=list, max_length=8)
 
 
 class PendingProposalIn(BaseModel):
@@ -44,6 +46,9 @@ class MeetingJavisAskRequest(BaseModel):
     channel_profile: Literal["meeting_voice", "meeting_private_text", "default"] = Field(
         default="meeting_voice"
     )
+    speech_mode: Literal["brief", "deep", "visual_only"] = Field(default="brief")
+    needs_clarification: bool = Field(default=False)
+    active_screen_sharer: str | None = Field(default=None, max_length=120)
     meeting_title: str | None = Field(default=None, max_length=200)
     participants: list[str] = Field(default_factory=list, max_length=50)
     prior_turns: list[MeetingPriorTurnIn] = Field(default_factory=list, max_length=12)
