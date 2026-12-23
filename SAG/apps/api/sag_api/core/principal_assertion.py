@@ -6,7 +6,7 @@ import asyncio
 import json
 import secrets
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -77,6 +77,8 @@ class VerifiedPrincipal:
     tenant_id: str = ""
     allowed_partition_ids: frozenset[str] = frozenset()
     conversation_scope: str | None = None
+    principal_revocation_instance: str | None = None
+    principal_revocation_epochs: Mapping[str, Any] | None = None
 
 
 JwksLoader = Callable[[str], Awaitable[dict[str, Any]]]
@@ -477,6 +479,12 @@ async def require_project_read_principal(request: Request) -> VerifiedPrincipal:
         resolved_partition_ids = frozenset({partition_id})
         conversation_scope = None
 
+    from sag_api.services.revocation_guard import verify_continuum_principal_token_claims
+
+    await verify_continuum_principal_token_claims(payload, request=request)
+
+    raw_p_inst = payload.get("p_inst")
+    raw_p_epochs = payload.get("p_epochs")
     principal = VerifiedPrincipal(
         subject=subject,
         organization_id=organization_id,
@@ -489,6 +497,8 @@ async def require_project_read_principal(request: Request) -> VerifiedPrincipal:
         tenant_id=tenant_id,
         allowed_partition_ids=resolved_partition_ids,
         conversation_scope=conversation_scope,
+        principal_revocation_instance=raw_p_inst if isinstance(raw_p_inst, str) else None,
+        principal_revocation_epochs=raw_p_epochs if isinstance(raw_p_epochs, Mapping) else None,
     )
     request.state.principal = principal
     return principal

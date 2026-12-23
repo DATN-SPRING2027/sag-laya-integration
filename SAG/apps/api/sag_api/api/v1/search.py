@@ -52,6 +52,7 @@ from sag_api.services.retrieval_service import (
     STREAM_PROGRESS_LABELS,
     EventScoreMap,
     SearchAnswer,
+    filter_live_authorized_sections,
     finalize_stream_timings,
     recall_event_scores,
     retrieve_relevant_sections,
@@ -377,6 +378,9 @@ async def _prepare_global_search(
     await session.commit()
     query = normalize_text(body.query)
     resolved_project_id = _resolve_search_project_id(principal, sources)
+    # Wave 4 search-only mode: no answer synthesis and no LLM decision routing.
+    search_only = body.answer_mode == "none"
+    as_of = body.as_of if isinstance(body.as_of, datetime) else None
     with token_usage_scope(project_id=resolved_project_id, tenant_id=principal.tenant_id):
         route_plan = await _build_query_route(
             query,
@@ -384,10 +388,15 @@ async def _prepare_global_search(
             body.strategy,
             body.retrieval_mode,
             requested_top_k=body.top_k,
-            as_of=body.as_of if isinstance(body.as_of, datetime) else None,
+            as_of=as_of,
             trace_strategy_plan=True,
-            llm=llm,
+            llm=None if search_only else llm,
         )
+        if search_only and not route_plan.need_retrieval:
+            # A search box always searches; chit-chat routing must not empty results.
+            route_plan.need_retrieval = True
+            route_plan.trace["retrieval"] = "required"
+            route_plan.trace.setdefault("reason_codes", []).append("SEARCH_ONLY_FORCED_RETRIEVAL")
         if not route_plan.need_retrieval:
             stats = _with_query_route_stats(
                 {
@@ -414,7 +423,10 @@ async def _prepare_global_search(
             )
 
         if not sources:
-            stats = _with_query_route_stats({"sources": 0}, route_plan)
+            stats = _with_query_route_stats(
+                {"sources": 0, **({"answer_mode": "none", "generation_calls": 0} if search_only else {})},
+                route_plan,
+            )
             outcome = SearchOutcome(query=query, sections=[], stats=stats)
             return _PreparedGlobalSearch(
                 sources=[],
@@ -423,10 +435,11 @@ async def _prepare_global_search(
                     query=query,
                     sections=[],
                     stats=stats,
-                    answer_status="pending",
+                    answer_status="skipped" if search_only else "pending",
                     degraded=bool(stats.get("degraded", False)),
                     degraded_reason=stats.get("degraded_reason"),
                 ),
+                answer_skipped=search_only,
             )
 
         refs = {source.sag_source_config_id: source for source in sources}
@@ -447,12 +460,48 @@ async def _prepare_global_search(
         if section.source_config_id in permitted_config_ids
     ]
     acl_filtered_candidates = len(outcome.sections) - len(permitted_sections)
+    search_only_stats: dict[str, Any] = {}
+    withheld_all = False
+    if search_only:
+        live = await filter_live_authorized_sections(
+            permitted_sections,
+            principal=principal,
+            reference_time=as_of,
+            session=session,
+        )
+        permitted_sections = live.sections
+        withheld_all = live.withheld_all
+        cal_filtered = 0
+        cal_empty_reason: str | None = None
+        if not withheld_all and permitted_sections:
+            from sag_api.services.search_only_calibration import calibrate_search_only_sections
+
+            cal = calibrate_search_only_sections(
+                query,
+                permitted_sections,
+                query_strategy_plan=route_plan.strategy_plan,
+                retrieval_stats=outcome.stats,
+            )
+            permitted_sections = cal.sections
+            cal_filtered = cal.dropped_count
+            cal_empty_reason = cal.empty_reason
+        search_only_stats = {
+            "answer_mode": "none",
+            "generation_calls": 0,
+            "unversioned_filtered": live.unversioned_dropped,
+            "live_auth_filtered": live.revoked_dropped,
+            "calibration_filtered": cal_filtered,
+            "calibration_empty_reason": cal_empty_reason,
+            "revoked_by_security_guard": withheld_all,
+            "answer_disposition": "pure_abstention" if withheld_all else None,
+        }
     outcome = SearchOutcome(
         query=outcome.query,
         sections=permitted_sections,
         stats={
             **outcome.stats,
             "acl_filtered_candidates": acl_filtered_candidates,
+            **search_only_stats,
         },
     )
     stats = _with_query_route_stats(
@@ -473,6 +522,21 @@ async def _prepare_global_search(
             )
         )
 
+    if search_only:
+        return _PreparedGlobalSearch(
+            sources=sources,
+            outcome=SearchOutcome(query=query, sections=outcome.sections, stats=stats),
+            response=SearchResponse(
+                query=query,
+                sections=section_outputs,
+                stats=stats,
+                answer_status="no_answer" if withheld_all else "skipped",
+                no_answer_reason=REVOKED_IN_FLIGHT_REASON if withheld_all else None,
+                degraded=bool(stats.get("degraded", False)) or withheld_all,
+                degraded_reason=stats.get("degraded_reason"),
+            ),
+            answer_skipped=True,
+        )
     return _PreparedGlobalSearch(
         sources=sources,
         outcome=SearchOutcome(query=query, sections=outcome.sections, stats=stats),
@@ -522,9 +586,18 @@ async def _complete_global_search(
     *,
     timings: dict[str, float | None] | None = None,
 ) -> SearchResponse:
-    revoked_in_flight = answer.no_answer_reason == REVOKED_IN_FLIGHT_REASON
+    revoked_in_flight = (
+        answer.no_answer_reason == REVOKED_IN_FLIGHT_REASON
+        or prepared.response.no_answer_reason == REVOKED_IN_FLIGHT_REASON
+    )
     exploration_id = None
-    if not revoked_in_flight and body.save_exploration and prepared.sources:
+    if (
+        not revoked_in_flight
+        and not prepared.answer_skipped
+        and body.answer_mode != "none"
+        and body.save_exploration
+        and prepared.sources
+    ):
         from sag_api.services.universe_service import save_exploration
 
         response = prepared.response
@@ -557,8 +630,14 @@ async def _complete_global_search(
         **_answer_stats_extras(answer, timings=timings),
     }
     if prepared.answer_skipped:
+        # Skipped answers keep the prepared retrieval verdict (search-only withholding included)
+        # and never persist an Exploration record.
         return prepared.response.model_copy(
-            update={"summary": "", "answer_status": "skipped", "stats": merged_stats}
+            update={
+                "summary": "",
+                "exploration_id": None,
+                "stats": {**_answer_stats_extras(answer, timings=timings), **prepared.response.stats},
+            }
         )
     degraded = bool(prepared.response.degraded or answer.degraded)
     degraded_reason = answer.degraded_reason or prepared.response.degraded_reason
@@ -806,8 +885,13 @@ async def global_search(
         retrieval_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         prepared.response = _with_token_usage_stats(prepared.response, search_token_ledger)
         if request.state.auth_kind == "connector":
+            connector_status = (
+                prepared.response.answer_status
+                if prepared.response.no_answer_reason == REVOKED_IN_FLIGHT_REASON
+                else "skipped"
+            )
             return prepared.response.model_copy(
-                update={"summary": "", "exploration_id": None, "answer_status": "skipped"},
+                update={"summary": "", "exploration_id": None, "answer_status": connector_status},
             )
         resolved_project_id = _resolve_search_project_id(principal, prepared.sources)
         with token_usage_scope(project_id=resolved_project_id, tenant_id=principal.tenant_id):
